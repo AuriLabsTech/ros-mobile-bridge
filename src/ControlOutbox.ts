@@ -1,0 +1,105 @@
+/**
+ * Control-priority publish outbox, shared by the protocol clients (internal,
+ * not exported).
+ *
+ * Publishes at `priority: 'control'` (Twist, E-Stop) wait here instead of
+ * going straight to the socket. The client drains the outbox at the top of
+ * every incoming message handler, before it spends the JS thread parsing that
+ * message, and on a `setTimeout(0)` armed at enqueue, so a control publish
+ * never waits behind a parse. The client owns the entry shape and the send:
+ * this module owns ordering, conflation and the drain budget.
+ */
+
+export interface ControlOutboxOptions<E> {
+  /** Destination of an entry. A newer entry for the same key replaces the pending one. */
+  keyOf: (entry: E) => unknown;
+  /** Whether the socket can take a send right now. */
+  isOpen: () => boolean;
+  /** Put one entry on the wire. */
+  send: (entry: E) => void;
+}
+
+/** Entries sent per live flush. */
+const CONTROL_FLUSH_BATCH = 3;
+
+export class ControlOutbox<E> {
+  private readonly entries: E[] = [];
+  private flushScheduled = false;
+
+  constructor(private readonly options: ControlOutboxOptions<E>) {}
+
+  /** Entries waiting to be sent. */
+  get size(): number {
+    return this.entries.length;
+  }
+
+  /**
+   * Queue `entry` and arm a flush for the next tick.
+   *
+   * Conflate-on-replace by destination. If an entry for this destination is
+   * already pending, replace it with the new one rather than appending. Under
+   * sustained JS-thread saturation the outbox can accumulate dozens of stale
+   * control-priority publishes (e.g. a 30 Hz joystick streaming /cmd_vel while
+   * the thread is blocked by a camera decode); without conflation a
+   * release-the-joystick zero-Twist queued behind them drains LAST, so the
+   * robot keeps moving until every stale frame has been sent. With conflation
+   * the zero replaces the stale entry at the same slot and the robot stops in
+   * one WS send. The latest publish IS the latest intent, including a stop
+   * command. Insertion order across distinct destinations is preserved
+   * (replace happens in place); only same-destination duplicates collapse.
+   */
+  enqueue(entry: E): void {
+    const key = this.options.keyOf(entry);
+    const existing = this.entries.findIndex((e) => this.options.keyOf(e) === key);
+    if (existing >= 0) {
+      this.entries[existing] = entry;
+    } else {
+      this.entries.push(entry);
+    }
+    this.scheduleFlush();
+  }
+
+  /**
+   * Drain the outbox to the socket.
+   *
+   * `'batch'`, the live path, sends at most `CONTROL_FLUSH_BATCH` entries
+   * per tick and re-arms for the rest, so a saturated JS thread never
+   * spends an unbounded slice here.
+   *
+   * `'all'` ignores the cap and is for teardown only. There is no next
+   * tick to re-arm into: the socket closes as soon as the caller returns,
+   * so a re-armed flush finds it shut and clears the remainder unsent,
+   * silently dropping every E-Stop publish past the cap. Bounded by
+   * construction: the outbox conflates per destination, so its length is
+   * the number of distinct control-priority destinations, not a burst.
+   *
+   * With the socket not open, the queue is cleared unsent: those publishes
+   * were for a connection that is gone.
+   */
+  flush(mode: 'batch' | 'all' = 'batch'): void {
+    if (!this.options.isOpen()) {
+      this.entries.length = 0;
+      return;
+    }
+    const budget = mode === 'all' ? Infinity : CONTROL_FLUSH_BATCH;
+    let drained = 0;
+    while (this.entries.length > 0 && drained < budget) {
+      const entry = this.entries.shift();
+      if (entry === undefined) break;
+      this.options.send(entry);
+      drained++;
+    }
+    if (this.entries.length > 0) {
+      this.scheduleFlush();
+    }
+  }
+
+  private scheduleFlush(): void {
+    if (this.flushScheduled) return;
+    this.flushScheduled = true;
+    setTimeout(() => {
+      this.flushScheduled = false;
+      this.flush();
+    }, 0);
+  }
+}

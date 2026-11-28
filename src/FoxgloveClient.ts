@@ -95,6 +95,7 @@ import { connectAfterDisconnect } from './connectAfterDisconnect';
 import { base64ToUint8 } from './base64';
 import * as parameters from './parameters';
 import type { ParameterPort } from './parameters';
+import { ControlOutbox } from './ControlOutbox';
 import { getMaxLagMs, setModeGetter } from './EventLoopMonitor';
 import {
   type BandwidthTracker,
@@ -922,9 +923,16 @@ export class FoxgloveClient implements IProtocolClient {
 
   // Control-priority outbox. Twist / E-Stop publishes route through here
   // and get flushed at the top of every incoming WS message handler.
-  private static readonly CONTROL_FLUSH_BATCH = 3;
-  private controlOutbox: Array<{ channelId: number; data: Record<string, unknown> }> = [];
-  private controlFlushScheduled = false;
+  private readonly controlOutbox = new ControlOutbox<{
+    channelId: number;
+    data: Record<string, unknown>;
+  }>({
+    keyOf: (e) => e.channelId,
+    // No socket short-circuits before the global is read: a flush timer can
+    // fire after teardown in a runtime whose global WebSocket is gone.
+    isOpen: () => !!this.ws && this.ws.readyState === WebSocket.OPEN,
+    send: (e) => this.sendBinaryMessage(e.channelId, e.data),
+  });
 
   // Service calls
   private nextServiceCallId = 1;
@@ -1212,7 +1220,7 @@ export class FoxgloveClient implements IProtocolClient {
     //
     // Uncapped: anything left behind by a batched drain dies with the socket,
     // which is the same silent drop one tick later.
-    this.flushControlOutbox('all');
+    this.controlOutbox.flush('all');
 
     this.cleanup();
     this.setStatus('disconnected');
@@ -1721,25 +1729,9 @@ export class FoxgloveClient implements IProtocolClient {
     }
 
     if (options?.priority === 'control') {
-      // Conflate-on-replace by destination. If an entry for this channel is
-      // already pending, replace it with the new one rather than appending.
-      // Under sustained JS-thread saturation the outbox can accumulate dozens
-      // of stale control-priority publishes (e.g. a 30 Hz joystick streaming
-      // /cmd_vel while the thread is blocked by a camera decode); without
-      // conflation a release-the-joystick zero-Twist queued behind them
-      // drains LAST, so the robot keeps moving until every stale frame has
-      // been sent. With conflation the zero replaces the stale entry at the
-      // same slot and the robot stops in one WS send. The latest publish IS
-      // the latest intent — including a stop command. Insertion order across
-      // distinct topics is preserved (replace happens in place); only
-      // intra-topic duplicates collapse.
-      const existing = this.controlOutbox.findIndex((e) => e.channelId === clientChannelId);
-      if (existing >= 0) {
-        this.controlOutbox[existing] = { channelId: clientChannelId, data };
-      } else {
-        this.controlOutbox.push({ channelId: clientChannelId, data });
-      }
-      this.scheduleControlFlush();
+      // Conflates by channel: a pending publish on this channel is replaced
+      // in place (see ControlOutbox.enqueue).
+      this.controlOutbox.enqueue({ channelId: clientChannelId, data });
       return;
     }
 
@@ -1799,47 +1791,6 @@ export class FoxgloveClient implements IProtocolClient {
       held.settle();
     }
     this.heldTopics.clear();
-  }
-
-  private scheduleControlFlush(): void {
-    if (this.controlFlushScheduled) return;
-    this.controlFlushScheduled = true;
-    setTimeout(() => {
-      this.controlFlushScheduled = false;
-      this.flushControlOutbox();
-    }, 0);
-  }
-
-  /**
-   * Drain the control-priority outbox to the socket.
-   *
-   * `'batch'`, the live path, sends at most `CONTROL_FLUSH_BATCH` entries
-   * per tick and re-arms for the rest, so a saturated JS thread never
-   * spends an unbounded slice here.
-   *
-   * `'all'` ignores the cap and is for teardown only. There is no next
-   * tick to re-arm into: the socket closes as soon as the caller returns,
-   * so a re-armed flush finds it shut and clears the remainder unsent —
-   * silently dropping every E-Stop publish past the cap. Bounded by
-   * construction: the outbox conflates per destination, so its length is
-   * the number of distinct control-priority topics, not a burst.
-   */
-  private flushControlOutbox(mode: 'batch' | 'all' = 'batch'): void {
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
-      this.controlOutbox.length = 0;
-      return;
-    }
-    const budget = mode === 'all' ? Infinity : FoxgloveClient.CONTROL_FLUSH_BATCH;
-    let drained = 0;
-    while (this.controlOutbox.length > 0 && drained < budget) {
-      const entry = this.controlOutbox.shift();
-      if (!entry) break;
-      this.sendBinaryMessage(entry.channelId, entry.data);
-      drained++;
-    }
-    if (this.controlOutbox.length > 0) {
-      this.scheduleControlFlush();
-    }
   }
 
   ensureAdvertised(topic: string, schemaName: string): void {
@@ -2894,8 +2845,8 @@ export class FoxgloveClient implements IProtocolClient {
     // incoming message. Under heavy load, control publishes that landed in
     // the outbox while the previous parse held the thread now ride out
     // before this one starts. Cheap when outbox is empty.
-    if (this.controlOutbox.length > 0) {
-      this.flushControlOutbox();
+    if (this.controlOutbox.size > 0) {
+      this.controlOutbox.flush();
     }
 
     try {

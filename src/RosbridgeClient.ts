@@ -86,6 +86,7 @@ import { connectAfterDisconnect } from './connectAfterDisconnect';
 import * as parameters from './parameters';
 import type { ParameterPort } from './parameters';
 import { FragmentAssembler } from './rosbridgeFragments';
+import { ControlOutbox } from './ControlOutbox';
 import { getMaxLagMs, setModeGetter } from './EventLoopMonitor';
 import { matchesSchema } from './schemaName';
 import { bundledServiceSideDefinition, rawTypesDefinition } from './schemaDefinition';
@@ -416,9 +417,18 @@ export class RosbridgeClient implements IProtocolClient {
 
   private advertisedTopics = new Set<string>();
 
-  private static readonly CONTROL_FLUSH_BATCH = 3;
-  private controlOutbox: Array<{ op: 'publish'; topic: string; msg: Record<string, unknown> }> = [];
-  private controlFlushScheduled = false;
+  // Control-priority outbox, flushed at the top of every incoming message.
+  private readonly controlOutbox = new ControlOutbox<{
+    op: 'publish';
+    topic: string;
+    msg: Record<string, unknown>;
+  }>({
+    keyOf: (e) => e.topic,
+    // No socket short-circuits before the global is read: a flush timer can
+    // fire after teardown in a runtime whose global WebSocket is gone.
+    isOpen: () => !!this.ws && this.ws.readyState === WebSocket.OPEN,
+    send: (e) => this.send(e),
+  });
 
   private discoveredTopics: TopicInfo[] = [];
   private topicsRetryTimer: ReturnType<typeof setTimeout> | null = null;
@@ -602,7 +612,7 @@ export class RosbridgeClient implements IProtocolClient {
     // uncapped: anything a batched drain left behind dies with the socket
     // when the re-armed flush finds it closed, which is the same silent
     // drop one tick later.
-    this.flushControlOutbox('all');
+    this.controlOutbox.flush('all');
 
     // A disconnect() already waiting on the fence covers this one too: what
     // was written since sits behind its fence, so it fences again.
@@ -1201,67 +1211,13 @@ export class RosbridgeClient implements IProtocolClient {
     const payload = { op: 'publish' as const, topic, msg: data };
 
     if (options?.priority === 'control') {
-      // Conflate-on-replace by topic. Mirrors the FoxgloveClient outbox: if a
-      // control-priority publish for this topic is already pending, replace
-      // rather than append. Under JS-thread saturation a stop publish (zero
-      // Twist released by a joystick gesture-end, an E-Stop, etc.) drains
-      // in one WS send instead of behind every stale tick that piled up
-      // during the block. The latest publish IS the latest intent. Insertion
-      // order across distinct topics is preserved (replace in place); only
-      // intra-topic duplicates collapse.
-      const existing = this.controlOutbox.findIndex((e) => e.topic === topic);
-      if (existing >= 0) {
-        this.controlOutbox[existing] = payload;
-      } else {
-        this.controlOutbox.push(payload);
-      }
-      this.scheduleControlFlush();
+      // Conflates by topic: a pending publish on this topic is replaced in
+      // place (see ControlOutbox.enqueue).
+      this.controlOutbox.enqueue(payload);
       return;
     }
 
     this.send(payload);
-  }
-
-  private scheduleControlFlush(): void {
-    if (this.controlFlushScheduled) return;
-    this.controlFlushScheduled = true;
-    setTimeout(() => {
-      this.controlFlushScheduled = false;
-      this.flushControlOutbox();
-    }, 0);
-  }
-
-  /**
-   * Drain the control-priority outbox to the socket. Mirrors the
-   * FoxgloveClient flush.
-   *
-   * `'batch'`, the live path, sends at most `CONTROL_FLUSH_BATCH` entries
-   * per tick and re-arms for the rest, so a saturated JS thread never
-   * spends an unbounded slice here.
-   *
-   * `'all'` ignores the cap and is for teardown only. There is no next
-   * tick to re-arm into: the socket closes as soon as the caller returns,
-   * so a re-armed flush finds it shut and clears the remainder unsent —
-   * silently dropping every E-Stop publish past the cap. Bounded by
-   * construction: the outbox conflates per destination, so its length is
-   * the number of distinct control-priority topics, not a burst.
-   */
-  private flushControlOutbox(mode: 'batch' | 'all' = 'batch'): void {
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
-      this.controlOutbox.length = 0;
-      return;
-    }
-    const budget = mode === 'all' ? Infinity : RosbridgeClient.CONTROL_FLUSH_BATCH;
-    let drained = 0;
-    while (this.controlOutbox.length > 0 && drained < budget) {
-      const entry = this.controlOutbox.shift();
-      if (!entry) break;
-      this.send(entry);
-      drained++;
-    }
-    if (this.controlOutbox.length > 0) {
-      this.scheduleControlFlush();
-    }
   }
 
   ensureAdvertised(topic: string, schemaName: string): void {
@@ -1746,8 +1702,8 @@ export class RosbridgeClient implements IProtocolClient {
   // ── Private: message handling ──────────────────────────────────────────
 
   private handleMessage(raw: string | ArrayBuffer): void {
-    if (this.controlOutbox.length > 0) {
-      this.flushControlOutbox();
+    if (this.controlOutbox.size > 0) {
+      this.controlOutbox.flush();
     }
 
     if (this.fragments.pending > 0) this.fragments.sweep(Date.now());

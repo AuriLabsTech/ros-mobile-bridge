@@ -107,7 +107,7 @@ describe('FoxgloveClient — teardown unadvertises before closing', () => {
 
   it('sends it after the control-outbox drain, never before', async () => {
     // The consumer's zero Twist waits in the control outbox and is written by
-    // the synchronous `flushControlOutbox('all')` that runs before
+    // the synchronous `controlOutbox.flush('all')` that runs before
     // `cleanup()`. A binary MESSAGE_DATA frame on the wire ahead of the
     // unadvertise is what that ordering looks like from outside.
     const { client, socket } = await connected();
