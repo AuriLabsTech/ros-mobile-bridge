@@ -839,11 +839,12 @@ export interface SendActionGoalOptions {
  *   different protocol, or automatic reconnecting gave up after
  *   `maxReconnectAttempts`. Read the reason from `getLastError()`.
  *
- * When an established connection drops without `disconnect()`, the client
- * reconnects on its own: the status passes through `'disconnected'` or
- * `'error'` (depending on how the socket failed) and then `'connecting'`. A
- * failed first `connect()` is not retried; its promise rejects and retrying
- * is the caller's choice.
+ * When an established connection drops without `disconnect()`, the status
+ * goes to `'disconnected'` on both transports, however the socket failed,
+ * and the client reconnects on its own through `'connecting'`. A reconnect
+ * attempt that fails reports `'error'` and the next one follows, until
+ * `maxReconnectAttempts`. A failed first `connect()` is not retried; its
+ * promise rejects and retrying is the caller's choice.
  */
 export type ConnectionStatus = 'disconnected' | 'connecting' | 'connected' | 'error';
 
@@ -1236,6 +1237,9 @@ export interface ProtocolClientOptions {
  * `ProtocolClientOptions.logger`. The shape matches `console`, so
  * `{ logger: console }` works. Most lines start with the name of the part
  * that wrote them, for example `[FoxgloveClient]`.
+ *
+ * A method that throws is ignored: the line is lost and the client carries
+ * on as if the call had returned.
  */
 export interface ProtocolLogger {
   /** Routine progress: connects, discovery, reconnect attempts. */
@@ -2004,8 +2008,11 @@ export interface IProtocolClient {
    * if none. Read this on a `status === 'error'` transition to recover the
    * reason. In particular, a `ProtocolMismatchError` detected *after* connect
    * resolves (the rosbridge-points-at-Foxglove case) is surfaced only here,
-   * since there is no pending `connect()` promise left to reject. Cleared at
-   * the start of the next `connect()`.
+   * since there is no pending `connect()` promise left to reject. Cleared
+   * only at the start of the next `connect()`: automatic reconnect attempts
+   * keep it, so after a reconnect succeeds it can still name the last failure
+   * while the status is `'connected'`. A connection that drops does not set
+   * it.
    */
   getLastError(): Error | null;
 

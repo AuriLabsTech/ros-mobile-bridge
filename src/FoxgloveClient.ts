@@ -4037,7 +4037,6 @@ export class FoxgloveClient implements IProtocolClient {
 
   private handleConnectionError(error: Error): void {
     this.clearConnectionTimeout();
-    this.lastError = error;
 
     // Only auto-reconnect if the connection previously succeeded or a reconnect
     // cycle is already running. A failure on the *initial* connect rejects the
@@ -4047,6 +4046,11 @@ export class FoxgloveClient implements IProtocolClient {
     // can disconnect (ProtocolManager never stored the client).
     const wasConnected = this.status === 'connected';
     const reconnecting = this.reconnectAttempts > 0;
+    // A socket error on a live connection is a drop, the same drop a close
+    // reports: a browser fires 'error' before 'close' when a connection breaks
+    // abnormally. It reads 'disconnected', as on rosbridge, and is no failed
+    // attempt to record: 'error' and getLastError() are for those.
+    if (!wasConnected) this.lastError = error;
 
     if (this.connectReject) {
       this.connectReject(error);
@@ -4061,24 +4065,19 @@ export class FoxgloveClient implements IProtocolClient {
     if (wasConnected || reconnecting) {
       this.scheduleReconnect();
     }
-    this.setStatus('error');
+    this.setStatus(wasConnected ? 'disconnected' : 'error');
   }
 
   private handleClose(_code: number, _reason: string): void {
-    const wasConnected = this.status === 'connected';
-
-    // A close before the handshake completed leaves the connect promise
-    // pending; reject it so the caller's connect() flow doesn't hang. When
-    // wasConnected is true the promise already resolved (connectReject is
-    // null), so this only fires on the pre-handshake path.
+    // A close before the handshake completed is a failed attempt, as a
+    // refused socket is: the connect promise rejects, the reason is recorded,
+    // the status is 'error', and a reconnect cycle goes on. When the promise
+    // already resolved (connectReject is null) this is a drop instead.
     if (this.connectReject) {
-      // This attempt failed, so its reason replaces any earlier attempt's.
-      const error = new Error('Connection closed before the handshake completed');
-      this.lastError = error;
-      this.connectReject(error);
-      this.connectResolve = null;
-      this.connectReject = null;
+      this.handleConnectionError(new Error('Connection closed before the handshake completed'));
+      return;
     }
+    const wasConnected = this.status === 'connected';
 
     // Arm the reconnect before announcing, so a status listener's connect()
     // cancels it (see handleConnectionError).

@@ -457,7 +457,29 @@ describe.each(transports)('$name: getLastError() after a failed attempt', ({ mak
     expect(client.getLastError()).not.toBe(seen[0]);
     expect(client.getLastError()?.message).toMatch(/before the handshake/);
 
+    // It is one more failed attempt: announced as one, and the cycle goes on.
+    expect(seen).toHaveLength(2);
+    await advanceToReconnect(3);
+    expect(ws.getInstances()).toHaveLength(4);
+    open(ws.last());
+    await vi.advanceTimersByTimeAsync(0);
+    expect(client.getLastError()).toBe(seen[1]);
+
     await disconnectUnderFakeTimers(client);
+  });
+
+  it('a first connect whose socket closes before it is usable reports error and is not retried', async () => {
+    const client = make();
+    if (!(client instanceof FoxgloveClient)) return;
+    const statuses: string[] = [];
+    client.onStatusChange((s) => statuses.push(s));
+    const attempt = client.connect('ws://robot:9090');
+    ws.last().simulateOpen('foxglove.sdk.v1');
+    ws.last().simulateClose(1006, 'gone');
+    await expect(attempt).rejects.toThrow(/before the handshake/);
+    expect(statuses.at(-1)).toBe('error');
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(ws.getInstances()).toHaveLength(1);
   });
 
   it('keeps the last failure through the retries and after one succeeds, until the next connect()', async () => {
@@ -487,6 +509,58 @@ describe.each(transports)('$name: getLastError() after a failed attempt', ({ mak
     await disconnectUnderFakeTimers(client);
   });
 });
+
+describe.each(transports)(
+  '$name: a live connection that drops with a socket error',
+  ({ make, open }) => {
+    let ws: MockWebSocketHandle;
+
+    beforeEach(() => {
+      vi.useFakeTimers();
+      ws = installMockWebSocket();
+    });
+
+    afterEach(() => {
+      ws.restore();
+      vi.useRealTimers();
+    });
+
+    // A browser fires 'error' and then 'close' when a connection breaks
+    // abnormally (WHATWG "fail the WebSocket connection"); a clean close fires
+    // only 'close'. The same drop must read the same either way.
+    it.each([
+      { events: 'error then close', withError: true },
+      { events: 'close alone', withError: false },
+    ])(
+      'is announced once as disconnected, not error, and reconnects once ($events)',
+      async ({ withError }) => {
+        const client = make();
+        const first = client.connect('ws://robot:9090');
+        open(ws.last());
+        await first;
+        const statuses: string[] = [];
+        client.onStatusChange((s) => statuses.push(s));
+        statuses.length = 0; // drop the initial call with the current status
+
+        const socket = ws.last();
+        if (withError) socket.simulateError('connection reset');
+        // A client that detached its handlers on the error hears no close.
+        if (socket.onclose) socket.simulateClose(1006, 'gone');
+        expect(statuses).toEqual(['disconnected']);
+        expect(client.getLastError()).toBeNull();
+
+        await advanceToReconnect(1);
+        expect(ws.getInstances()).toHaveLength(2);
+        open(ws.last());
+        await vi.advanceTimersByTimeAsync(20_000); // no second reconnect armed
+        expect(ws.getInstances()).toHaveLength(2);
+        expect(statuses.at(-1)).toBe('connected');
+
+        await disconnectUnderFakeTimers(client);
+      },
+    );
+  },
+);
 
 describe.each(transports)('$name: a logger that throws', ({ make, open }) => {
   let ws: MockWebSocketHandle;
