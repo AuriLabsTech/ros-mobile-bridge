@@ -8,7 +8,15 @@
  * negotiates its subprotocol, sends serverInfo, AND delivers binary message
  * data. Deliberately implemented on raw WebSocket, not on the library under
  * test, so fixture health is never certified by the code being tested.
+ *
+ * The probes use the `ws` package on every Node version, not the runtime's
+ * global WebSocket: `ws` names the cause of a failure ("connect
+ * ECONNREFUSED ..."), where Node 22's built-in one gives the same fixed text
+ * ("Received network error or non-101 status code.") for every failure. The
+ * library tests still run on the global (`ws-global.ts`).
  */
+
+import { WebSocket } from 'ws';
 
 const ATTEMPT_TIMEOUT_MS = 10_000;
 const RETRY_DELAY_MS = 1_000;
@@ -18,13 +26,24 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 export type AttemptResult = { ok: boolean; detail: string };
 
 /**
- * Names a socket's error event by its `message`. Under `ws` (installed on
- * Node below 22) that is the cause, such as "connect ECONNREFUSED ...".
- * Node 22's built-in WebSocket (undici) gives the same fixed text for every
- * failure ("Received network error or non-101 status code.") and no cause,
- * so there a refused port and a dropped handshake still read the same.
+ * Parses a bridge's text frame, or returns the failure detail. A throw from a
+ * `ws` message listener is uncaught and would end the setup process.
  */
-function describeSocketError(event: unknown): string {
+function parseTextFrame<T>(text: string): T | string {
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    return `text frame is not JSON: ${text.slice(0, 80)}`;
+  }
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return `text frame is not a JSON object: ${text.slice(0, 80)}`;
+  }
+  return value as T;
+}
+
+/** Names a socket's error event by its `message`, the cause under `ws`. */
+export function describeSocketError(event: unknown): string {
   const message =
     typeof event === 'object' && event !== null && 'message' in event
       ? (event as { message: unknown }).message
@@ -97,7 +116,11 @@ export function rosbridgeAttempt(url: string, watchTopic: string): Promise<Attem
     };
     ws.onmessage = (event) => {
       if (typeof event.data !== 'string') return;
-      const frame = JSON.parse(event.data) as { op?: string; id?: string; topic?: string };
+      const frame = parseTextFrame<{ op?: string; id?: string; topic?: string }>(event.data);
+      if (typeof frame === 'string') {
+        finish(false, frame);
+        return;
+      }
       if (frame.op === 'service_response' && frame.id === 'ready') gotTopics = true;
       if (frame.op === 'publish' && frame.topic === watchTopic) published += 1;
       if (gotTopics && published >= 2) {
@@ -152,14 +175,19 @@ export function readInitAck(bytes: Uint8Array, expectedVersion: number): Attempt
  * Opens a raw WebSocket to a Zenoh router's `ws/` listener, sends one
  * InitSyn and reads the reply. `ok` when the reply is an InitAck carrying
  * `expectedVersion`; the detail names what arrived otherwise. No session is
- * opened (no OpenSyn), so the router keeps no state for it.
+ * opened (no OpenSyn), so the router keeps no state for it. `Socket` is
+ * `ws` for the readiness wait; the Zenoh smoke test passes the runtime's
+ * global WebSocket, the path the library's Zenoh client will use. That global
+ * is undici only on Node 22 and later (integration CI); below 22 the test
+ * setup installs `ws` as the global, so the two paths are the same there.
  */
 export function zenohInitAckAttempt(
   url: string,
   expectedVersion = ZENOH_PROTOCOL_VERSION,
+  Socket: typeof WebSocket = WebSocket,
 ): Promise<AttemptResult> {
   return new Promise((resolve) => {
-    const ws = new WebSocket(url);
+    const ws = new Socket(url);
     ws.binaryType = 'arraybuffer';
     let settled = false;
 
@@ -252,30 +280,30 @@ export function foxgloveAttempt(url: string, watchTopic: string): Promise<Attemp
       ATTEMPT_TIMEOUT_MS,
     );
 
-    ws.onopen = () => {
-      if (ws.protocol !== 'foxglove.sdk.v1') {
-        finish(false, `unexpected subprotocol "${ws.protocol}"`);
+    // No subprotocol check on open: `ws` fails the handshake itself when the
+    // bridge sends none or another one, and that arrives as a socket error.
+    const onText = (text: string) => {
+      const frame = parseTextFrame<{
+        op?: string;
+        channels?: Array<{ id: number; topic: string }>;
+      }>(text);
+      if (typeof frame === 'string') {
+        finish(false, frame);
+        return;
       }
+      if (frame.op === 'serverInfo') gotServerInfo = true;
+      if (frame.op !== 'advertise' || subscribed) return;
+      const channel = frame.channels?.find((c) => c.topic === watchTopic);
+      if (!channel) return;
+      subscribed = true;
+      ws.send(
+        JSON.stringify({ op: 'subscribe', subscriptions: [{ id: SUB_ID, channelId: channel.id }] }),
+      );
     };
+
     ws.onmessage = (event) => {
       if (typeof event.data === 'string') {
-        const frame = JSON.parse(event.data) as {
-          op?: string;
-          channels?: Array<{ id: number; topic: string }>;
-        };
-        if (frame.op === 'serverInfo') gotServerInfo = true;
-        if (frame.op === 'advertise' && !subscribed) {
-          const channel = frame.channels?.find((c) => c.topic === watchTopic);
-          if (channel) {
-            subscribed = true;
-            ws.send(
-              JSON.stringify({
-                op: 'subscribe',
-                subscriptions: [{ id: SUB_ID, channelId: channel.id }],
-              }),
-            );
-          }
-        }
+        onText(event.data);
         return;
       }
       // Binary MessageData: opcode 0x01, then subscription id as u32 LE.

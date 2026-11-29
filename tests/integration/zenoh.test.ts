@@ -1,6 +1,6 @@
 import { describe, expect, inject, it } from 'vitest';
 import { RMW } from './helpers/fixture';
-import { zenohInitAckAttempt } from './helpers/readiness';
+import { ZENOH_PROTOCOL_VERSION, zenohInitAckAttempt } from './helpers/readiness';
 
 /**
  * Native Zenoh against the fixture's own `rmw_zenohd`, over the router's
@@ -20,7 +20,12 @@ describe.runIf(RMW === 'rmw_zenoh_cpp')('Zenoh router over WebSocket', () => {
   it('answers an InitSyn with an InitAck in protocol version 9', async () => {
     const url = inject('zenohUrl');
     expect(url).toBeDefined();
-    const result = await zenohInitAckAttempt(url!);
+    // The runtime's global socket, not the readiness probes' `ws`: undici on
+    // Node 22 and later (integration CI), `ws` again below 22.
+    const globalSocket = globalThis.WebSocket as unknown as Parameters<
+      typeof zenohInitAckAttempt
+    >[2];
+    const result = await zenohInitAckAttempt(url!, ZENOH_PROTOCOL_VERSION, globalSocket);
     expect(result).toEqual({ ok: true, detail: 'ready' });
   });
 });
