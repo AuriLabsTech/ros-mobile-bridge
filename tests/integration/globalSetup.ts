@@ -17,7 +17,45 @@ import {
 import { waitForFoxglove, waitForRosbridge, waitForZenoh } from './helpers/readiness';
 import { ensureWebSocket } from './helpers/ws-global';
 
+/** Host port per container port, as resolved before the readiness waits. */
+type ResolvedPorts = Map<number, number>;
+
+/** How long a diagnostic port lookup may take before teardown goes ahead. */
+const DIAGNOSTIC_LOOKUP_TIMEOUT_MS = 5_000;
+
+async function resolveUrl(ports: ResolvedPorts, containerPort: number): Promise<string> {
+  const hostPort = await mappedPort(containerPort);
+  ports.set(containerPort, hostPort);
+  return `ws://127.0.0.1:${hostPort}`;
+}
+
+/**
+ * Runs readiness waits; when one fails, asks Docker for every port again and
+ * prints both values, so a port that moved after it was resolved shows in
+ * the log. The lookup is a diagnostic: its own failure is printed, never
+ * thrown, and the wait's error is the one that propagates.
+ */
+async function withPortReport(ports: ResolvedPorts, waits: () => Promise<void>): Promise<void> {
+  try {
+    await waits();
+  } catch (err) {
+    const lines = await Promise.all(
+      [...ports].map(async ([containerPort, atStart]) => {
+        const now = await mappedPort(containerPort, DIAGNOSTIC_LOOKUP_TIMEOUT_MS).then(
+          (port) => `${port} now`,
+          (lookupErr: unknown) =>
+            `lookup failed: ${lookupErr instanceof Error ? lookupErr.message : String(lookupErr)}`,
+        );
+        return `  ${containerPort} -> ${atStart} at start, ${now}`;
+      }),
+    );
+    console.log(`Host ports after a failed readiness wait:\n${lines.join('\n')}`);
+    throw err;
+  }
+}
+
 export default async function setup({ provide }: GlobalSetupContext): Promise<() => Promise<void>> {
+  const ports: ResolvedPorts = new Map();
   await ensureWebSocket();
   console.log(`docker info answered in ${await assertDockerAvailable()} ms`);
   // composeUp sits inside the try: a fixture that fails to start still has
@@ -29,17 +67,19 @@ export default async function setup({ provide }: GlobalSetupContext): Promise<()
     const versions = await bridgeVersions().catch((err: unknown) => `unavailable: ${String(err)}`);
     console.log(`Bridge versions under test:\n${versions}`);
 
-    const rosbridgeUrl = `ws://127.0.0.1:${await mappedPort(9090)}`;
-    const foxgloveUrl = `ws://127.0.0.1:${await mappedPort(8765)}`;
-    const foxgloveSdkUrl = `ws://127.0.0.1:${await mappedPort(8766)}`;
-    const foxgloveHiddenUrl = `ws://127.0.0.1:${await mappedPort(8767)}`;
-    const foxgloveNoPublishUrl = `ws://127.0.0.1:${await mappedPort(8768)}`;
+    const rosbridgeUrl = await resolveUrl(ports, 9090);
+    const foxgloveUrl = await resolveUrl(ports, 8765);
+    const foxgloveSdkUrl = await resolveUrl(ports, 8766);
+    const foxgloveHiddenUrl = await resolveUrl(ports, 8767);
+    const foxgloveNoPublishUrl = await resolveUrl(ports, 8768);
 
-    await waitForRosbridge(rosbridgeUrl, '/chatter');
-    await waitForFoxglove(foxgloveUrl, '/chatter');
-    await waitForFoxglove(foxgloveSdkUrl, '/sdk/image');
-    await waitForFoxglove(foxgloveHiddenUrl, '/chatter');
-    await waitForFoxglove(foxgloveNoPublishUrl, '/chatter');
+    await withPortReport(ports, async () => {
+      await waitForRosbridge(rosbridgeUrl, '/chatter');
+      await waitForFoxglove(foxgloveUrl, '/chatter');
+      await waitForFoxglove(foxgloveSdkUrl, '/sdk/image');
+      await waitForFoxglove(foxgloveHiddenUrl, '/chatter');
+      await waitForFoxglove(foxgloveNoPublishUrl, '/chatter');
+    });
 
     provide('rosbridgeUrl', rosbridgeUrl);
     provide('foxgloveUrl', foxgloveUrl);
@@ -50,8 +90,8 @@ export default async function setup({ provide }: GlobalSetupContext): Promise<()
     // Only the Zenoh router listens on 7448; under the DDS middlewares there
     // is nothing to wait for, and the Zenoh tests skip.
     if (RMW === 'rmw_zenoh_cpp') {
-      const zenohUrl = `ws://127.0.0.1:${await mappedPort(7448)}`;
-      await waitForZenoh(zenohUrl);
+      const zenohUrl = await resolveUrl(ports, 7448);
+      await withPortReport(ports, () => waitForZenoh(zenohUrl));
       provide('zenohUrl', zenohUrl);
     }
   } catch (err) {

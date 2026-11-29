@@ -128,9 +128,12 @@ export async function composeDown(): Promise<void> {
   await compose(['down', '-v', '--remove-orphans'], 120_000);
 }
 
-/** Resolves the ephemeral host port mapped to a container port. */
-export async function mappedPort(containerPort: number): Promise<number> {
-  const out = await compose(['port', 'bridge', String(containerPort)]);
+/**
+ * Resolves the ephemeral host port mapped to a container port. A diagnostic
+ * lookup passes a shorter `timeoutMs` so it cannot hold up teardown.
+ */
+export async function mappedPort(containerPort: number, timeoutMs = 60_000): Promise<number> {
+  const out = await compose(['port', 'bridge', String(containerPort)], timeoutMs);
   const firstLine = out.split('\n')[0] ?? '';
   const port = Number(firstLine.slice(firstLine.lastIndexOf(':') + 1));
   if (!Number.isInteger(port) || port <= 0) {

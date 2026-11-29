@@ -17,6 +17,23 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 export type AttemptResult = { ok: boolean; detail: string };
 
+/**
+ * Names a socket's error event by its `message`. Under `ws` (installed on
+ * Node below 22) that is the cause, such as "connect ECONNREFUSED ...".
+ * Node 22's built-in WebSocket (undici) gives the same fixed text for every
+ * failure ("Received network error or non-101 status code.") and no cause,
+ * so there a refused port and a dropped handshake still read the same.
+ */
+function describeSocketError(event: unknown): string {
+  const message =
+    typeof event === 'object' && event !== null && 'message' in event
+      ? (event as { message: unknown }).message
+      : undefined;
+  return typeof message === 'string' && message !== ''
+    ? `socket error: ${message}`
+    : 'socket error (no message)';
+}
+
 async function withDeadline(
   name: string,
   deadlineMs: number,
@@ -42,10 +59,11 @@ export async function waitForRosbridge(
   watchTopic: string,
   deadlineMs = 120_000,
 ): Promise<void> {
-  await withDeadline('rosbridge', deadlineMs, () => rosbridgeAttempt(url, watchTopic));
+  await withDeadline(`rosbridge at ${url}`, deadlineMs, () => rosbridgeAttempt(url, watchTopic));
 }
 
-function rosbridgeAttempt(url: string, watchTopic: string): Promise<AttemptResult> {
+/** One rosbridge readiness attempt; exported so its verdicts can be unit-tested. */
+export function rosbridgeAttempt(url: string, watchTopic: string): Promise<AttemptResult> {
   return new Promise((resolve) => {
     const ws = new WebSocket(url);
     let gotTopics = false;
@@ -87,7 +105,7 @@ function rosbridgeAttempt(url: string, watchTopic: string): Promise<AttemptResul
         finish(true, 'ready');
       }
     };
-    ws.onerror = () => finish(false, 'socket error');
+    ws.onerror = (event) => finish(false, describeSocketError(event));
     ws.onclose = () => finish(false, 'socket closed before ready');
   });
 }
@@ -171,7 +189,7 @@ export function zenohInitAckAttempt(
       const verdict = readInitAck(new Uint8Array(event.data as ArrayBuffer), expectedVersion);
       finish(verdict.ok, verdict.detail);
     };
-    ws.onerror = () => finish(false, 'socket error');
+    ws.onerror = (event) => finish(false, describeSocketError(event));
     ws.onclose = () => finish(false, 'socket closed before InitAck');
   });
 }
@@ -197,10 +215,13 @@ export async function waitForFoxglove(
   watchTopic: string,
   deadlineMs = 120_000,
 ): Promise<void> {
-  await withDeadline('foxglove_bridge', deadlineMs, () => foxgloveAttempt(url, watchTopic));
+  await withDeadline(`foxglove_bridge at ${url}`, deadlineMs, () =>
+    foxgloveAttempt(url, watchTopic),
+  );
 }
 
-function foxgloveAttempt(url: string, watchTopic: string): Promise<AttemptResult> {
+/** One foxglove_bridge readiness attempt; exported so its verdicts can be unit-tested. */
+export function foxgloveAttempt(url: string, watchTopic: string): Promise<AttemptResult> {
   return new Promise((resolve) => {
     const ws = new WebSocket(url, ['foxglove.sdk.v1']);
     ws.binaryType = 'arraybuffer';
@@ -264,7 +285,7 @@ function foxgloveAttempt(url: string, watchTopic: string): Promise<AttemptResult
         if (gotServerInfo) finish(true, 'ready');
       }
     };
-    ws.onerror = () => finish(false, 'socket error');
+    ws.onerror = (event) => finish(false, describeSocketError(event));
     ws.onclose = () => finish(false, 'socket closed before ready');
   });
 }

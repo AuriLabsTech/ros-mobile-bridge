@@ -19,22 +19,32 @@ const fixture = vi.hoisted(() => ({
   bridgeVersions: vi.fn(async () => ''),
   composeDown: vi.fn(async () => {}),
   composeUp: vi.fn(async () => {}),
-  mappedPort: vi.fn(async () => 1),
+  mappedPort: vi.fn(async (_containerPort: number, _timeoutMs?: number) => 1),
 }));
 
 vi.mock('./integration/helpers/fixture', () => fixture);
 vi.mock('./integration/helpers/ws-global', () => ({ ensureWebSocket: vi.fn(async () => {}) }));
-vi.mock('./integration/helpers/readiness', () => ({
+const readiness = vi.hoisted(() => ({
   waitForFoxglove: vi.fn(async () => {}),
   waitForRosbridge: vi.fn(async () => {}),
   waitForZenoh: vi.fn(async () => {}),
 }));
+
+vi.mock('./integration/helpers/readiness', () => readiness);
 
 const context = { provide: vi.fn() } as unknown as Parameters<typeof setup>[0];
 
 describe('integration global setup', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    // clearAllMocks keeps implementations; the port tests replace this one.
+    fixture.mappedPort.mockReset();
+    fixture.mappedPort.mockImplementation(async () => 1);
+    // A one-shot failure a test queued but never reached must not leak on.
+    for (const wait of Object.values(readiness)) {
+      wait.mockReset();
+      wait.mockImplementation(async () => {});
+    }
     vi.spyOn(console, 'log').mockImplementation(() => {});
   });
 
@@ -55,6 +65,48 @@ describe('integration global setup', () => {
   it('tears down when a readiness step fails', async () => {
     fixture.assertUjsonPresent.mockRejectedValueOnce(new Error('no ujson'));
     await expect(setup(context)).rejects.toThrow('no ujson');
+    expect(fixture.composeDown).toHaveBeenCalledTimes(1);
+  });
+
+  it('prints each host port as resolved and as Docker maps it now when a wait fails', async () => {
+    fixture.mappedPort.mockImplementation(async (containerPort: number) => containerPort + 30000);
+    readiness.waitForFoxglove.mockImplementationOnce(async () => {
+      // The port moved after it was resolved.
+      fixture.mappedPort.mockImplementation(async (containerPort: number) =>
+        containerPort === 8765 ? 40000 : containerPort + 30000,
+      );
+      throw new Error('foxglove_bridge at ws://127.0.0.1:38765 not ready');
+    });
+    await expect(setup(context)).rejects.toThrow('not ready');
+    const printed = vi
+      .mocked(console.log)
+      .mock.calls.map((call) => String(call[0]))
+      .join('\n');
+    expect(printed).toContain('8765 -> 38765 at start, 40000 now');
+    expect(printed).toContain('9090 -> 39090 at start, 39090 now');
+    expect(fixture.composeDown).toHaveBeenCalledTimes(1);
+  });
+
+  it('caps each port lookup after a failed wait at 5 s, so teardown is not held up', async () => {
+    readiness.waitForFoxglove.mockRejectedValueOnce(new Error('not ready'));
+    await expect(setup(context)).rejects.toThrow('not ready');
+    // Five lookups before the waits, then the five diagnostic ones.
+    const diagnostic = fixture.mappedPort.mock.calls.slice(5);
+    expect(diagnostic).toHaveLength(5);
+    for (const call of diagnostic) expect(call[1]).toBe(5_000);
+  });
+
+  it('still tears down when the port lookup after a failed wait fails too', async () => {
+    readiness.waitForRosbridge.mockImplementationOnce(async () => {
+      fixture.mappedPort.mockRejectedValue(new Error('compose port timed out'));
+      throw new Error('rosbridge not ready');
+    });
+    await expect(setup(context)).rejects.toThrow('rosbridge not ready');
+    const printed = vi
+      .mocked(console.log)
+      .mock.calls.map((call) => String(call[0]))
+      .join('\n');
+    expect(printed).toContain('9090 -> 1 at start, lookup failed: compose port timed out');
     expect(fixture.composeDown).toHaveBeenCalledTimes(1);
   });
 
