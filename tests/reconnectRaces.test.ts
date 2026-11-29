@@ -330,6 +330,164 @@ describe.each(transports)('$name: giving up after the last reconnect attempt', (
   });
 });
 
+describe.each(transports)('$name: getLastError() after a failed attempt', ({ make, open }) => {
+  let ws: MockWebSocketHandle;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    ws = installMockWebSocket();
+  });
+
+  afterEach(() => {
+    ws.restore();
+    vi.useRealTimers();
+  });
+
+  /** Records what getLastError() returns inside each 'error' announcement. */
+  function errorsSeenOnError(client: ReturnType<typeof make>): (Error | null)[] {
+    const seen: (Error | null)[] = [];
+    client.onStatusChange((s) => {
+      if (s === 'error') seen.push(client.getLastError());
+    });
+    return seen;
+  }
+
+  it('names the reason when the first connect is refused', async () => {
+    const client = make();
+    const seen = errorsSeenOnError(client);
+    const attempt = client.connect('ws://robot:9090');
+    ws.last().simulateError('refused');
+    await expect(attempt).rejects.toThrow();
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).toBeInstanceOf(Error);
+    expect(client.getLastError()).toBe(seen[0]);
+  });
+
+  it('names the reason when the first connect times out', async () => {
+    const client = make();
+    const seen = errorsSeenOnError(client);
+    const attempt = client.connect('ws://robot:9090');
+    const settled = expect(attempt).rejects.toThrow(/timeout/i);
+    await vi.advanceTimersByTimeAsync(60_000);
+    await settled;
+    expect(seen).toHaveLength(1);
+    expect(seen[0]?.message).toMatch(/timeout/i);
+  });
+
+  it('names the reason when the socket constructor throws', async () => {
+    const client = make();
+    const seen = errorsSeenOnError(client);
+    const globalAny = globalThis as { WebSocket?: unknown };
+    const mock = globalAny.WebSocket;
+    globalAny.WebSocket = function ThrowingWebSocket(): never {
+      throw new Error('network unreachable');
+    };
+    try {
+      await expect(client.connect('ws://robot:9090')).rejects.toThrow('network unreachable');
+    } finally {
+      globalAny.WebSocket = mock;
+    }
+    expect(seen).toHaveLength(1);
+    expect(seen[0]?.message).toBe('network unreachable');
+  });
+
+  it('names the reason when a reconnect attempt is refused', async () => {
+    const client = make();
+    const first = client.connect('ws://robot:9090');
+    open(ws.last());
+    await first;
+    ws.last().simulateClose(1006, 'gone');
+    const seen = errorsSeenOnError(client);
+
+    await advanceToReconnect(1);
+    ws.last().simulateError('refused');
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).toBeInstanceOf(Error);
+
+    await disconnectUnderFakeTimers(client);
+  });
+
+  it('still names the reason after giving up', async () => {
+    const client = make();
+    const first = client.connect('ws://robot:9090');
+    open(ws.last());
+    await first;
+    ws.last().simulateClose(1006, 'gone');
+    const statuses: string[] = [];
+    client.onStatusChange((s) => statuses.push(s));
+    const seen = errorsSeenOnError(client);
+    for (let attempt = 1; attempt <= client.maxReconnectAttempts; attempt++) {
+      await advanceToReconnect(attempt);
+      ws.last().simulateError('refused');
+    }
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(statuses.at(-1)).toBe('error');
+    expect(ws.getInstances()).toHaveLength(1 + client.maxReconnectAttempts);
+    // Each attempt names its own failure, and the last one is what remains.
+    expect(seen).toHaveLength(client.maxReconnectAttempts);
+    expect(new Set(seen).size).toBe(seen.length);
+    expect(seen.every((e) => e instanceof Error)).toBe(true);
+    expect(client.getLastError()).toBe(seen.at(-1));
+
+    await disconnectUnderFakeTimers(client);
+  });
+
+  // Foxglove WebSocket only: on rosbridge an open socket is already usable,
+  // so the attempt has no stage between open and connected to fail in.
+  it('a reconnect attempt that opens and closes before it is usable does not keep the earlier reason', async () => {
+    const client = make();
+    if (!(client instanceof FoxgloveClient)) return;
+    const first = client.connect('ws://robot:9090');
+    open(ws.last());
+    await first;
+    ws.last().simulateClose(1006, 'gone');
+    const seen = errorsSeenOnError(client);
+
+    await advanceToReconnect(1);
+    ws.last().simulateError('refused');
+    expect(seen).toHaveLength(1);
+
+    // The bridge accepts the socket, then exits before the client can use it
+    // (on Foxglove WebSocket, before serverInfo arrives).
+    await advanceToReconnect(2);
+    const attempt = ws.last();
+    attempt.simulateOpen('foxglove.sdk.v1');
+    attempt.simulateClose(1006, 'gone');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(client.getLastError()).not.toBe(seen[0]);
+    expect(client.getLastError()?.message).toMatch(/before the handshake/);
+
+    await disconnectUnderFakeTimers(client);
+  });
+
+  it('keeps the last failure through the retries and after one succeeds, until the next connect()', async () => {
+    const client = make();
+    const first = client.connect('ws://robot:9090');
+    open(ws.last());
+    await first;
+    ws.last().simulateClose(1006, 'gone');
+    const seen = errorsSeenOnError(client);
+
+    await advanceToReconnect(1);
+    ws.last().simulateError('refused');
+    expect(seen).toHaveLength(1);
+
+    await advanceToReconnect(2); // the next attempt is connecting
+    expect(client.getLastError()).toBe(seen[0]);
+    open(ws.last());
+    await vi.advanceTimersByTimeAsync(0);
+    expect(client.getLastError()).toBe(seen[0]);
+
+    await disconnectUnderFakeTimers(client);
+    const again = client.connect('ws://robot:9090');
+    expect(client.getLastError()).toBeNull();
+    open(ws.last());
+    await again;
+
+    await disconnectUnderFakeTimers(client);
+  });
+});
+
 describe.each(transports)('$name: a logger that throws', ({ make, open }) => {
   let ws: MockWebSocketHandle;
 

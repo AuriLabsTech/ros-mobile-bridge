@@ -1615,8 +1615,12 @@ export class RosbridgeClient implements IProtocolClient {
         this.connectionTimeoutTimer = setTimeout(() => {
           this.log(`Connection timeout after ${CONNECTION_TIMEOUT_MS}ms`);
           const reconnecting = this.reconnectAttempts > 0;
-          settleReject(new Error(`Connection timeout after ${CONNECTION_TIMEOUT_MS}ms`));
+          const error = new Error(`Connection timeout after ${CONNECTION_TIMEOUT_MS}ms`);
+          settleReject(error);
           this.cleanup();
+          // Set before announcing, so getLastError() is readable from inside
+          // the 'error' listener.
+          this.lastError = error;
           // Only auto-reconnect mid-cycle; a failed initial connect rejects the
           // caller and stops, leaving first-connect retry to the consumer.
           // Armed before announcing, so a status listener's connect() cancels it.
@@ -1657,8 +1661,10 @@ export class RosbridgeClient implements IProtocolClient {
           if (this.status === 'connecting') {
             const reconnecting = this.reconnectAttempts > 0;
             this.clearConnectionTimeout();
-            settleReject(new Error(`Rosbridge error: ${detail}`));
+            const error = new Error(`Rosbridge error: ${detail}`);
+            settleReject(error);
             this.cleanup();
+            this.lastError = error;
             // Only auto-reconnect mid-cycle; a failed initial connect rejects
             // the caller and stops, leaving first-connect retry to the consumer.
             // Armed before announcing, so a status listener's connect() cancels it.
@@ -1694,6 +1700,7 @@ export class RosbridgeClient implements IProtocolClient {
         const error = err instanceof Error ? err : new Error(String(err));
         settleReject(error);
         this.cleanup();
+        this.lastError = error;
         // A constructor that throws mid-cycle is one more failed attempt, as
         // in the timeout and error paths; armed before announcing.
         if (reconnecting) this.scheduleReconnect();

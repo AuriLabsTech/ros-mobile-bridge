@@ -1121,6 +1121,9 @@ export class FoxgloveClient implements IProtocolClient {
     if (this.reconnectTimer === null || target !== this.url) this.reconnectAttempts = 0;
     this.url = target;
     this.intentionalDisconnect = false;
+    // Only here, as the getLastError() TSDoc says: an automatic reconnect
+    // attempt keeps the reason the previous one failed.
+    this.lastError = null;
 
     this.log(`Opening WebSocket to ${this.url}...`);
     let attempt = this.performConnect();
@@ -2771,7 +2774,6 @@ export class FoxgloveClient implements IProtocolClient {
 
   private performConnect(): Promise<void> {
     this.cleanup();
-    this.lastError = null;
     this.setStatus('connecting');
 
     return new Promise<void>((resolve, reject) => {
@@ -4070,7 +4072,10 @@ export class FoxgloveClient implements IProtocolClient {
     // wasConnected is true the promise already resolved (connectReject is
     // null), so this only fires on the pre-handshake path.
     if (this.connectReject) {
-      this.connectReject(new Error('Connection closed before the handshake completed'));
+      // This attempt failed, so its reason replaces any earlier attempt's.
+      const error = new Error('Connection closed before the handshake completed');
+      this.lastError = error;
+      this.connectReject(error);
       this.connectResolve = null;
       this.connectReject = null;
     }
