@@ -113,8 +113,7 @@ import { jsonSchemaToTemplate } from './jsonSchemaToTemplate';
 import { getBundledServiceSchema } from './builtinSchemas';
 import { ProtobufReader } from './protobufReader';
 import { randomBytes } from './randomBytes';
-
-const NOOP_LOGGER: ProtocolLogger = { log() {}, warn() {}, error() {} };
+import { safeLogger } from './safeLogger';
 
 // Module-level singletons. `new TextEncoder()` / `new TextDecoder()` are
 // cheap but not free, and the per-message hot path constructs one per call
@@ -838,7 +837,7 @@ export class FoxgloveClient implements IProtocolClient {
     validateBackgroundIntervalMs('latencyProbeMs', options?.latencyProbeMs);
     this.readTopicEndpoints = options?.readTopicEndpoints ?? false;
     this.onLatency = options?.onLatency;
-    this.logger = options?.logger ?? NOOP_LOGGER;
+    this.logger = safeLogger(options?.logger);
     this.getThrottleMode = options?.getThrottleMode ?? (() => 'auto');
     this.presets = buildEffectivePresets(options?.presetOverrides, this.logger);
     // Wire the EventLoopMonitor's mode getter from our own throttle-mode
@@ -4094,6 +4093,7 @@ export class FoxgloveClient implements IProtocolClient {
       // No 'error' here: every caller that can reach the limit announces it
       // next, and a second announcement calls a reconnecting listener twice.
       if (this.reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
+        this.log(`Max reconnect attempts (${MAX_RECONNECT_ATTEMPTS}) reached.`);
         this.logger.warn(
           `[FoxgloveClient] Max reconnect attempts (${MAX_RECONNECT_ATTEMPTS}) reached`,
         );

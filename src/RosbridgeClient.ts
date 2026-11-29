@@ -99,8 +99,7 @@ import {
   recordBytes,
   setTrackerToDeepest,
 } from './SubscriptionBandwidth';
-
-const NOOP_LOGGER: ProtocolLogger = { log() {}, warn() {}, error() {} };
+import { safeLogger } from './safeLogger';
 
 // Module-level decoder singleton — see the FoxgloveClient comment for the
 // rationale; same reasoning for the rosbridge binary-frame path.
@@ -384,7 +383,7 @@ export class RosbridgeClient implements IProtocolClient {
     this.latencyProbeMs = options?.latencyProbeMs ?? DEFAULT_BACKGROUND_INTERVAL_MS;
     this.readTopicEndpoints = options?.readTopicEndpoints ?? false;
     this.onLatency = options?.onLatency;
-    this.logger = options?.logger ?? NOOP_LOGGER;
+    this.logger = safeLogger(options?.logger);
     this.getThrottleMode = options?.getThrottleMode ?? (() => 'auto');
     this.presets = buildEffectivePresets(options?.presetOverrides, this.logger);
     // Wire the EventLoopMonitor's mode getter from our own throttle-mode
@@ -1690,10 +1689,14 @@ export class RosbridgeClient implements IProtocolClient {
           this.handleMessage(event.data as string | ArrayBuffer);
         };
       } catch (err) {
+        const reconnecting = this.reconnectAttempts > 0;
         this.clearConnectionTimeout();
         const error = err instanceof Error ? err : new Error(String(err));
         settleReject(error);
         this.cleanup();
+        // A constructor that throws mid-cycle is one more failed attempt, as
+        // in the timeout and error paths; armed before announcing.
+        if (reconnecting) this.scheduleReconnect();
         this.setStatus('error');
       }
     });
@@ -2502,6 +2505,9 @@ export class RosbridgeClient implements IProtocolClient {
       // next, and a second announcement calls a reconnecting listener twice.
       if (this.reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
         this.log(`Max reconnect attempts (${MAX_RECONNECT_ATTEMPTS}) reached.`);
+        this.logger.warn(
+          `[RosbridgeClient] Max reconnect attempts (${MAX_RECONNECT_ATTEMPTS}) reached`,
+        );
       }
       return;
     }
@@ -2708,15 +2714,7 @@ export class RosbridgeClient implements IProtocolClient {
   private log(message: string): void {
     const timestamp = new Date().toISOString().substring(11, 23);
     const formatted = `[${timestamp}] ${message}`;
-    // A consumer's logger must never break protocol operation. A throwing
-    // logger here previously propagated out of hot paths (e.g. the connection
-    // handshake and the inbound message handler), which is one way the terminal
-    // protocol-mismatch status could be lost (RMB-45).
-    try {
-      this.logger.log(`[RosbridgeClient] ${formatted}`);
-    } catch {
-      // ignore
-    }
+    this.logger.log(`[RosbridgeClient] ${formatted}`); // guarded: see safeLogger
     for (const cb of this.logListeners) {
       try {
         cb(formatted);

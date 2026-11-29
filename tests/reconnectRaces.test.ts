@@ -24,7 +24,7 @@ const quiet = { logger: { log() {}, warn() {}, error() {} } };
 const transports = [
   {
     name: 'FoxgloveClient',
-    make: () => new FoxgloveClient(quiet),
+    make: (options = quiet) => new FoxgloveClient(options),
     open: (s: Socket): void => {
       s.simulateOpen('foxglove.sdk.v1');
       s.simulateMessage(JSON.stringify({ op: 'serverInfo', name: '', capabilities: [] }));
@@ -33,7 +33,7 @@ const transports = [
   },
   {
     name: 'RosbridgeClient',
-    make: () => new RosbridgeClient(quiet),
+    make: (options = quiet) => new RosbridgeClient(options),
     open: (s: Socket): void => s.simulateOpen(),
   },
 ];
@@ -233,5 +233,140 @@ describe.each(transports)('$name: a connect() during the reconnect wait', ({ mak
     ws.last().simulateClose(1006, 'gone');
     await vi.advanceTimersByTimeAsync(20_000);
     expect(ws.getInstances()).toHaveLength(1);
+  });
+
+  it('a reconnect attempt whose socket constructor throws leaves the cycle running', async () => {
+    const client = make();
+    let status = '';
+    client.onStatusChange((s) => (status = s));
+    await connectedThenDropped(client);
+
+    // The runtime refuses to build the socket for this one attempt (for
+    // example a network stack that throws while the interface is down).
+    const globalAny = globalThis as { WebSocket?: unknown };
+    const mock = globalAny.WebSocket;
+    globalAny.WebSocket = function ThrowingWebSocket(): never {
+      throw new Error('network unreachable');
+    };
+    try {
+      await advanceToReconnect(1);
+    } finally {
+      globalAny.WebSocket = mock;
+    }
+    expect(ws.getInstances()).toHaveLength(1);
+    expect(status).toBe('error');
+
+    await advanceToReconnect(2); // the backoff tries again
+    expect(ws.getInstances()).toHaveLength(2);
+    open(ws.last());
+    await vi.advanceTimersByTimeAsync(0);
+    expect(status).toBe('connected');
+
+    await disconnectUnderFakeTimers(client);
+  });
+});
+
+describe.each(transports)('$name: giving up after the last reconnect attempt', ({ make, open }) => {
+  let ws: MockWebSocketHandle;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    ws = installMockWebSocket();
+  });
+
+  afterEach(() => {
+    ws.restore();
+    vi.useRealTimers();
+  });
+
+  /** Connect, drop, and refuse every reconnect attempt. */
+  async function exhaustReconnects(client: ReturnType<typeof make>): Promise<void> {
+    const first = client.connect('ws://robot:9090');
+    open(ws.last());
+    await first;
+    ws.last().simulateClose(1006, 'gone');
+    for (let attempt = 1; attempt <= client.maxReconnectAttempts; attempt++) {
+      await advanceToReconnect(attempt);
+      ws.last().simulateError('refused');
+    }
+  }
+
+  it('says it stopped reconnecting through logger.log, onLog and logger.warn, once each', async () => {
+    const log = vi.fn();
+    const warn = vi.fn();
+    const client = make({ logger: { log, warn, error() {} } });
+    const onLogLines: string[] = [];
+    client.onLog((line) => onLogLines.push(line));
+    await exhaustReconnects(client);
+
+    const giveUps = (lines: string[]): string[] =>
+      lines.filter((m) => m.includes('Max reconnect attempts'));
+    expect(giveUps(warn.mock.calls.map((args) => String(args[0])))).toHaveLength(1);
+    expect(giveUps(log.mock.calls.map((args) => String(args[0])))).toHaveLength(1);
+    expect(giveUps(onLogLines)).toHaveLength(1);
+
+    await disconnectUnderFakeTimers(client);
+  });
+
+  it('a logger whose warn throws does not keep the final error from being announced', async () => {
+    const client = make({
+      logger: {
+        log() {},
+        warn() {
+          throw new Error('logger down');
+        },
+        error() {},
+      },
+    });
+    const statuses: string[] = [];
+    client.onStatusChange((s) => statuses.push(s));
+    await exhaustReconnects(client);
+
+    expect(statuses.at(-1)).toBe('error');
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(ws.getInstances()).toHaveLength(1 + client.maxReconnectAttempts);
+
+    await disconnectUnderFakeTimers(client);
+  });
+});
+
+describe.each(transports)('$name: a logger that throws', ({ make, open }) => {
+  let ws: MockWebSocketHandle;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    ws = installMockWebSocket();
+  });
+
+  afterEach(() => {
+    ws.restore();
+    vi.useRealTimers();
+  });
+
+  it('does not stop a refused reconnect from being announced and retried', async () => {
+    const boom = (): never => {
+      throw new Error('logger down');
+    };
+    const client = make({ logger: { log: boom, warn: boom, error: boom } });
+    const statuses: string[] = [];
+    client.onStatusChange((s) => statuses.push(s));
+
+    const first = client.connect('ws://robot:9090');
+    open(ws.last());
+    await first;
+    ws.last().simulateClose(1006, 'gone');
+
+    await advanceToReconnect(1);
+    expect(ws.getInstances()).toHaveLength(2);
+    ws.last().simulateError('refused');
+    expect(statuses.at(-1)).toBe('error');
+
+    await advanceToReconnect(2);
+    expect(ws.getInstances()).toHaveLength(3);
+    open(ws.last());
+    await vi.advanceTimersByTimeAsync(0);
+    expect(statuses.at(-1)).toBe('connected');
+
+    await disconnectUnderFakeTimers(client);
   });
 });
