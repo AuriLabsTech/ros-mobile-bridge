@@ -235,6 +235,25 @@ describe.each(transports)('$name: a connect() during the reconnect wait', ({ mak
     expect(ws.getInstances()).toHaveLength(1);
   });
 
+  it('a disconnect() during the wait ends the cycle: reconnectAttempt reads 0', async () => {
+    const client = make();
+    await connectedThenDropped(client);
+    expect(client.reconnectAttempt).toBe(1);
+    await disconnectUnderFakeTimers(client);
+    expect(client.reconnectAttempt).toBe(0);
+  });
+
+  it('a disconnect() while a reconnect attempt is connecting ends the cycle too', async () => {
+    const client = make();
+    await connectedThenDropped(client);
+    await advanceToReconnect(1);
+    ws.last().simulateError('refused');
+    await advanceToReconnect(2); // attempt 2 is connecting
+    expect(client.reconnectAttempt).toBe(2);
+    await disconnectUnderFakeTimers(client);
+    expect(client.reconnectAttempt).toBe(0);
+  });
+
   it('a reconnect attempt whose socket constructor throws leaves the cycle running', async () => {
     const client = make();
     let status = '';
@@ -509,6 +528,152 @@ describe.each(transports)('$name: getLastError() after a failed attempt', ({ mak
     await disconnectUnderFakeTimers(client);
   });
 });
+
+// A runtime may close a socket that never opened without an error event
+// first. That is a failed attempt like a refused one, on both transports.
+describe.each(transports)(
+  '$name: a socket that closes while connecting, with no error event',
+  ({ make, open }) => {
+    let ws: MockWebSocketHandle;
+
+    beforeEach(() => {
+      vi.useFakeTimers();
+      ws = installMockWebSocket();
+    });
+
+    afterEach(() => {
+      ws.restore();
+      vi.useRealTimers();
+    });
+
+    it('rejects the first connect, reports error and is not retried', async () => {
+      const client = make();
+      const statuses: string[] = [];
+      client.onStatusChange((s) => statuses.push(s));
+      const attempt = client.connect('ws://robot:9090');
+      attempt.catch(() => {});
+      ws.last().simulateClose(1006, 'gone');
+      await vi.advanceTimersByTimeAsync(0);
+      await expect(attempt).rejects.toThrow();
+      expect(statuses.at(-1)).toBe('error');
+      expect(client.getLastError()).not.toBeNull();
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(ws.getInstances()).toHaveLength(1);
+    });
+
+    // rosbridge only: it logs the timeout before ending the attempt, where
+    // Foxglove WebSocket ends it without a log line first.
+    it('a log listener that disconnects on the timeout line sees no error after it', async () => {
+      const client = make();
+      if (!(client instanceof RosbridgeClient)) return;
+      const statuses: string[] = [];
+      client.onStatusChange((s) => statuses.push(s));
+      client.onLog((line) => {
+        if (/timeout/i.test(line)) void client.disconnect();
+      });
+      const attempt = client.connect('ws://robot:9090');
+      attempt.catch(() => {});
+      await vi.advanceTimersByTimeAsync(10_000);
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(statuses).not.toContain('error');
+      expect(statuses.at(-1)).toBe('disconnected');
+      expect(client.getLastError()).toBeNull();
+    });
+
+    it('is one more failed attempt inside a reconnect cycle, and the cycle goes on', async () => {
+      const client = make();
+      const first = client.connect('ws://robot:9090');
+      open(ws.last());
+      await first;
+      ws.last().simulateClose(1006, 'gone');
+      const statuses: string[] = [];
+      client.onStatusChange((s) => statuses.push(s));
+
+      await advanceToReconnect(1);
+      ws.last().simulateClose(1006, 'gone');
+      await vi.advanceTimersByTimeAsync(0);
+      expect(statuses.at(-1)).toBe('error');
+      expect(client.getLastError()?.message).toMatch(/closed before/);
+      expect(client.reconnectAttempt).toBe(2);
+
+      await advanceToReconnect(2);
+      expect(ws.getInstances()).toHaveLength(3);
+      open(ws.last());
+      await vi.advanceTimersByTimeAsync(0);
+      expect(client.isConnected).toBe(true);
+
+      await disconnectUnderFakeTimers(client);
+    });
+
+    /** Connect, drop, then let reconnect attempts 1..`failAt` close unopened. */
+    async function closeAttemptsUpTo(
+      client: ReturnType<typeof make>,
+      failAt: number,
+      onLast: () => void,
+    ): Promise<void> {
+      const first = client.connect('ws://robot:9090');
+      open(ws.last());
+      await first;
+      ws.last().simulateClose(1006, 'gone');
+      for (let n = 1; n <= failAt; n++) {
+        await advanceToReconnect(n);
+        if (n === failAt) onLast();
+        ws.last().simulateClose(1006, 'gone');
+        await vi.advanceTimersByTimeAsync(0);
+      }
+    }
+
+    const where = [
+      ['mid-cycle', 1],
+      ['at the retry limit', 5],
+    ] as const;
+
+    it.each(where)(
+      'a status listener that connects on the error %s gets a working connection',
+      async (_where, failAt) => {
+        const client = make();
+        let listenerConnect: Promise<void> | null = null;
+        await closeAttemptsUpTo(client, failAt, () =>
+          client.onStatusChange((s) => {
+            if (s === 'error' && listenerConnect === null) {
+              listenerConnect = client.connect('ws://robot:9090');
+            }
+          }),
+        );
+        expect(listenerConnect).not.toBeNull();
+        const sockets = ws.getInstances().length;
+        open(ws.last());
+        await expect(listenerConnect).resolves.toBeUndefined();
+        await vi.advanceTimersByTimeAsync(20_000);
+        expect(ws.getInstances()).toHaveLength(sockets);
+        expect(client.isConnected).toBe(true);
+
+        await disconnectUnderFakeTimers(client);
+      },
+    );
+
+    it.each(where)(
+      'a status listener that disconnects on the error %s ends the cycle',
+      async (_where, failAt) => {
+        const client = make();
+        let disconnected: Promise<void> | null = null;
+        await closeAttemptsUpTo(client, failAt, () =>
+          client.onStatusChange((s) => {
+            if (s === 'error' && disconnected === null) disconnected = client.disconnect();
+          }),
+        );
+        expect(disconnected).not.toBeNull();
+        await vi.advanceTimersByTimeAsync(5_000);
+        await disconnected;
+        const sockets = ws.getInstances().length;
+        await vi.advanceTimersByTimeAsync(40_000);
+        expect(ws.getInstances()).toHaveLength(sockets);
+        expect(client.reconnectAttempt).toBe(0);
+        expect(client.isConnected).toBe(false);
+      },
+    );
+  },
+);
 
 describe.each(transports)(
   '$name: a live connection that drops with a socket error',

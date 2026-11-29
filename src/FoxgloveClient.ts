@@ -96,6 +96,7 @@ import { base64ToUint8 } from './base64';
 import * as parameters from './parameters';
 import type { ParameterPort } from './parameters';
 import { ControlOutbox } from './ControlOutbox';
+import { MAX_RECONNECT_ATTEMPTS, ReconnectCycle } from './ReconnectCycle';
 import { getMaxLagMs, setModeGetter } from './EventLoopMonitor';
 import {
   type BandwidthTracker,
@@ -646,8 +647,6 @@ type FoxgloveServerMessage =
 //                          still on an older bridge build speak this one.
 // Wire format (opcodes, binary layout, JSON ops) is identical across both.
 const SUBPROTOCOLS = ['foxglove.sdk.v1', 'foxglove.websocket.v1'];
-const MAX_RECONNECT_ATTEMPTS = 5;
-const BASE_RECONNECT_DELAY_MS = 1_000;
 const CONNECTION_TIMEOUT_MS = 10_000;
 
 /**
@@ -999,9 +998,18 @@ export class FoxgloveClient implements IProtocolClient {
   private serviceRequestCodecs = new Map<number, CdrPayloadCodec>();
   private serviceResponseCodecs = new Map<number, CdrPayloadCodec>();
 
-  // Reconnection
-  private reconnectAttempts = 0;
-  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  // Reconnection. The logger is read through closures: it is set in the
+  // constructor, after field initializers run.
+  private readonly reconnect = new ReconnectCycle({
+    name: 'FoxgloveClient',
+    attempt: () => this.performConnect(),
+    stopped: () => this.intentionalDisconnect,
+    log: (message) => this.log(message),
+    logger: {
+      warn: (...args) => this.logger.warn(...args),
+      error: (...args) => this.logger.error(...args),
+    },
+  });
   private connectionTimeoutTimer: ReturnType<typeof setTimeout> | null = null;
   private intentionalDisconnect = false;
 
@@ -1081,7 +1089,7 @@ export class FoxgloveClient implements IProtocolClient {
   }
 
   get reconnectAttempt(): number {
-    return this.reconnectAttempts;
+    return this.reconnect.attempts;
   }
 
   get maxReconnectAttempts(): number {
@@ -1118,7 +1126,7 @@ export class FoxgloveClient implements IProtocolClient {
     // A connect() to the same address while the automatic reconnect waits
     // takes that attempt's place in the cycle: if it fails, the backoff
     // carries on. Another address starts afresh.
-    if (this.reconnectTimer === null || target !== this.url) this.reconnectAttempts = 0;
+    if (!this.reconnect.waiting || target !== this.url) this.reconnect.end();
     this.url = target;
     this.intentionalDisconnect = false;
     // Only here, as the getLastError() TSDoc says: an automatic reconnect
@@ -1160,7 +1168,7 @@ export class FoxgloveClient implements IProtocolClient {
     this.pendingConnect = null;
     this.cleanup();
     // cleanup() cancelled any pending reconnect: the cycle is over.
-    this.reconnectAttempts = 0;
+    this.reconnect.end();
     this.setStatus('disconnected');
     reject(reason as Error);
   }
@@ -1176,6 +1184,9 @@ export class FoxgloveClient implements IProtocolClient {
     this.abortPendingConnect(
       connectAbortReason(undefined, 'Connection attempt cancelled by disconnect()'),
     );
+    // A reconnect waiting for its delay ends here too: no cycle runs after a
+    // disconnect(), so reconnectAttempt reads 0, as its TSDoc says.
+    this.reconnect.end();
 
     // A first publish still on its hold is not in the outbox, so the drain
     // below would not see it and cleanup() would drop it. Let each hold run
@@ -3537,7 +3548,7 @@ export class FoxgloveClient implements IProtocolClient {
     const resolve = this.serverInfoReceived ? this.connectResolve : null;
     if (!resolve) return false;
     this.clearConnectionTimeout();
-    this.reconnectAttempts = 0;
+    this.reconnect.end();
     this.connectResolve = null;
     this.connectReject = null;
     resolve();
@@ -4045,7 +4056,7 @@ export class FoxgloveClient implements IProtocolClient {
     // the caller yet leave a background reconnect loop holding a socket nobody
     // can disconnect (ProtocolManager never stored the client).
     const wasConnected = this.status === 'connected';
-    const reconnecting = this.reconnectAttempts > 0;
+    const reconnecting = this.reconnect.attempts > 0;
     // A socket error on a live connection is a drop, the same drop a close
     // reports: a browser fires 'error' before 'close' when a connection breaks
     // abnormally. It reads 'disconnected', as on rosbridge, and is no failed
@@ -4062,9 +4073,7 @@ export class FoxgloveClient implements IProtocolClient {
     // that calls connect() then finds the timer to cancel, and no cleanup
     // left to run over its new socket.
     this.cleanup();
-    if (wasConnected || reconnecting) {
-      this.scheduleReconnect();
-    }
+    if (wasConnected || reconnecting) this.reconnect.scheduleNext();
     this.setStatus(wasConnected ? 'disconnected' : 'error');
   }
 
@@ -4082,41 +4091,8 @@ export class FoxgloveClient implements IProtocolClient {
     // Arm the reconnect before announcing, so a status listener's connect()
     // cancels it (see handleConnectionError).
     this.cleanup();
-    if (wasConnected && !this.intentionalDisconnect) {
-      this.scheduleReconnect();
-    }
+    if (wasConnected) this.reconnect.scheduleNext();
     this.setStatus('disconnected');
-  }
-
-  private scheduleReconnect(): void {
-    if (
-      this.intentionalDisconnect ||
-      this.reconnectTimer !== null ||
-      this.reconnectAttempts >= MAX_RECONNECT_ATTEMPTS
-    ) {
-      // No 'error' here: every caller that can reach the limit announces it
-      // next, and a second announcement calls a reconnecting listener twice.
-      if (this.reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
-        this.log(`Max reconnect attempts (${MAX_RECONNECT_ATTEMPTS}) reached.`);
-        this.logger.warn(
-          `[FoxgloveClient] Max reconnect attempts (${MAX_RECONNECT_ATTEMPTS}) reached`,
-        );
-      }
-      return;
-    }
-
-    const delay = Math.min(BASE_RECONNECT_DELAY_MS * Math.pow(2, this.reconnectAttempts), 16_000);
-    this.log(
-      `Scheduling reconnect attempt ${this.reconnectAttempts + 1}/${MAX_RECONNECT_ATTEMPTS} in ${delay}ms...`,
-    );
-    this.reconnectAttempts++;
-
-    this.reconnectTimer = setTimeout(() => {
-      this.reconnectTimer = null;
-      this.performConnect().catch((err) => {
-        this.logger.error('[FoxgloveClient] Reconnect failed:', err);
-      });
-    }, delay);
   }
 
   // ── Private: unsubscribe ─────────────────────────────────────────────────
@@ -4236,11 +4212,7 @@ export class FoxgloveClient implements IProtocolClient {
 
   private cleanup(): void {
     this.clearConnectionTimeout();
-
-    if (this.reconnectTimer) {
-      clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = null;
-    }
+    this.reconnect.cancel();
 
     this.rejectAllPendingServiceCalls('Connection closed');
 

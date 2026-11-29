@@ -87,6 +87,7 @@ import * as parameters from './parameters';
 import type { ParameterPort } from './parameters';
 import { FragmentAssembler } from './rosbridgeFragments';
 import { ControlOutbox } from './ControlOutbox';
+import { MAX_RECONNECT_ATTEMPTS, ReconnectCycle } from './ReconnectCycle';
 import { getMaxLagMs, setModeGetter } from './EventLoopMonitor';
 import { matchesSchema } from './schemaName';
 import { bundledServiceSideDefinition, rawTypesDefinition } from './schemaDefinition';
@@ -105,8 +106,6 @@ import { safeLogger } from './safeLogger';
 // rationale; same reasoning for the rosbridge binary-frame path.
 const TEXT_DECODER = new TextDecoder();
 
-const MAX_RECONNECT_ATTEMPTS = 5;
-const BASE_RECONNECT_DELAY_MS = 1_000;
 const CONNECTION_TIMEOUT_MS = 10_000;
 const SERVICE_CALL_TIMEOUT_MS = 30_000;
 
@@ -491,8 +490,18 @@ export class RosbridgeClient implements IProtocolClient {
 
   private latencyProbeTimer: ReturnType<typeof setInterval> | null = null;
 
-  private reconnectAttempts = 0;
-  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  // The logger is read through closures: it is set in the constructor, after
+  // field initializers run.
+  private readonly reconnect = new ReconnectCycle({
+    name: 'RosbridgeClient',
+    attempt: () => this.performConnect(),
+    stopped: () => this.intentionalDisconnect,
+    log: (message) => this.log(message),
+    logger: {
+      warn: (...args) => this.logger.warn(...args),
+      error: (...args) => this.logger.error(...args),
+    },
+  });
   private connectionTimeoutTimer: ReturnType<typeof setTimeout> | null = null;
   private intentionalDisconnect = false;
   // Set while disconnect() waits for the teardown fence, and settled once it
@@ -534,7 +543,7 @@ export class RosbridgeClient implements IProtocolClient {
   }
 
   get reconnectAttempt(): number {
-    return this.reconnectAttempts;
+    return this.reconnect.attempts;
   }
 
   get maxReconnectAttempts(): number {
@@ -571,7 +580,7 @@ export class RosbridgeClient implements IProtocolClient {
     // A connect() to the same address while the automatic reconnect waits
     // takes that attempt's place in the cycle: if it fails, the backoff
     // carries on. Another address starts afresh.
-    if (this.reconnectTimer === null || target !== this.url) this.reconnectAttempts = 0;
+    if (!this.reconnect.waiting || target !== this.url) this.reconnect.end();
     this.url = target;
     this.intentionalDisconnect = false;
     this.lastError = null;
@@ -606,6 +615,9 @@ export class RosbridgeClient implements IProtocolClient {
     this.abortPendingConnect(
       connectAbortReason(undefined, 'Connection attempt cancelled by disconnect()'),
     );
+    // A reconnect waiting for its delay ends here too: no cycle runs after a
+    // disconnect(), so reconnectAttempt reads 0, as its TSDoc says.
+    this.reconnect.end();
 
     // Drain pending control-priority publishes BEFORE closing the socket,
     // uncapped: anything a batched drain left behind dies with the socket
@@ -727,7 +739,7 @@ export class RosbridgeClient implements IProtocolClient {
     this.pendingConnect = null;
     this.cleanup();
     // cleanup() cancelled any pending reconnect: the cycle is over.
-    this.reconnectAttempts = 0;
+    this.reconnect.end();
     this.setStatus('disconnected');
     reject(reason as Error);
   }
@@ -1593,7 +1605,8 @@ export class RosbridgeClient implements IProtocolClient {
       this.connectResolve = resolve;
       this.connectReject = reject;
       // Settle through the fields (null-after-use) so a cancellation that
-      // already settled the attempt makes these late socket callbacks no-ops.
+      // already settled the attempt makes these late socket callbacks no-ops
+      // (failAttempt rejects the same way).
       const settleResolve = (): void => {
         if (!this.connectResolve) return;
         const r = this.connectResolve;
@@ -1601,36 +1614,18 @@ export class RosbridgeClient implements IProtocolClient {
         this.connectReject = null;
         r();
       };
-      const settleReject = (err: Error): void => {
-        if (!this.connectReject) return;
-        const r = this.connectReject;
-        this.connectResolve = null;
-        this.connectReject = null;
-        r(err);
-      };
 
       try {
         this.ws = new WebSocket(this.url);
 
         this.connectionTimeoutTimer = setTimeout(() => {
           this.log(`Connection timeout after ${CONNECTION_TIMEOUT_MS}ms`);
-          const reconnecting = this.reconnectAttempts > 0;
-          const error = new Error(`Connection timeout after ${CONNECTION_TIMEOUT_MS}ms`);
-          settleReject(error);
-          this.cleanup();
-          // Set before announcing, so getLastError() is readable from inside
-          // the 'error' listener.
-          this.lastError = error;
-          // Only auto-reconnect mid-cycle; a failed initial connect rejects the
-          // caller and stops, leaving first-connect retry to the consumer.
-          // Armed before announcing, so a status listener's connect() cancels it.
-          if (reconnecting) this.scheduleReconnect();
-          this.setStatus('error');
+          this.failAttempt(new Error(`Connection timeout after ${CONNECTION_TIMEOUT_MS}ms`));
         }, CONNECTION_TIMEOUT_MS);
 
         this.ws.onopen = () => {
           this.clearConnectionTimeout();
-          this.reconnectAttempts = 0;
+          this.reconnect.end();
           // Settle before announcing: a status or log listener that
           // disconnects on 'connected' must find the attempt already done,
           // not cancel it.
@@ -1659,22 +1654,19 @@ export class RosbridgeClient implements IProtocolClient {
           this.logger.error('[RosbridgeClient] Error:', event);
 
           if (this.status === 'connecting') {
-            const reconnecting = this.reconnectAttempts > 0;
-            this.clearConnectionTimeout();
-            const error = new Error(`Rosbridge error: ${detail}`);
-            settleReject(error);
-            this.cleanup();
-            this.lastError = error;
-            // Only auto-reconnect mid-cycle; a failed initial connect rejects
-            // the caller and stops, leaving first-connect retry to the consumer.
-            // Armed before announcing, so a status listener's connect() cancels it.
-            if (reconnecting) this.scheduleReconnect();
-            this.setStatus('error');
+            this.failAttempt(new Error(`Rosbridge error: ${detail}`));
           }
         };
 
         const socket = this.ws;
         this.ws.onclose = () => {
+          // A close before the socket opened, with no error event first, is a
+          // failed attempt as a refused socket is (FoxgloveClient's handleClose).
+          if (this.connectReject) {
+            this.log('Rosbridge connection closed before it opened.');
+            this.failAttempt(new Error('Connection closed before it opened'));
+            return;
+          }
           const wasConnected = this.status === 'connected';
           this.log('Rosbridge connection closed.');
 
@@ -1685,9 +1677,7 @@ export class RosbridgeClient implements IProtocolClient {
           this.emptyConnectionLists();
           // Arm the reconnect before announcing, so a status listener's
           // connect() cancels it through cleanup().
-          if (wasConnected && !this.intentionalDisconnect) {
-            this.scheduleReconnect();
-          }
+          if (wasConnected) this.reconnect.scheduleNext();
           this.setStatus('disconnected');
         };
 
@@ -1695,18 +1685,36 @@ export class RosbridgeClient implements IProtocolClient {
           this.handleMessage(event.data as string | ArrayBuffer);
         };
       } catch (err) {
-        const reconnecting = this.reconnectAttempts > 0;
-        this.clearConnectionTimeout();
-        const error = err instanceof Error ? err : new Error(String(err));
-        settleReject(error);
-        this.cleanup();
-        this.lastError = error;
         // A constructor that throws mid-cycle is one more failed attempt, as
-        // in the timeout and error paths; armed before announcing.
-        if (reconnecting) this.scheduleReconnect();
-        this.setStatus('error');
+        // in the timeout and error paths.
+        this.failAttempt(err instanceof Error ? err : new Error(String(err)));
       }
     });
+  }
+
+  /**
+   * End the pending connect attempt as failed: record why, reject the
+   * caller's promise, tear the attempt down and announce 'error'. Only a
+   * reconnect cycle retries; a failed initial connect rejects the caller and
+   * stops, leaving first-connect retry to the consumer. The reason is set
+   * first, as on FoxgloveClient, so getLastError() is readable from inside
+   * any listener the rest calls, and the retry is armed before announcing,
+   * so a status listener's connect() cancels it.
+   */
+  private failAttempt(error: Error): void {
+    // Already settled, by a disconnect() from a listener on the line logged
+    // just before: that cancellation stands.
+    if (!this.connectReject) return;
+    const reconnecting = this.reconnect.attempts > 0;
+    this.clearConnectionTimeout();
+    this.lastError = error;
+    const reject = this.connectReject;
+    this.connectResolve = null;
+    this.connectReject = null;
+    reject?.(error);
+    this.cleanup();
+    if (reconnecting) this.reconnect.scheduleNext();
+    this.setStatus('error');
   }
 
   // ── Private: message handling ──────────────────────────────────────────
@@ -2500,39 +2508,6 @@ export class RosbridgeClient implements IProtocolClient {
     }
   }
 
-  // ── Private: reconnection ──────────────────────────────────────────────
-
-  private scheduleReconnect(): void {
-    if (
-      this.intentionalDisconnect ||
-      this.reconnectTimer !== null ||
-      this.reconnectAttempts >= MAX_RECONNECT_ATTEMPTS
-    ) {
-      // No 'error' here: every caller that can reach the limit announces it
-      // next, and a second announcement calls a reconnecting listener twice.
-      if (this.reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
-        this.log(`Max reconnect attempts (${MAX_RECONNECT_ATTEMPTS}) reached.`);
-        this.logger.warn(
-          `[RosbridgeClient] Max reconnect attempts (${MAX_RECONNECT_ATTEMPTS}) reached`,
-        );
-      }
-      return;
-    }
-
-    const delay = Math.min(BASE_RECONNECT_DELAY_MS * Math.pow(2, this.reconnectAttempts), 16_000);
-    this.log(
-      `Scheduling reconnect attempt ${this.reconnectAttempts + 1}/${MAX_RECONNECT_ATTEMPTS} in ${delay}ms...`,
-    );
-    this.reconnectAttempts++;
-
-    this.reconnectTimer = setTimeout(() => {
-      this.reconnectTimer = null;
-      this.performConnect().catch((err) => {
-        this.logger.error('[RosbridgeClient] Reconnect failed:', err);
-      });
-    }, delay);
-  }
-
   // ── Private: cleanup ───────────────────────────────────────────────────
 
   private cleanupConnection(): void {
@@ -2613,11 +2588,7 @@ export class RosbridgeClient implements IProtocolClient {
 
   private cleanup(): void {
     this.cleanupConnection();
-
-    if (this.reconnectTimer) {
-      clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = null;
-    }
+    this.reconnect.cancel();
 
     if (this.ws) {
       // Detach handlers before close (mirroring FoxgloveClient.cleanup).
