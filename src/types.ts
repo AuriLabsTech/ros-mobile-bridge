@@ -1998,7 +1998,20 @@ export interface IProtocolClient {
 
   // ── Reconnection info ───────────────────────────────────────────────────
 
-  /** Current reconnection attempt. `0` when not reconnecting. */
+  /**
+   * The automatic reconnect attempt in progress or waiting for its delay,
+   * counted from `1`, and `0` when no reconnect cycle runs. After the client
+   * gives up it keeps the last attempt number, equal to
+   * `maxReconnectAttempts`, until a later `connect()` or `disconnect()`
+   * ends the cycle.
+   *
+   * That value alone does not mean the client gave up: the last attempt
+   * reads it too. To know at once whether an `'error'` is final, compare
+   * this value at the `'error'` with its value at the status announced just
+   * before it. An `'error'` that a retry follows already counts that retry,
+   * so it reads one more. A final `'error'`, one no `'connecting'` follows,
+   * reads the same number.
+   */
   readonly reconnectAttempt: number;
   /** Maximum reconnect attempts before the client gives up. */
   readonly maxReconnectAttempts: number;

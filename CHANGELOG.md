@@ -22,6 +22,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Documentation
 
+- **`reconnectAttempt` says what it reads after the client gives up.** It said `0` when not reconnecting, but after the last attempt fails it keeps that attempt's number, equal to `maxReconnectAttempts`, until a later `connect()` or `disconnect()` ends the cycle, on both transports. The documentation now says so, and that the last attempt reads the same value while it runs. To know at once whether an `'error'` is final, compare `reconnectAttempt` at the `'error'` with its value at the status announced just before it: an `'error'` that a retry follows reads one more, and a final one reads the same number. No behaviour change.
 - **`PublishOptions.priority` no longer lists an action cancel as a control publish.** The option applies to topic publishes only. An action goal's `cancel()` has never gone through the control outbox on either transport, so it needs no priority and is not carried by the outbox drain in `disconnect()`. The 0.1.10 and 0.1.11 entries below that say the drain carries an action cancel are wrong on that point. No behaviour change.
 
 ## [0.1.20] - 2026-11-25

@@ -44,7 +44,11 @@ export class ReconnectCycle {
 
   constructor(private readonly options: ReconnectCycleOptions) {}
 
-  /** Attempts armed in this cycle so far; 0 when no cycle runs. */
+  /**
+   * Attempts armed in this cycle so far: 0 before a cycle starts and after
+   * end(). It reaches MAX_RECONNECT_ATTEMPTS when the last attempt is armed
+   * and stays there, after giving up too, until end().
+   */
   get attempts(): number {
     return this.count;
   }
