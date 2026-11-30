@@ -107,6 +107,8 @@ export class CircuitBreaker {
   private cooldownTimer: ReturnType<typeof setTimeout> | null = null;
   private subscriptionStartedAt: number = Date.now();
   private nextRetryAt: number | null = null;
+  /** Changes waiting for the `onStateChange` call in progress, or `null` when none runs. */
+  private pendingChanges: Array<[CircuitBreakerState, CircuitBreakerState]> | null = null;
 
   constructor(private readonly config: CircuitBreakerConfig) {}
 
@@ -216,7 +218,9 @@ export class CircuitBreaker {
     const cooldownIdx = Math.min(this.tripCount - 1, this.config.cooldownsMs.length - 1);
     const cooldownMs = this.config.cooldownsMs[cooldownIdx] ?? 30_000;
     this.nextRetryAt = Date.now() + cooldownMs;
-    this.transition('tripped_auto');
+    // Armed before the transition: a `retry()` or `disable()` from inside
+    // `onStateChange` must find this timer to clear it, or it stays armed and
+    // reopens a later trip on this trip's shorter cooldown.
     this.cooldownTimer = setTimeout(() => {
       this.cooldownTimer = null;
       this.nextRetryAt = null;
@@ -224,6 +228,7 @@ export class CircuitBreaker {
         this.openHalf();
       }
     }, cooldownMs);
+    this.transition('tripped_auto');
   }
 
   private openHalf(): void {
@@ -239,16 +244,36 @@ export class CircuitBreaker {
     this.transition('closed');
   }
 
+  /**
+   * The state changes at once; `onStateChange` is called in order. A change
+   * made from inside an `onStateChange` call (a `retry()` or `disable()` from
+   * a listener the client calls there) waits until that call returns, so the
+   * client finishes one transition's side effects, log line and listeners
+   * before it starts the next.
+   */
   private transition(next: CircuitBreakerState): void {
     const prev = this.state;
     if (prev === next) return;
     this.state = next;
+    if (this.pendingChanges) {
+      this.pendingChanges.push([next, prev]);
+      return;
+    }
+    const pending: Array<[CircuitBreakerState, CircuitBreakerState]> = [[next, prev]];
+    this.pendingChanges = pending;
     try {
-      this.config.onStateChange(next, prev);
-    } catch {
-      // The side-effect callback shouldn't throw; if it does we don't want
-      // to leave the breaker in a half-applied state — `this.state` is
-      // already updated above.
+      while (pending.length > 0) {
+        const [n, p] = pending.shift()!;
+        try {
+          this.config.onStateChange(n, p);
+        } catch {
+          // The side-effect callback shouldn't throw; if it does we don't
+          // want to leave the breaker in a half-applied state: `this.state`
+          // is already updated above.
+        }
+      }
+    } finally {
+      this.pendingChanges = null;
     }
   }
 

@@ -1653,9 +1653,12 @@ export interface IProtocolClient {
 
   /**
    * Subscribe to breaker-state-change notifications for a topic. The
-   * callback fires on every transition. Returns an unsubscribe function.
-   * A callback registered from inside another one hears the transition
-   * going round.
+   * callback fires on every transition, in order. Returns an unsubscribe
+   * function. A transition caused from inside a callback (with
+   * `breakerRetry` or `breakerDisable`) is announced once every callback has
+   * heard the one going round, so for that moment `getBreakerState` is
+   * already ahead of the value a later callback is hearing. A callback
+   * registered from inside another one hears the transition going round.
    */
   onBreakerStateChange(topic: string, cb: (state: CircuitBreakerState) => void): () => void;
 
@@ -2258,7 +2261,9 @@ export interface IProtocolClient {
    * to `ProtocolClientOptions.logger.log`. Returns a function that removes
    * `cb`. A `cb` that throws is reported to
    * `ProtocolClientOptions.logger.error`, and the other listeners still hear
-   * the line.
+   * the line. Every listener hears the lines in the order they were written:
+   * a line written because of a `cb` call reaches the listeners once every
+   * listener has heard the line going round.
    */
   onLog(cb: (log: string) => void): () => void;
 }

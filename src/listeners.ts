@@ -8,10 +8,19 @@
  * - `'latest'`: each value is the new state (a status, a list). The round of
  *   the older value stops, so no listener hears the older state after the
  *   newer one: the last call every listener gets is the current state.
- * - `'every'`: each value is an event of its own (a log line, a transition).
- *   Every listener hears every value.
+ * - `'every'`: each value is an event of its own (a log line, a breaker
+ *   transition). Every listener hears every value, in the order sent: a value
+ *   sent from inside a listener waits until the round going on has called
+ *   every listener, then goes round itself.
  */
 export type ListenerSetMode = 'latest' | 'every';
+
+/**
+ * Values one `'every'` emit delivers, counting those sent from inside its
+ * listeners, before it stops: a listener that sends a value on every value it
+ * hears would otherwise keep the thread busy for good.
+ */
+export const MAX_QUEUED_ROUNDS = 1000;
 
 /**
  * The listeners of one client event (`onStatusChange`, `onLog`, ...), and the
@@ -32,6 +41,8 @@ export class ListenerSet<T> {
   /** Each listener, with the last round it heard (by a round or its initial call). */
   private readonly listeners = new Map<(value: T) => void, number>();
   private round = 0;
+  /** `'every'` mode: values sent while a round runs, oldest first, or `null` when none runs. */
+  private queued: T[] | null = null;
 
   /**
    * @param reportError receives what a listener throws during {@link emit}.
@@ -91,6 +102,39 @@ export class ListenerSet<T> {
 
   /** Call every listener with `value`, by the rules in the class comment. */
   emit(value: T): void {
+    if (this.mode === 'latest') {
+      this.runRound(value);
+      return;
+    }
+    if (this.queued) {
+      this.queued.push(value);
+      return;
+    }
+    const queued: T[] = [];
+    this.queued = queued;
+    try {
+      this.runRound(value);
+      let rounds = 1;
+      while (queued.length > 0) {
+        if (rounds >= MAX_QUEUED_ROUNDS) {
+          this.reportError(
+            new Error(
+              `Stopped after delivering ${MAX_QUEUED_ROUNDS} values from one emit; ` +
+                `dropped ${queued.length} more sent from inside listener calls ` +
+                `(a listener that sends a value on every value it hears never ends).`,
+            ),
+          );
+          break;
+        }
+        rounds++;
+        this.runRound(queued.shift() as T);
+      }
+    } finally {
+      this.queued = null;
+    }
+  }
+
+  private runRound(value: T): void {
     const round = ++this.round;
     // A Map's iteration skips entries deleted before it reaches them and
     // visits entries added while it runs.

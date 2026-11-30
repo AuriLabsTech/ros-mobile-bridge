@@ -126,6 +126,66 @@ describe('CircuitBreaker', () => {
     expect(transitions).toEqual([]);
   });
 
+  it('a retry from inside the trip callback leaves no cooldown armed', () => {
+    let retried = false;
+    const transitions: CircuitBreakerState[] = [];
+    const breaker: CircuitBreaker = new CircuitBreaker({
+      ...DEFAULT_BREAKER_CONFIG,
+      tripDwellMs: 50,
+      cooldownsMs: [10_000, 60_000],
+      onStateChange: (next) => {
+        transitions.push(next);
+        if (next === 'tripped_auto' && !retried) {
+          retried = true;
+          breaker.retry();
+        }
+      },
+    });
+    const t0 = Date.now();
+    breaker.recordOverloaded(t0 + WARMUP_MS + 25);
+    breaker.recordOverloaded(t0 + WARMUP_MS + 100);
+    expect(breaker.getState()).toBe('half_open');
+
+    // Trip again: its cooldown is the second one, 60 s.
+    const t1 = Date.now();
+    breaker.recordOverloaded(t1 + WARMUP_MS + 25);
+    breaker.recordOverloaded(t1 + WARMUP_MS + 100);
+    expect(breaker.getState()).toBe('tripped_auto');
+
+    // The first trip's 10 s cooldown must not reopen it.
+    vi.advanceTimersByTime(10_000);
+    expect(breaker.getState()).toBe('tripped_auto');
+    expect(transitions).toEqual(['tripped_auto', 'half_open', 'tripped_auto']);
+  });
+
+  it('a state change made inside onStateChange is reported after that call returns, with the state already read', () => {
+    const calls: string[] = [];
+    let stateAfterRetry: CircuitBreakerState | null = null;
+    const breaker: CircuitBreaker = new CircuitBreaker({
+      ...DEFAULT_BREAKER_CONFIG,
+      tripDwellMs: 50,
+      onStateChange: (next, prev) => {
+        calls.push(`start ${prev}->${next}`);
+        if (next === 'tripped_auto') {
+          breaker.retry();
+          stateAfterRetry = breaker.getState();
+        }
+        calls.push(`end ${prev}->${next}`);
+      },
+    });
+    const t0 = Date.now();
+    breaker.recordOverloaded(t0 + WARMUP_MS + 25);
+    breaker.recordOverloaded(t0 + WARMUP_MS + 100);
+
+    expect(stateAfterRetry).toBe('half_open');
+    expect(calls).toEqual([
+      'start closed->tripped_auto',
+      'end closed->tripped_auto',
+      'start tripped_auto->half_open',
+      'end tripped_auto->half_open',
+    ]);
+  });
+
   it('destroy clears the cooldown timer', () => {
     const { breaker, transitions } = makeBreaker({
       tripDwellMs: 50,
