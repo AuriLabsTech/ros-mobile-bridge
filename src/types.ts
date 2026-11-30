@@ -1654,6 +1654,8 @@ export interface IProtocolClient {
   /**
    * Subscribe to breaker-state-change notifications for a topic. The
    * callback fires on every transition. Returns an unsubscribe function.
+   * A callback registered from inside another one hears the transition
+   * going round.
    */
   onBreakerStateChange(topic: string, cb: (state: CircuitBreakerState) => void): () => void;
 
@@ -1809,6 +1811,11 @@ export interface IProtocolClient {
    *
    * A `cb` that throws on that immediate call is removed again before the
    * error reaches the caller, unless it was already registered.
+   *
+   * A newer list announced from inside a listener replaces the current one
+   * for the listeners not called yet, and a listener registered from inside
+   * `cb` hears the current list once, from its registration, as for
+   * `onStatusChange`.
    */
   onServicesChange(cb: (services: ServiceInfo[]) => void): () => void;
 
@@ -2098,6 +2105,11 @@ export interface IProtocolClient {
    * changes, and once at registration with the current state, as
    * `onStatusChange` does. Returns a function that removes `cb`.
    *
+   * A newer state set from inside a listener replaces the current one for
+   * the listeners not called yet, and a listener registered from inside `cb`
+   * hears the current state once, from its registration, as for
+   * `onStatusChange`.
+   *
    * A `cb` that throws on a change after registration is reported to
    * `ProtocolClientOptions.logger.error`, and the other listeners still hear
    * the change. A `cb` that throws on the first call, during registration, is
@@ -2200,6 +2212,12 @@ export interface IProtocolClient {
    * has already succeeded. Calling `disconnect()` from inside `cb` closes the
    * connection; it does not turn that `connect()` into a cancellation.
    *
+   * When a listener's call leads to a newer status before every listener has
+   * heard the current one, the listeners not called yet skip the current
+   * status and hear the newer one, so the last status each listener hears is
+   * the client's. A listener registered from inside `cb` hears the current
+   * status once, from its registration.
+   *
    * A `cb` that throws on a status change after registration is reported to
    * `ProtocolClientOptions.logger.error`, and the other listeners still hear
    * the change. A `cb` that throws on the first call, during registration, is
@@ -2225,6 +2243,10 @@ export interface IProtocolClient {
    *   connection, so the first discovery fires `cb` only if it finds at least
    *   one topic.
    * - Neither transport calls `cb` when the list empties on disconnect.
+   *
+   * A newer list announced from inside a listener replaces the current one
+   * for the listeners not called yet. A listener registered from inside `cb`
+   * hears the list going round.
    */
   onTopicsChange(cb: (topics: TopicInfo[]) => void): () => void;
 
@@ -2234,7 +2256,9 @@ export interface IProtocolClient {
    * `[HH:MM:SS.mmm]` UTC time. Meant for an in-app diagnostics view; the
    * wording is not stable and should not be parsed. The same lines also go
    * to `ProtocolClientOptions.logger.log`. Returns a function that removes
-   * `cb`.
+   * `cb`. A `cb` that throws is reported to
+   * `ProtocolClientOptions.logger.error`, and the other listeners still hear
+   * the line.
    */
   onLog(cb: (log: string) => void): () => void;
 }

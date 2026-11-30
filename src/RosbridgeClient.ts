@@ -79,7 +79,7 @@ import {
   validateCallServiceTimeoutMs,
 } from './errors';
 import { abandonSocket } from './abandonSocket';
-import { registerWithInitialCall } from './listeners';
+import { KeyedListenerSets, ListenerSet } from './listeners';
 import { DiscoveryStateHolder, type DiscoveryList } from './discoveryState';
 import { withSource } from './topicSource';
 import { connectAfterDisconnect } from './connectAfterDisconnect';
@@ -360,10 +360,22 @@ export class RosbridgeClient implements IProtocolClient {
   private ws: WebSocket | null = null;
   private url = '';
   private status: ConnectionStatus = 'disconnected';
-  private statusListeners = new Set<(s: ConnectionStatus) => void>();
-  private logListeners = new Set<(log: string) => void>();
-  private topicsListeners = new Set<(topics: TopicInfo[]) => void>();
-  private servicesListeners = new Set<(services: ServiceInfo[]) => void>();
+  private statusListeners = new ListenerSet<ConnectionStatus>(
+    (err) => this.logger.error('[RosbridgeClient] Status listener error:', err),
+    'latest',
+  );
+  private logListeners = new ListenerSet<string>(
+    (err) => this.logger.error('[RosbridgeClient] Log listener error:', err),
+    'every',
+  );
+  private topicsListeners = new ListenerSet<TopicInfo[]>(
+    (err) => this.logger.error('[RosbridgeClient] Topics listener error:', err),
+    'latest',
+  );
+  private servicesListeners = new ListenerSet<ServiceInfo[]>(
+    (err) => this.logger.error('[RosbridgeClient] Services listener error:', err),
+    'latest',
+  );
   private availableServices: ServiceInfo[] = [];
   private servicesPollTimer: ReturnType<typeof setInterval> | null = null;
   private topicsPollTimer: ReturnType<typeof setInterval> | null = null;
@@ -411,7 +423,10 @@ export class RosbridgeClient implements IProtocolClient {
       pending: boolean;
     }
   >();
-  private breakerListeners = new Map<string, Set<(state: CircuitBreakerState) => void>>();
+  private breakerListeners = new KeyedListenerSets<string, CircuitBreakerState>(
+    (err) => this.logger.error('[RosbridgeClient] Breaker listener error:', err),
+    'every',
+  );
 
   private advertisedTopics = new Set<string>();
 
@@ -1145,16 +1160,7 @@ export class RosbridgeClient implements IProtocolClient {
         } else if (newState === 'tripped_manual') {
           this.log(`[breaker] ${topic} → tripped_manual (user disabled auto-retry)`);
         }
-        const listeners = this.breakerListeners.get(topic);
-        if (listeners) {
-          for (const cb of listeners) {
-            try {
-              cb(newState);
-            } catch (err) {
-              this.logger.error('[RosbridgeClient] Breaker listener error:', err);
-            }
-          }
-        }
+        this.breakerListeners.emit(topic, newState);
       },
     });
 
@@ -1379,14 +1385,11 @@ export class RosbridgeClient implements IProtocolClient {
   }
 
   onStatusChange(cb: (status: ConnectionStatus) => void): () => void {
-    return registerWithInitialCall(this.statusListeners, cb, this.status);
+    return this.statusListeners.addWithInitialCall(cb, this.status);
   }
 
   onTopicsChange(cb: (topics: TopicInfo[]) => void): () => void {
-    this.topicsListeners.add(cb);
-    return () => {
-      this.topicsListeners.delete(cb);
-    };
+    return this.topicsListeners.add(cb);
   }
 
   getAvailableServices(): ServiceInfo[] {
@@ -1394,7 +1397,7 @@ export class RosbridgeClient implements IProtocolClient {
   }
 
   onServicesChange(cb: (services: ServiceInfo[]) => void): () => void {
-    return registerWithInitialCall(this.servicesListeners, cb, this.getAvailableServices());
+    return this.servicesListeners.addWithInitialCall(cb, this.getAvailableServices());
   }
 
   // ── Parameters (ADR 0021): the shared implementation in parameters.ts ────
@@ -1576,21 +1579,11 @@ export class RosbridgeClient implements IProtocolClient {
   }
 
   private notifyServicesChanged(): void {
-    const snapshot = this.getAvailableServices();
-    for (const cb of this.servicesListeners) {
-      try {
-        cb(snapshot);
-      } catch (err) {
-        this.logger.error('[RosbridgeClient] Services listener error:', err);
-      }
-    }
+    this.servicesListeners.emit(this.getAvailableServices());
   }
 
   onLog(cb: (log: string) => void): () => void {
-    this.logListeners.add(cb);
-    return () => {
-      this.logListeners.delete(cb);
-    };
+    return this.logListeners.add(cb);
   }
 
   // ── Private: connection lifecycle ──────────────────────────────────────
@@ -2396,19 +2389,7 @@ export class RosbridgeClient implements IProtocolClient {
   }
 
   onBreakerStateChange(topic: string, cb: (state: CircuitBreakerState) => void): () => void {
-    let listeners = this.breakerListeners.get(topic);
-    if (!listeners) {
-      listeners = new Set();
-      this.breakerListeners.set(topic, listeners);
-    }
-    listeners.add(cb);
-    return () => {
-      const set = this.breakerListeners.get(topic);
-      if (set) {
-        set.delete(cb);
-        if (set.size === 0) this.breakerListeners.delete(topic);
-      }
-    };
+    return this.breakerListeners.add(topic, cb);
   }
 
   // ── Private: latency ────────────────────────────────────────────────────
@@ -2669,36 +2650,17 @@ export class RosbridgeClient implements IProtocolClient {
   private setStatus(status: ConnectionStatus): void {
     if (this.status === status) return;
     this.status = status;
-    for (const cb of this.statusListeners) {
-      try {
-        cb(status);
-      } catch (err) {
-        this.logger.error('[RosbridgeClient] Status listener error:', err);
-      }
-    }
+    this.statusListeners.emit(status);
   }
 
   private notifyTopicsChanged(): void {
-    const topics = this.topicsWithSource();
-    for (const cb of this.topicsListeners) {
-      try {
-        cb(topics);
-      } catch (err) {
-        this.logger.error('[RosbridgeClient] Topics listener error:', err);
-      }
-    }
+    this.topicsListeners.emit(this.topicsWithSource());
   }
 
   private log(message: string): void {
     const timestamp = new Date().toISOString().substring(11, 23);
     const formatted = `[${timestamp}] ${message}`;
     this.logger.log(`[RosbridgeClient] ${formatted}`); // guarded: see safeLogger
-    for (const cb of this.logListeners) {
-      try {
-        cb(formatted);
-      } catch {
-        // ignore; a log listener must not break protocol operation either
-      }
-    }
+    this.logListeners.emit(formatted);
   }
 }

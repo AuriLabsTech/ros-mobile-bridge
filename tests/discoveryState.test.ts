@@ -25,4 +25,20 @@ describe('DiscoveryStateHolder', () => {
     expect(holder.get().topics).toEqual({ state: 'unknown' });
     expect(heard.at(-1)?.topics).toEqual({ state: 'unknown' });
   });
+
+  it('does not call a listener that an earlier listener removed during the same change', () => {
+    const holder = new DiscoveryStateHolder(() => {});
+    let removeLater = (): void => {};
+    let armed = false;
+    holder.onChange(() => {
+      if (armed) removeLater();
+    });
+    const heard: DiscoveryState[] = [];
+    removeLater = holder.onChange((s) => heard.push(s));
+    armed = true;
+
+    holder.set({ topics: { state: 'available' } });
+
+    expect(heard).toHaveLength(1);
+  });
 });

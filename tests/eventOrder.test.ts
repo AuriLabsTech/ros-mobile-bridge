@@ -306,6 +306,178 @@ describe('event order', () => {
         vi.useRealTimers();
       }
     });
+
+    /** Open `socket` far enough that `connect()` resolves. */
+    const bringUpBare = (client: unknown, socket: Socket): void => {
+      if (client instanceof FoxgloveClient) {
+        socket.simulateOpen('foxglove.websocket.v1');
+        socket.simulateMessage(JSON.stringify({ op: 'serverInfo', name: 'm', capabilities: [] }));
+        socket.simulateMessage(JSON.stringify({ op: 'advertise', channels: [] }));
+      } else {
+        socket.simulateOpen();
+      }
+    };
+
+    it('a status listener registered from inside a status call hears that status once, from its registration', async () => {
+      const client = make();
+      const late: string[] = [];
+      let registered = false;
+      client.onStatusChange((s) => {
+        if (s === 'connecting' && !registered) {
+          registered = true;
+          client.onStatusChange((t) => late.push(t));
+        }
+      });
+      const connected = client.connect('ws://localhost:1');
+      bringUpBare(client, ws.last());
+      await connected;
+      expect(late).toEqual(['connecting', 'connected']);
+      await client.disconnect();
+    });
+
+    it('a services listener registered from inside a services call hears that list once, from its registration', async () => {
+      const client = make();
+      // The later listener notes which of the earlier listener's calls it was
+      // registered in, or heard alongside.
+      const late: string[] = [];
+      let round = '';
+      let registered = false;
+      client.onServicesChange((s) => {
+        round = s.map((x) => x.name).join(',');
+        if (round === '/x' && !registered) {
+          registered = true;
+          client.onServicesChange((t) => late.push(t.map((x) => x.name).join(',')));
+        }
+      });
+      const connected = client.connect('ws://localhost:1');
+      const socket = ws.last();
+      bringUpBare(client, socket);
+      await connected;
+      if (client instanceof FoxgloveClient) {
+        socket.simulateMessage(
+          JSON.stringify({
+            op: 'advertiseServices',
+            services: [{ id: 1, name: '/x', type: 'std_srvs/srv/Trigger' }],
+          }),
+        );
+      } else {
+        answer(socket, '/rosapi/services', { services: ['/x'] });
+        await flush();
+      }
+      expect(registered).toBe(true);
+      expect(late).toEqual(['/x']);
+      await client.disconnect();
+    });
+
+    // onTopicsChange makes no call on registration, so a listener added from
+    // inside a topics call must hear the list going round, or it may hear
+    // nothing for the whole connection.
+    it('a topics listener registered from inside a topics call hears the list going round', async () => {
+      const client = make();
+      const late: string[] = [];
+      let registered = false;
+      client.onTopicsChange((t) => {
+        if (t.length > 0 && !registered) {
+          registered = true;
+          client.onTopicsChange((u) => late.push(u.map((x) => x.topic).join(',')));
+        }
+      });
+      const connected = client.connect('ws://localhost:1');
+      const socket = ws.last();
+      if (client instanceof FoxgloveClient) {
+        socket.simulateOpen('foxglove.websocket.v1');
+        socket.simulateMessage(JSON.stringify({ op: 'serverInfo', name: 'm', capabilities: [] }));
+        socket.simulateMessage(JSON.stringify({ op: 'advertise', channels: [channel(1, '/a')] }));
+        await connected;
+      } else {
+        socket.simulateOpen();
+        await connected;
+        answerTopics(socket, ['/a']);
+        await flush();
+      }
+      expect(registered).toBe(true);
+      expect(late).toEqual(['/a']);
+      await client.disconnect();
+    });
+
+    it('a status listener removed and registered again from inside a status call hears that status once, from its registration', async () => {
+      const client = make();
+      const heard: string[] = [];
+      const b = (s: string): void => {
+        heard.push(s);
+      };
+      let removeB = (): void => {};
+      let armed = false;
+      client.onStatusChange((s) => {
+        if (armed && s === 'connecting') {
+          armed = false;
+          removeB();
+          removeB = client.onStatusChange(b);
+        }
+      });
+      removeB = client.onStatusChange(b);
+      armed = true;
+      void client.connect('ws://localhost:1').catch(() => {});
+      await client.disconnect();
+      expect(heard.filter((s) => s === 'connecting')).toEqual(['connecting']);
+    });
+
+    // Foxglove's disconnect() announces 'disconnected' from inside the
+    // 'connected' round; rosbridge's waits for its teardown fence first
+    // (ADR 0026). Either way the later listener must end on the status the
+    // client has.
+    it("a status listener that disconnects on 'connected' leaves a later listener on 'disconnected', never on the older status", async () => {
+      vi.useFakeTimers();
+      try {
+        const client = make();
+        let stopping: Promise<void> | null = null;
+        client.onStatusChange((s) => {
+          if (s === 'connected' && !stopping) stopping = client.disconnect();
+        });
+        const seen: string[] = [];
+        client.onStatusChange((s) => seen.push(s));
+        const connected = client.connect('ws://localhost:1');
+        bringUpBare(client, ws.last());
+        await connected;
+        await vi.advanceTimersByTimeAsync(10_000);
+        await stopping;
+        let now = '';
+        client.onStatusChange((s) => (now = s))();
+        expect(now).toBe('disconnected');
+        expect(seen.at(-1)).toBe('disconnected');
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('a status listener removed by an earlier one during a change does not hear that change', async () => {
+      const client = make();
+      const seen: string[] = [];
+      let removeLater = (): void => {};
+      let armed = false;
+      client.onStatusChange((s) => {
+        if (armed && s === 'connecting') removeLater();
+      });
+      removeLater = client.onStatusChange((s) => seen.push(s));
+      armed = true;
+      void client.connect('ws://localhost:1').catch(() => {});
+      await client.disconnect();
+      expect(seen).toEqual(['disconnected']);
+    });
+
+    it('a log listener that throws is reported to logger.error, and the next log listener still hears the line', async () => {
+      const logger = { log: vi.fn(), warn: vi.fn(), error: vi.fn() };
+      const client = make({ logger });
+      client.onLog(() => {
+        throw new Error('listener bug');
+      });
+      const lines: string[] = [];
+      client.onLog((l) => lines.push(l));
+      void client.connect('ws://localhost:1').catch(() => {});
+      await client.disconnect();
+      expect(lines.length).toBeGreaterThan(0);
+      expect(logger.error).toHaveBeenCalledTimes(lines.length);
+    });
   });
 
   it("Foxglove: on connect, 'connected', then the first topic list, then the code after `await connect()`", async () => {

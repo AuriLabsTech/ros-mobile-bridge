@@ -82,7 +82,7 @@ import {
   validateCallServiceTimeoutMs,
 } from './errors';
 import { abandonSocket } from './abandonSocket';
-import { registerWithInitialCall } from './listeners';
+import { KeyedListenerSets, ListenerSet } from './listeners';
 import { DiscoveryStateHolder } from './discoveryState';
 import {
   createLinkBacklogTracker,
@@ -804,10 +804,22 @@ export class FoxgloveClient implements IProtocolClient {
   private ws: WebSocket | null = null;
   private url = '';
   private status: ConnectionStatus = 'disconnected';
-  private statusListeners = new Set<(s: ConnectionStatus) => void>();
-  private logListeners = new Set<(log: string) => void>();
-  private topicsListeners = new Set<(topics: TopicInfo[]) => void>();
-  private servicesListeners = new Set<(services: ServiceInfo[]) => void>();
+  private statusListeners = new ListenerSet<ConnectionStatus>(
+    (err) => this.logger.error('[FoxgloveClient] Status listener error:', err),
+    'latest',
+  );
+  private logListeners = new ListenerSet<string>(
+    (err) => this.logger.error('[FoxgloveClient] Log listener error:', err),
+    'every',
+  );
+  private topicsListeners = new ListenerSet<TopicInfo[]>(
+    (err) => this.logger.error('[FoxgloveClient] Topics listener error:', err),
+    'latest',
+  );
+  private servicesListeners = new ListenerSet<ServiceInfo[]>(
+    (err) => this.logger.error('[FoxgloveClient] Services listener error:', err),
+    'latest',
+  );
 
   constructor(options?: ProtocolClientOptions) {
     // `onLatency` is reported from the round trips this client already makes:
@@ -865,7 +877,10 @@ export class FoxgloveClient implements IProtocolClient {
     string,
     Map<(msg: RosMessage) => void, SubscribeOptions | undefined>
   >();
-  private breakerListeners = new Map<string, Set<(state: CircuitBreakerState) => void>>();
+  private breakerListeners = new KeyedListenerSets<string, CircuitBreakerState>(
+    (err) => this.logger.error('[FoxgloveClient] Breaker listener error:', err),
+    'every',
+  );
 
   // Message readers, keyed by subscriptionId, created from the channel's
   // schema: CDR for `cdr` channels, protobuf for `protobuf` ones. A reader
@@ -1500,16 +1515,7 @@ export class FoxgloveClient implements IProtocolClient {
         } else if (newState === 'tripped_manual') {
           this.log(`[breaker] ${topic} → tripped_manual (user disabled auto-retry)`);
         }
-        const listeners = this.breakerListeners.get(topic);
-        if (listeners) {
-          for (const cb of listeners) {
-            try {
-              cb(newState);
-            } catch (err) {
-              this.logger.error('[FoxgloveClient] Breaker listener error:', err);
-            }
-          }
-        }
+        this.breakerListeners.emit(topic, newState);
       },
     });
 
@@ -2689,14 +2695,11 @@ export class FoxgloveClient implements IProtocolClient {
   }
 
   onStatusChange(cb: (status: ConnectionStatus) => void): () => void {
-    return registerWithInitialCall(this.statusListeners, cb, this.status);
+    return this.statusListeners.addWithInitialCall(cb, this.status);
   }
 
   onTopicsChange(cb: (topics: TopicInfo[]) => void): () => void {
-    this.topicsListeners.add(cb);
-    return () => {
-      this.topicsListeners.delete(cb);
-    };
+    return this.topicsListeners.add(cb);
   }
 
   getAvailableServices(): ServiceInfo[] {
@@ -2707,7 +2710,7 @@ export class FoxgloveClient implements IProtocolClient {
   }
 
   onServicesChange(cb: (services: ServiceInfo[]) => void): () => void {
-    return registerWithInitialCall(this.servicesListeners, cb, this.getAvailableServices());
+    return this.servicesListeners.addWithInitialCall(cb, this.getAvailableServices());
   }
 
   // ── Parameters (ADR 0021): the shared implementation in parameters.ts ────
@@ -2775,10 +2778,7 @@ export class FoxgloveClient implements IProtocolClient {
   }
 
   onLog(cb: (log: string) => void): () => void {
-    this.logListeners.add(cb);
-    return () => {
-      this.logListeners.delete(cb);
-    };
+    return this.logListeners.add(cb);
   }
 
   // ── Private: connection lifecycle ────────────────────────────────────────
@@ -3785,14 +3785,7 @@ export class FoxgloveClient implements IProtocolClient {
   }
 
   private notifyServicesChanged(): void {
-    const snapshot = this.getAvailableServices();
-    for (const cb of this.servicesListeners) {
-      try {
-        cb(snapshot);
-      } catch (err) {
-        this.logger.error('[FoxgloveClient] Services listener error:', err);
-      }
-    }
+    this.servicesListeners.emit(this.getAvailableServices());
   }
 
   /**
@@ -4193,19 +4186,7 @@ export class FoxgloveClient implements IProtocolClient {
   }
 
   onBreakerStateChange(topic: string, cb: (state: CircuitBreakerState) => void): () => void {
-    let listeners = this.breakerListeners.get(topic);
-    if (!listeners) {
-      listeners = new Set();
-      this.breakerListeners.set(topic, listeners);
-    }
-    listeners.add(cb);
-    return () => {
-      const set = this.breakerListeners.get(topic);
-      if (set) {
-        set.delete(cb);
-        if (set.size === 0) this.breakerListeners.delete(topic);
-      }
-    };
+    return this.breakerListeners.add(topic, cb);
   }
 
   // ── Private: cleanup ─────────────────────────────────────────────────────
@@ -4310,13 +4291,7 @@ export class FoxgloveClient implements IProtocolClient {
   private setStatus(status: ConnectionStatus): void {
     if (this.status === status) return;
     this.status = status;
-    for (const cb of this.statusListeners) {
-      try {
-        cb(status);
-      } catch (err) {
-        this.logger.error('[FoxgloveClient] Status listener error:', err);
-      }
-    }
+    this.statusListeners.emit(status);
   }
 
   private sendJson(msg: Record<string, unknown>): void {
@@ -4326,26 +4301,13 @@ export class FoxgloveClient implements IProtocolClient {
   }
 
   private notifyTopicsChanged(): void {
-    const topics = withSource(this.channels.values(), this.advertisedTopics);
-    for (const cb of this.topicsListeners) {
-      try {
-        cb(topics);
-      } catch (err) {
-        this.logger.error('[FoxgloveClient] Topics listener error:', err);
-      }
-    }
+    this.topicsListeners.emit(withSource(this.channels.values(), this.advertisedTopics));
   }
 
   private log(message: string): void {
     const timestamp = new Date().toISOString().substring(11, 23);
     const formatted = `[${timestamp}] ${message}`;
     this.logger.log(`[FoxgloveClient] ${formatted}`);
-    for (const cb of this.logListeners) {
-      try {
-        cb(formatted);
-      } catch (err) {
-        this.logger.error('[FoxgloveClient] Log listener error:', err);
-      }
-    }
+    this.logListeners.emit(formatted);
   }
 }

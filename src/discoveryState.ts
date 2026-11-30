@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Benjamín Arratia
 
-import { registerWithInitialCall } from './listeners';
+import { ListenerSet } from './listeners';
 import type { DiscoveryState, ListDiscoveryState } from './types';
+
+function copyState(state: DiscoveryState): DiscoveryState {
+  return { topics: { ...state.topics }, services: { ...state.services } };
+}
 
 /** One of the two lists a {@link DiscoveryState} reports on. */
 export type DiscoveryList = keyof DiscoveryState;
@@ -24,13 +28,17 @@ function sameState(a: ListDiscoveryState, b: ListDiscoveryState): boolean {
  */
 export class DiscoveryStateHolder {
   private state: DiscoveryState = { topics: UNKNOWN, services: UNKNOWN };
-  private readonly listeners = new Set<(state: DiscoveryState) => void>();
+  private readonly listeners: ListenerSet<DiscoveryState>;
 
-  constructor(private readonly reportListenerError: (err: unknown) => void) {}
+  constructor(reportListenerError: (err: unknown) => void) {
+    // A listener that changes the state again starts its own round, which
+    // tells every listener the newer state, so the older round stops.
+    this.listeners = new ListenerSet(reportListenerError, 'latest', copyState);
+  }
 
   /** A copy of the current state, safe to hand to a consumer. */
   get(): DiscoveryState {
-    return { topics: { ...this.state.topics }, services: { ...this.state.services } };
+    return copyState(this.state);
   }
 
   /** Set the lists named in `next`; listeners hear one call if anything moved. */
@@ -46,19 +54,7 @@ export class DiscoveryStateHolder {
     }
     if (!changed) return;
     this.state = updated;
-    // The listeners and the state as they stood at this change: a listener
-    // registered from a callback has had its initial call. One that changes
-    // the state again starts its own round, which tells every listener the
-    // newer state, so this round stops rather than hand out the older one.
-    const announced = updated;
-    for (const cb of [...this.listeners]) {
-      if (this.state !== announced) return;
-      try {
-        cb({ topics: { ...announced.topics }, services: { ...announced.services } });
-      } catch (err) {
-        this.reportListenerError(err);
-      }
-    }
+    this.listeners.emit(updated);
   }
 
   /** Both lists back to not read yet, as on a disconnect. */
@@ -73,6 +69,6 @@ export class DiscoveryStateHolder {
 
   /** `onDiscoveryStateChange`: register `cb` and call it with the current state. */
   onChange(cb: (state: DiscoveryState) => void): () => void {
-    return registerWithInitialCall(this.listeners, cb, this.get());
+    return this.listeners.addWithInitialCall(cb, this.get());
   }
 }
