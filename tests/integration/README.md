@@ -44,6 +44,10 @@ after another, and prints one result line for each. Each takes about two
 minutes once its image is built, so the whole matrix takes about 22 minutes:
 start it in the background.
 
+To compare a commit and its parent in CI, re-run one, wait for it, then the
+other: two re-runs on `main` at once cancel each other (the workflow's
+concurrency group).
+
 Host ports are ephemeral and each distro and middleware pair gets its own
 compose project, so the suite can run next to anything else, including a
 second copy of itself. Set `RMB_INTEGRATION_KEEP=1` to leave the container
