@@ -831,20 +831,30 @@ export interface SendActionGoalOptions {
  * `IProtocolClient.onStatusChange`.
  *
  * - `'disconnected'`: no connection: before the first `connect()`, after
- *   `disconnect()`, or after the socket closed.
+ *   `disconnect()`, after the socket closed, or after automatic reconnecting
+ *   gave up.
  * - `'connecting'`: a connection attempt, first or automatic, is in flight.
  * - `'connected'`: the transport's handshake completed and the client is
  *   usable.
- * - `'error'`: a connection attempt failed, the server turned out to speak a
- *   different protocol, or automatic reconnecting gave up after
- *   `maxReconnectAttempts`. Read the reason from `getLastError()`.
+ * - `'error'`: a connection attempt failed, or the server turned out to
+ *   speak a different protocol. Read the reason from `getLastError()`.
  *
  * When an established connection drops without `disconnect()`, the status
  * goes to `'disconnected'` on both transports, however the socket failed,
  * and the client reconnects on its own through `'connecting'`. A reconnect
- * attempt that fails reports `'error'` and the next one follows, until
- * `maxReconnectAttempts`. A failed first `connect()` is not retried; its
- * promise rejects and retrying is the caller's choice.
+ * attempt that fails reports `'error'` and the next one follows. When the
+ * last attempt allowed by {@link ProtocolClientOptions.reconnect} fails, the
+ * client gives up and reports `'disconnected'`; `getLastError()` keeps that
+ * attempt's failure. A protocol mismatch may end a cycle on any attempt,
+ * with `'error'` or `'disconnected'` depending on the transport; either way
+ * the client is idle by the rule below and `getLastError()` names it. A
+ * failed first `connect()` is not retried; its promise rejects and retrying
+ * is the caller's choice.
+ *
+ * `'disconnected'` or `'error'` with {@link IProtocolClient.reconnectAttempt}
+ * at `0` means the client is idle: it does nothing until you call
+ * `connect()`. Within a reconnect cycle, `'error'` always means another
+ * attempt follows.
  */
 export type ConnectionStatus = 'disconnected' | 'connecting' | 'connected' | 'error';
 
@@ -1069,6 +1079,29 @@ export interface TopicEndpoints {
 // ─── Protocol Client Options ────────────────────────────────────────────────
 
 /**
+ * Limits of the automatic reconnect, set through
+ * {@link ProtocolClientOptions.reconnect}. Every field is optional; a field
+ * left out keeps its default.
+ */
+export interface ReconnectOptions {
+  /**
+   * Attempts after a drop before the client gives up. Defaults to `5`.
+   * `0` turns automatic reconnect off: a drop reports `'disconnected'` and
+   * nothing follows. `Infinity` never gives up. Any other value must be a
+   * whole number of `0` or more.
+   */
+  maxAttempts?: number;
+  /**
+   * Longest wait, in milliseconds, between two attempts. The wait starts at
+   * 1 second and doubles each attempt until it reaches this. Defaults to
+   * `16000`. Must be from `1000` to `2147483647` (about 24.8 days, the
+   * longest delay a JavaScript timer honours); `1000` makes every wait
+   * 1 second.
+   */
+  maxDelayMs?: number;
+}
+
+/**
  * Optional callbacks injected by the host application. These let the
  * protocol layer stay decoupled from app-specific concerns (metrics
  * pipelines, logging frameworks, performance-mode settings).
@@ -1156,6 +1189,22 @@ export interface ProtocolClientOptions {
    * on the same reasoning as {@link ProtocolClientOptions.discoveryRefreshMs}.
    */
   latencyProbeMs?: number;
+
+  /**
+   * Limits of the automatic reconnect after an established connection
+   * drops. Without this option the client makes at most 5 attempts, waiting
+   * 1, 2, 4, 8, then 16 seconds before each.
+   *
+   * When the last attempt fails the client gives up and reports
+   * `'disconnected'` with {@link IProtocolClient.reconnectAttempt} at `0`;
+   * it does nothing more until you call `connect()`. `getLastError()` keeps
+   * that attempt's failure.
+   *
+   * A value outside the ranges below throws a `RangeError` synchronously at
+   * construction: this loop opens connections to the robot, and a value it
+   * cannot honour is refused rather than clamped.
+   */
+  reconnect?: ReconnectOptions;
 
   /**
    * Allow this client to learn which nodes publish and which subscribe to each
@@ -2010,20 +2059,21 @@ export interface IProtocolClient {
 
   /**
    * The automatic reconnect attempt in progress or waiting for its delay,
-   * counted from `1`, and `0` when no reconnect cycle runs. After the client
-   * gives up it keeps the last attempt number, equal to
-   * `maxReconnectAttempts`, until a later `connect()` or `disconnect()`
-   * ends the cycle.
+   * counted from `1`, and `0` when no reconnect cycle runs. It goes back to
+   * `0` when the client gives up, before `'disconnected'` is announced, and
+   * when `connect()` or `disconnect()` ends the cycle.
    *
-   * That value alone does not mean the client gave up: the last attempt
-   * reads it too. To know at once whether an `'error'` is final, compare
-   * this value at the `'error'` with its value at the status announced just
-   * before it. An `'error'` that a retry follows already counts that retry,
-   * so it reads one more. A final `'error'`, one no `'connecting'` follows,
-   * reads the same number.
+   * `'disconnected'` or `'error'` with this at `0` means the client is idle
+   * and waits for `connect()`. A drop that starts a cycle already reads
+   * `1` at its `'disconnected'`, and an `'error'` a retry follows already
+   * counts that retry.
    */
   readonly reconnectAttempt: number;
-  /** Maximum reconnect attempts before the client gives up. */
+  /**
+   * Attempts the client makes after a drop before it gives up: the value of
+   * {@link ReconnectOptions.maxAttempts}, `5` by default, `Infinity` when
+   * the client never gives up.
+   */
   readonly maxReconnectAttempts: number;
 
   /**

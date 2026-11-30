@@ -96,7 +96,7 @@ import { base64ToUint8 } from './base64';
 import * as parameters from './parameters';
 import type { ParameterPort } from './parameters';
 import { ControlOutbox } from './ControlOutbox';
-import { MAX_RECONNECT_ATTEMPTS, ReconnectCycle } from './ReconnectCycle';
+import { ReconnectCycle } from './ReconnectCycle';
 import { getMaxLagMs, setModeGetter } from './EventLoopMonitor';
 import {
   type BandwidthTracker,
@@ -846,6 +846,20 @@ export class FoxgloveClient implements IProtocolClient {
     // construct rather than only on the one that honours it.
     validateBackgroundIntervalMs('discoveryRefreshMs', options?.discoveryRefreshMs);
     validateBackgroundIntervalMs('latencyProbeMs', options?.latencyProbeMs);
+    // Throws on a reconnect limit it cannot honour (ADR 0035). The logger is
+    // read through closures: it is set below.
+    this.reconnect = new ReconnectCycle({
+      name: 'FoxgloveClient',
+      attempt: () => this.performConnect(),
+      stopped: () => this.intentionalDisconnect,
+      log: (message) => this.log(message),
+      logger: {
+        warn: (...args) => this.logger.warn(...args),
+        error: (...args) => this.logger.error(...args),
+      },
+      maxAttempts: options?.reconnect?.maxAttempts,
+      maxDelayMs: options?.reconnect?.maxDelayMs,
+    });
     this.readTopicEndpoints = options?.readTopicEndpoints ?? false;
     this.onLatency = options?.onLatency;
     this.logger = safeLogger(options?.logger);
@@ -1013,18 +1027,8 @@ export class FoxgloveClient implements IProtocolClient {
   private serviceRequestCodecs = new Map<number, CdrPayloadCodec>();
   private serviceResponseCodecs = new Map<number, CdrPayloadCodec>();
 
-  // Reconnection. The logger is read through closures: it is set in the
-  // constructor, after field initializers run.
-  private readonly reconnect = new ReconnectCycle({
-    name: 'FoxgloveClient',
-    attempt: () => this.performConnect(),
-    stopped: () => this.intentionalDisconnect,
-    log: (message) => this.log(message),
-    logger: {
-      warn: (...args) => this.logger.warn(...args),
-      error: (...args) => this.logger.error(...args),
-    },
-  });
+  // Reconnection, built in the constructor from `options.reconnect`.
+  private readonly reconnect: ReconnectCycle;
   private connectionTimeoutTimer: ReturnType<typeof setTimeout> | null = null;
   private intentionalDisconnect = false;
 
@@ -1108,7 +1112,7 @@ export class FoxgloveClient implements IProtocolClient {
   }
 
   get maxReconnectAttempts(): number {
-    return MAX_RECONNECT_ATTEMPTS;
+    return this.reconnect.maxAttempts;
   }
 
   // Deliberately not `async`: the caller must receive the exact promise
@@ -4066,8 +4070,10 @@ export class FoxgloveClient implements IProtocolClient {
     // that calls connect() then finds the timer to cancel, and no cleanup
     // left to run over its new socket.
     this.cleanup();
-    if (wasConnected || reconnecting) this.reconnect.scheduleNext();
-    this.setStatus(wasConnected ? 'disconnected' : 'error');
+    // The last allowed attempt ends the cycle in 'disconnected' with the
+    // count at 0 (ADR 0035): within a cycle, 'error' means a retry follows.
+    const outcome = wasConnected || reconnecting ? this.reconnect.scheduleNext() : 'skipped';
+    this.setStatus(wasConnected || outcome === 'gave-up' ? 'disconnected' : 'error');
   }
 
   private handleClose(_code: number, _reason: string): void {

@@ -10,6 +10,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { FoxgloveClient } from '../src/FoxgloveClient';
 import { RosbridgeClient } from '../src/RosbridgeClient';
+import type { ProtocolClientOptions } from '../src/types';
 import {
   advanceToReconnect,
   disconnectUnderFakeTimers,
@@ -24,7 +25,7 @@ const quiet = { logger: { log() {}, warn() {}, error() {} } };
 const transports = [
   {
     name: 'FoxgloveClient',
-    make: (options = quiet) => new FoxgloveClient(options),
+    make: (options: ProtocolClientOptions = quiet) => new FoxgloveClient(options),
     open: (s: Socket): void => {
       s.simulateOpen('foxglove.sdk.v1');
       s.simulateMessage(JSON.stringify({ op: 'serverInfo', name: '', capabilities: [] }));
@@ -33,7 +34,7 @@ const transports = [
   },
   {
     name: 'RosbridgeClient',
-    make: (options = quiet) => new RosbridgeClient(options),
+    make: (options: ProtocolClientOptions = quiet) => new RosbridgeClient(options),
     open: (s: Socket): void => s.simulateOpen(),
   },
 ];
@@ -163,7 +164,7 @@ describe.each(transports)('$name: a connect() during the reconnect wait', ({ mak
     await disconnectUnderFakeTimers(client);
   });
 
-  it('a status listener that connects on the error ending the last attempt gets a working connection', async () => {
+  it('a status listener that connects on the disconnected ending the cycle gets a working connection', async () => {
     const client = make();
     await connectedThenDropped(client);
 
@@ -175,7 +176,7 @@ describe.each(transports)('$name: a connect() during the reconnect wait', ({ mak
       if (attempt === client.maxReconnectAttempts) {
         client.onStatusChange((s) => {
           status = s;
-          if (s === 'error' && listenerConnect === null) {
+          if (s === 'disconnected' && listenerConnect === null) {
             listenerConnect = client.connect('ws://robot:9090');
           }
         });
@@ -327,7 +328,7 @@ describe.each(transports)('$name: giving up after the last reconnect attempt', (
     await disconnectUnderFakeTimers(client);
   });
 
-  it('a logger whose warn throws does not keep the final error from being announced', async () => {
+  it('a logger whose warn throws does not keep the final disconnected from being announced', async () => {
     const client = make({
       logger: {
         log() {},
@@ -341,32 +342,31 @@ describe.each(transports)('$name: giving up after the last reconnect attempt', (
     client.onStatusChange((s) => statuses.push(s));
     await exhaustReconnects(client);
 
-    expect(statuses.at(-1)).toBe('error');
+    expect(statuses.at(-1)).toBe('disconnected');
     await vi.advanceTimersByTimeAsync(20_000);
     expect(ws.getInstances()).toHaveLength(1 + client.maxReconnectAttempts);
 
     await disconnectUnderFakeTimers(client);
   });
 
-  it('reconnectAttempt keeps the last attempt number until disconnect()', async () => {
+  it('giving up reports disconnected with reconnectAttempt at 0, and nothing follows (ADR 0035)', async () => {
     const client = make();
     const statuses: string[] = [];
-    client.onStatusChange((s) => statuses.push(s));
+    client.onStatusChange((s) => statuses.push(`${s}:${client.reconnectAttempt}`));
     await exhaustReconnects(client);
     const afterGivingUp = statuses.length;
     await vi.advanceTimersByTimeAsync(20_000);
 
-    expect(statuses.at(-1)).toBe('error');
+    expect(statuses.slice(-2)).toEqual([
+      `connecting:${client.maxReconnectAttempts}`,
+      'disconnected:0',
+    ]);
     expect(statuses).toHaveLength(afterGivingUp); // no 'connecting' follows
-    expect(client.reconnectAttempt).toBe(client.maxReconnectAttempts);
-
-    await disconnectUnderFakeTimers(client);
     expect(client.reconnectAttempt).toBe(0);
   });
 
   it('reads the last attempt number with an error status while the last attempt still waits', async () => {
-    // So `'error'` with `maxReconnectAttempts` is not by itself "gave up":
-    // the signal is an `'error'` that no `'connecting'` follows.
+    // Within a cycle an 'error' always has an attempt after it: here the last.
     const client = make();
     const statuses: string[] = [];
     client.onStatusChange((s) => statuses.push(`${s}:${client.reconnectAttempt}`));
@@ -392,7 +392,7 @@ describe.each(transports)('$name: giving up after the last reconnect attempt', (
     ['closed before it opens', async (s: Socket): Promise<void> => s.simulateClose(1006, 'gone')],
     ['timed out', async (): Promise<void> => vi.advanceTimersByTimeAsync(10_050).then(() => {})],
   ])(
-    'the final error, and only it, reads the same attempt number as the connecting before it (%s)',
+    'each failed attempt but the last reports error, the last ends in disconnected at 0 (%s)',
     async (_how, fail) => {
       const client = make();
       const statuses: string[] = [];
@@ -410,9 +410,10 @@ describe.each(transports)('$name: giving up after the last reconnect attempt', (
 
       const max = client.maxReconnectAttempts;
       const expected = ['disconnected:1'];
-      for (let attempt = 1; attempt <= max; attempt++) {
-        expected.push(`connecting:${attempt}`, `error:${Math.min(attempt + 1, max)}`);
+      for (let attempt = 1; attempt < max; attempt++) {
+        expected.push(`connecting:${attempt}`, `error:${attempt + 1}`);
       }
+      expected.push(`connecting:${max}`, 'disconnected:0');
       expect(statuses).toEqual(expected);
 
       await disconnectUnderFakeTimers(client);
@@ -435,7 +436,7 @@ describe.each(transports)('$name: giving up after the last reconnect attempt', (
     await disconnectUnderFakeTimers(client);
   });
 
-  it('a connect() with an already aborted signal leaves reconnectAttempt as it was', async () => {
+  it('a connect() with an already aborted signal after giving up leaves the client idle', async () => {
     const client = make();
     await exhaustReconnects(client);
     const controller = new AbortController();
@@ -444,15 +445,17 @@ describe.each(transports)('$name: giving up after the last reconnect attempt', (
     await expect(
       client.connect('ws://robot:9090', { signal: controller.signal }),
     ).rejects.toThrow();
-    expect(client.reconnectAttempt).toBe(client.maxReconnectAttempts);
+    let status = '';
+    client.onStatusChange((s) => (status = s))(); // hears the current status once
+    expect(status).toBe('disconnected');
+    expect(client.reconnectAttempt).toBe(0);
 
     await disconnectUnderFakeTimers(client);
   });
 
-  it('reconnectAttempt reads 0 again once connect() is called after giving up', async () => {
+  it('a connect() after giving up connects with reconnectAttempt at 0', async () => {
     const client = make();
     await exhaustReconnects(client);
-    expect(client.reconnectAttempt).toBe(client.maxReconnectAttempts);
 
     const again = client.connect('ws://robot:9090');
     expect(client.reconnectAttempt).toBe(0);
@@ -461,6 +464,94 @@ describe.each(transports)('$name: giving up after the last reconnect attempt', (
     expect(client.reconnectAttempt).toBe(0);
 
     await disconnectUnderFakeTimers(client);
+  });
+});
+
+describe.each(transports)('$name: the reconnect option (ADR 0035)', ({ make, open }) => {
+  let ws: MockWebSocketHandle;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    ws = installMockWebSocket();
+  });
+
+  afterEach(() => {
+    ws.restore();
+    vi.useRealTimers();
+  });
+
+  async function connectedThenDropped(client: ReturnType<typeof make>): Promise<string[]> {
+    const first = client.connect('ws://robot:9090');
+    open(ws.last());
+    await first;
+    const statuses: string[] = [];
+    client.onStatusChange((s) => statuses.push(`${s}:${client.reconnectAttempt}`));
+    statuses.length = 0;
+    ws.last().simulateClose(1006, 'gone');
+    return statuses;
+  }
+
+  it('maxAttempts sets how many attempts run before the client gives up', async () => {
+    const client = make({ ...quiet, reconnect: { maxAttempts: 2 } });
+    expect(client.maxReconnectAttempts).toBe(2);
+    const statuses = await connectedThenDropped(client);
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      await advanceToReconnect(attempt);
+      ws.last().simulateError('refused');
+    }
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    expect(statuses).toEqual([
+      'disconnected:1',
+      'connecting:1',
+      'error:2',
+      'connecting:2',
+      'disconnected:0',
+    ]);
+    expect(ws.getInstances()).toHaveLength(3);
+  });
+
+  it('maxAttempts 0 turns automatic reconnect off: a drop is disconnected at 0 and nothing follows', async () => {
+    const client = make({ ...quiet, reconnect: { maxAttempts: 0 } });
+    const statuses = await connectedThenDropped(client);
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    expect(statuses).toEqual(['disconnected:0']);
+    expect(ws.getInstances()).toHaveLength(1);
+  });
+
+  it('maxAttempts Infinity keeps trying past the default limit', async () => {
+    const client = make({ ...quiet, reconnect: { maxAttempts: Infinity } });
+    expect(client.maxReconnectAttempts).toBe(Infinity);
+    const statuses = await connectedThenDropped(client);
+    for (let attempt = 1; attempt <= 8; attempt++) {
+      await advanceToReconnect(attempt);
+      ws.last().simulateError('refused');
+    }
+
+    expect(statuses.at(-1)).toBe('error:9');
+    expect(ws.getInstances()).toHaveLength(9);
+
+    await disconnectUnderFakeTimers(client);
+  });
+
+  it('maxDelayMs caps the wait between attempts', async () => {
+    const client = make({ ...quiet, reconnect: { maxDelayMs: 2_000 } });
+    await connectedThenDropped(client);
+    await advanceToReconnect(1);
+    ws.last().simulateError('refused');
+    await advanceToReconnect(2);
+    ws.last().simulateError('refused');
+    // The third wait would be 4 s by default; the cap makes it 2 s.
+    await vi.advanceTimersByTimeAsync(2_050);
+    expect(ws.getInstances()).toHaveLength(4);
+
+    await disconnectUnderFakeTimers(client);
+  });
+
+  it('a value the client cannot honour throws when the client is built', () => {
+    expect(() => make({ ...quiet, reconnect: { maxAttempts: -1 } })).toThrow(RangeError);
+    expect(() => make({ ...quiet, reconnect: { maxDelayMs: 500 } })).toThrow(RangeError);
   });
 });
 
@@ -597,13 +688,16 @@ describe.each(transports)('$name: getLastError() after a failed attempt', ({ mak
       ws.last().simulateError('refused');
     }
     await vi.advanceTimersByTimeAsync(20_000);
-    expect(statuses.at(-1)).toBe('error');
+    expect(statuses.at(-1)).toBe('disconnected');
     expect(ws.getInstances()).toHaveLength(1 + client.maxReconnectAttempts);
-    // Each attempt names its own failure, and the last one is what remains.
-    expect(seen).toHaveLength(client.maxReconnectAttempts);
+    // Each attempt but the last is announced with its own failure; the last
+    // ends the cycle with 'disconnected', and its failure is what remains.
+    expect(seen).toHaveLength(client.maxReconnectAttempts - 1);
     expect(new Set(seen).size).toBe(seen.length);
     expect(seen.every((e) => e instanceof Error)).toBe(true);
-    expect(client.getLastError()).toBe(seen.at(-1));
+    const last = client.getLastError();
+    expect(last).toBeInstanceOf(Error);
+    expect(seen).not.toContain(last);
 
     await disconnectUnderFakeTimers(client);
   });
@@ -780,19 +874,21 @@ describe.each(transports)(
       }
     }
 
+    // Mid-cycle a failed attempt reports 'error'; the last one ends the
+    // cycle in 'disconnected' (ADR 0035).
     const where = [
-      ['mid-cycle', 1],
-      ['at the retry limit', 5],
+      ['on the error mid-cycle', 1, 'error'],
+      ['on the disconnected at the retry limit', 5, 'disconnected'],
     ] as const;
 
     it.each(where)(
-      'a status listener that connects on the error %s gets a working connection',
-      async (_where, failAt) => {
+      'a status listener that connects %s gets a working connection',
+      async (_where, failAt, on) => {
         const client = make();
         let listenerConnect: Promise<void> | null = null;
         await closeAttemptsUpTo(client, failAt, () =>
           client.onStatusChange((s) => {
-            if (s === 'error' && listenerConnect === null) {
+            if (s === on && listenerConnect === null) {
               listenerConnect = client.connect('ws://robot:9090');
             }
           }),
@@ -810,13 +906,13 @@ describe.each(transports)(
     );
 
     it.each(where)(
-      'a status listener that disconnects on the error %s ends the cycle',
-      async (_where, failAt) => {
+      'a status listener that disconnects %s ends the cycle',
+      async (_where, failAt, on) => {
         const client = make();
         let disconnected: Promise<void> | null = null;
         await closeAttemptsUpTo(client, failAt, () =>
           client.onStatusChange((s) => {
-            if (s === 'error' && disconnected === null) disconnected = client.disconnect();
+            if (s === on && disconnected === null) disconnected = client.disconnect();
           }),
         );
         expect(disconnected).not.toBeNull();

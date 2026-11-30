@@ -6,9 +6,10 @@
  * exported).
  *
  * After a live connection drops, the client retries with exponential
- * backoff: 1 s, 2 s, 4 s, 8 s, then 16 s, at most MAX_RECONNECT_ATTEMPTS
- * attempts, then gives up. This module owns the attempt count, the delay,
- * the timer and the give-up line. The client owns the rest: which failures
+ * backoff starting at 1 s and doubling up to `maxDelayMs` (default 16 s),
+ * at most `maxAttempts` attempts (default 5), then gives up (ADR 0035).
+ * This module owns the limits, the attempt count, the delay, the timer and
+ * the give-up line. The client owns the rest: which failures
  * start or continue a cycle, when the count resets (a successful handshake,
  * a connect() to another address) and when the cycle ends (an abort, a
  * disconnect()), because those depend on its protocol's handshake.
@@ -16,14 +17,17 @@
 
 import type { ProtocolLogger } from './types';
 
-/** Attempts in one cycle before the client gives up. */
+/** Attempts in one cycle before the client gives up, unless the app sets its own. */
 export const MAX_RECONNECT_ATTEMPTS = 5;
 
 /** Delay before the first attempt; each later one doubles it. */
 const BASE_RECONNECT_DELAY_MS = 1_000;
 
-/** Longest delay between two attempts. */
+/** Longest delay between two attempts, unless the app sets its own. */
 const MAX_RECONNECT_DELAY_MS = 16_000;
+
+/** Longest delay setTimeout honours in browsers, Node and React Native: 2^31 - 1 ms. */
+const LONGEST_TIMER_DELAY_MS = 2_147_483_647;
 
 export interface ReconnectCycleOptions {
   /** Client name for the logger lines, such as `'FoxgloveClient'`. */
@@ -36,18 +40,54 @@ export interface ReconnectCycleOptions {
   log: (message: string) => void;
   /** The client's guarded logger, for the give-up warning and a failed attempt. */
   logger: Pick<ProtocolLogger, 'warn' | 'error'>;
+  /** Attempts before giving up: `0` never arms one, `Infinity` never gives up. Default 5. */
+  maxAttempts?: number | undefined;
+  /** Cap on the doubling wait between attempts. Default 16 000. */
+  maxDelayMs?: number | undefined;
 }
 
 export class ReconnectCycle {
   private count = 0;
   private timer: ReturnType<typeof setTimeout> | null = null;
-
-  constructor(private readonly options: ReconnectCycleOptions) {}
+  /** The attempt limit in force, `Infinity` included. */
+  readonly maxAttempts: number;
+  private readonly maxDelayMs: number;
 
   /**
-   * Attempts armed in this cycle so far: 0 before a cycle starts and after
-   * end(). It reaches MAX_RECONNECT_ATTEMPTS when the last attempt is armed
-   * and stays there, after giving up too, until end().
+   * Throws a RangeError for a limit it cannot honour, so a client built
+   * with one fails at construction instead of reconnecting wrongly later
+   * (ADR 0035 decision 3, after ADR 0015 decision 5).
+   */
+  constructor(private readonly options: ReconnectCycleOptions) {
+    const maxAttempts = options.maxAttempts ?? MAX_RECONNECT_ATTEMPTS;
+    const maxDelayMs = options.maxDelayMs ?? MAX_RECONNECT_DELAY_MS;
+    if (maxAttempts !== Infinity && !(Number.isInteger(maxAttempts) && maxAttempts >= 0)) {
+      throw new RangeError(
+        `reconnect.maxAttempts must be a whole number of 0 or more, or Infinity, got ${maxAttempts}.`,
+      );
+    }
+    // Above the longest delay setTimeout honours, runtimes fire after about
+    // 1 ms, which would turn the backoff into a tight retry loop.
+    if (
+      !(
+        typeof maxDelayMs === 'number' &&
+        maxDelayMs >= BASE_RECONNECT_DELAY_MS &&
+        maxDelayMs <= LONGEST_TIMER_DELAY_MS
+      )
+    ) {
+      throw new RangeError(
+        `reconnect.maxDelayMs must be a number from ${BASE_RECONNECT_DELAY_MS} to ${LONGEST_TIMER_DELAY_MS}, got ${maxDelayMs}.`,
+      );
+    }
+    this.maxAttempts = maxAttempts;
+    this.maxDelayMs = maxDelayMs;
+  }
+
+  /**
+   * Attempts armed in this cycle so far: 0 before a cycle starts, after
+   * end() and after giving up. It reaches `maxAttempts` when the last
+   * attempt is armed and stays there while that attempt runs; with
+   * `maxAttempts` at Infinity it grows without bound.
    */
   get attempts(): number {
     return this.count;
@@ -59,25 +99,34 @@ export class ReconnectCycle {
   }
 
   /**
-   * Arm the next attempt after its backoff delay. Returns false and arms
-   * nothing when stopped, when an attempt is already armed, or at the
-   * limit. Only the limit is announced, with the give-up line: the caller
-   * announces the status itself, so this never sets one.
+   * Arm the next attempt after its backoff delay and return `'armed'`.
+   * Returns `'skipped'` and changes nothing when stopped or when an attempt
+   * is already armed. At the limit it gives up: it logs the give-up line,
+   * ends the cycle (the count goes back to 0) and returns `'gave-up'`, so
+   * the caller announces `'disconnected'` with the count already at 0
+   * (ADR 0035). The caller announces the status itself; this never sets one.
    */
-  scheduleNext(): boolean {
-    if (this.options.stopped() || this.timer !== null) return false;
-    if (this.count >= MAX_RECONNECT_ATTEMPTS) {
-      this.options.log(`Max reconnect attempts (${MAX_RECONNECT_ATTEMPTS}) reached.`);
-      this.options.logger.warn(
-        `[${this.options.name}] Max reconnect attempts (${MAX_RECONNECT_ATTEMPTS}) reached`,
-      );
-      return false;
+  scheduleNext(): 'armed' | 'skipped' | 'gave-up' {
+    if (this.options.stopped() || this.timer !== null) return 'skipped';
+    if (this.count >= this.maxAttempts) {
+      if (this.maxAttempts === 0) {
+        // The app turned reconnect off: a drop is no failure to warn about.
+        this.options.log('Automatic reconnect is off (maxAttempts 0).');
+      } else {
+        this.options.log(`Max reconnect attempts (${this.maxAttempts}) reached.`);
+        this.options.logger.warn(
+          `[${this.options.name}] Max reconnect attempts (${this.maxAttempts}) reached`,
+        );
+      }
+      this.count = 0;
+      return 'gave-up';
     }
 
-    const delay = Math.min(BASE_RECONNECT_DELAY_MS * 2 ** this.count, MAX_RECONNECT_DELAY_MS);
-    this.options.log(
-      `Scheduling reconnect attempt ${this.count + 1}/${MAX_RECONNECT_ATTEMPTS} in ${delay}ms...`,
-    );
+    // 2 ** count grows past any cap long before it overflows to Infinity,
+    // and Math.min of Infinity and a finite cap is the cap.
+    const delay = Math.min(BASE_RECONNECT_DELAY_MS * 2 ** this.count, this.maxDelayMs);
+    const total = Number.isFinite(this.maxAttempts) ? `/${this.maxAttempts}` : '';
+    this.options.log(`Scheduling reconnect attempt ${this.count + 1}${total} in ${delay}ms...`);
     this.count++;
     this.timer = setTimeout(() => {
       this.timer = null;
@@ -89,7 +138,7 @@ export class ReconnectCycle {
           this.options.logger.error(`[${this.options.name}] Reconnect failed:`, err);
         });
     }, delay);
-    return true;
+    return 'armed';
   }
 
   /** Cancel the armed attempt, if any. The count stays: the cycle may go on. */

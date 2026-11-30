@@ -90,7 +90,17 @@ Your stop can only leave the device while the connection is open, so publish it 
 
 ### Reconnection
 
-A connection that previously succeeded auto-reconnects with exponential backoff (up to 5 attempts). A failed *initial* `connect()` rejects and does not retry in the background; first-connect retry is the consumer's call. After an automatic reconnect, prior subscriptions are not re-established: watch `onStatusChange` and resubscribe.
+A connection that previously succeeded auto-reconnects with exponential backoff: by default up to 5 attempts, waiting 1, 2, 4, 8, then 16 seconds. A failed attempt reports `'error'` and the next one follows. When the last one fails, the client gives up and reports `'disconnected'` with `reconnectAttempt` at `0`; `getLastError()` says why. A failed *initial* `connect()` rejects and does not retry in the background; first-connect retry is the consumer's call. After an automatic reconnect, prior subscriptions are not re-established: watch `onStatusChange` and resubscribe.
+
+`'disconnected'` or `'error'` with `reconnectAttempt` at `0` means the client is idle until you call `connect()`. Set the limits with the `reconnect` option:
+
+```ts
+// Wait out a robot that takes minutes to reboot, retrying at most once a minute.
+new RosbridgeClient({ reconnect: { maxAttempts: Infinity, maxDelayMs: 60_000 } });
+
+// Manage reconnects yourself: a drop reports 'disconnected' and nothing follows.
+new FoxgloveClient({ reconnect: { maxAttempts: 0 } });
+```
 
 ### Adaptive throttle and circuit breaker
 

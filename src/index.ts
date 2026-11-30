@@ -50,6 +50,7 @@ export type {
   SubscriptionState,
   SubscriptionStats,
   ProtocolClientOptions,
+  ReconnectOptions,
   ProtocolLogger,
   ThrottleMode,
 } from './types';

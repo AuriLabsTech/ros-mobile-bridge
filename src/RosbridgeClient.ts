@@ -87,7 +87,7 @@ import * as parameters from './parameters';
 import type { ParameterPort } from './parameters';
 import { FragmentAssembler } from './rosbridgeFragments';
 import { ControlOutbox } from './ControlOutbox';
-import { MAX_RECONNECT_ATTEMPTS, ReconnectCycle } from './ReconnectCycle';
+import { ReconnectCycle } from './ReconnectCycle';
 import { getMaxLagMs, setModeGetter } from './EventLoopMonitor';
 import { matchesSchema } from './schemaName';
 import { bundledServiceSideDefinition, rawTypesDefinition } from './schemaDefinition';
@@ -390,6 +390,20 @@ export class RosbridgeClient implements IProtocolClient {
     // call services on the robot, so the value must never reach a setInterval.
     validateBackgroundIntervalMs('discoveryRefreshMs', options?.discoveryRefreshMs);
     validateBackgroundIntervalMs('latencyProbeMs', options?.latencyProbeMs);
+    // Throws on a reconnect limit it cannot honour (ADR 0035). The logger is
+    // read through closures: it is set below.
+    this.reconnect = new ReconnectCycle({
+      name: 'RosbridgeClient',
+      attempt: () => this.performConnect(),
+      stopped: () => this.intentionalDisconnect,
+      log: (message) => this.log(message),
+      logger: {
+        warn: (...args) => this.logger.warn(...args),
+        error: (...args) => this.logger.error(...args),
+      },
+      maxAttempts: options?.reconnect?.maxAttempts,
+      maxDelayMs: options?.reconnect?.maxDelayMs,
+    });
     this.discoveryRefreshMs = options?.discoveryRefreshMs ?? DEFAULT_BACKGROUND_INTERVAL_MS;
     this.latencyProbeMs = options?.latencyProbeMs ?? DEFAULT_BACKGROUND_INTERVAL_MS;
     this.readTopicEndpoints = options?.readTopicEndpoints ?? false;
@@ -505,18 +519,8 @@ export class RosbridgeClient implements IProtocolClient {
 
   private latencyProbeTimer: ReturnType<typeof setInterval> | null = null;
 
-  // The logger is read through closures: it is set in the constructor, after
-  // field initializers run.
-  private readonly reconnect = new ReconnectCycle({
-    name: 'RosbridgeClient',
-    attempt: () => this.performConnect(),
-    stopped: () => this.intentionalDisconnect,
-    log: (message) => this.log(message),
-    logger: {
-      warn: (...args) => this.logger.warn(...args),
-      error: (...args) => this.logger.error(...args),
-    },
-  });
+  // Reconnection, built in the constructor from `options.reconnect`.
+  private readonly reconnect: ReconnectCycle;
   private connectionTimeoutTimer: ReturnType<typeof setTimeout> | null = null;
   private intentionalDisconnect = false;
   // Set while disconnect() waits for the teardown fence, and settled once it
@@ -562,7 +566,7 @@ export class RosbridgeClient implements IProtocolClient {
   }
 
   get maxReconnectAttempts(): number {
-    return MAX_RECONNECT_ATTEMPTS;
+    return this.reconnect.maxAttempts;
   }
 
   // Deliberately not `async`: the caller must receive the exact promise
@@ -1706,8 +1710,10 @@ export class RosbridgeClient implements IProtocolClient {
     this.connectReject = null;
     reject?.(error);
     this.cleanup();
-    if (reconnecting) this.reconnect.scheduleNext();
-    this.setStatus('error');
+    // The last allowed attempt ends the cycle in 'disconnected' with the
+    // count at 0 (ADR 0035): within a cycle, 'error' means a retry follows.
+    const outcome = reconnecting ? this.reconnect.scheduleNext() : 'skipped';
+    this.setStatus(outcome === 'gave-up' ? 'disconnected' : 'error');
   }
 
   // ── Private: message handling ──────────────────────────────────────────

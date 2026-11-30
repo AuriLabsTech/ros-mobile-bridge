@@ -246,3 +246,33 @@ describe('ProtocolManager — TLS scheme inference (F12)', () => {
     expectUrl('robot.local', undefined, 'ws://robot.local:8765');
   });
 });
+
+describe('ProtocolManager: client options it cannot honour', () => {
+  let ws: MockWebSocketHandle;
+
+  beforeEach(() => {
+    ws = installMockWebSocket();
+  });
+
+  afterEach(() => {
+    ws.restore();
+  });
+
+  // The client is built inside connect(), so a bad reconnect limit set
+  // through setClientOptions() surfaces as a rejected connect(), never as a
+  // synchronous throw out of a promise-returning call (ADR 0035).
+  it.each(['foxglove-ws', 'rosbridge'] as const)(
+    'a bad reconnect limit rejects connect() with a RangeError (%s)',
+    async (protocol) => {
+      const manager = new ProtocolManager();
+      expect(() => manager.setClientOptions({ reconnect: { maxAttempts: -1 } })).not.toThrow();
+      let pending: Promise<unknown> | undefined;
+      expect(() => {
+        pending = manager.connect({ protocol, host: 'robot.local', port: 9090 });
+      }).not.toThrow();
+      await expect(pending).rejects.toThrow(RangeError);
+      await expect(pending).rejects.toThrow(/reconnect\.maxAttempts/);
+      expect(ws.getInstances()).toHaveLength(0);
+    },
+  );
+});
