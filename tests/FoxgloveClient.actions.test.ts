@@ -1534,7 +1534,7 @@ describe('FoxgloveClient sendActionGoal', () => {
     // a leaked entry changes no outcome, sends no frame, and is invisible
     // until the process runs out of memory. Asserting it here is what stops
     // the accumulation from creeping back.
-    const pendingCalls = (client as unknown as { pendingServiceCalls: Map<number, unknown> })
+    const pendingCalls = (client as unknown as { pendingServiceCalls: { size: number } })
       .pendingServiceCalls;
     expect(pendingCalls.size).toBe(0);
 

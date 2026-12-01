@@ -87,6 +87,7 @@ import * as parameters from './parameters';
 import type { ParameterPort } from './parameters';
 import { FragmentAssembler } from './rosbridgeFragments';
 import { ControlOutbox } from './ControlOutbox';
+import { PendingCalls } from './PendingCalls';
 import { ReconnectCycle } from './ReconnectCycle';
 import { getMaxLagMs, setModeGetter } from './EventLoopMonitor';
 import { matchesSchema } from './schemaName';
@@ -467,12 +468,11 @@ export class RosbridgeClient implements IProtocolClient {
     onDrop: (reason) => this.log(`rosbridge fragments: ${reason}`),
   });
 
-  private pendingServiceCalls = new Map<
+  private pendingServiceCalls = new PendingCalls<
     string,
     {
       resolve: (result: Record<string, unknown>) => void;
       reject: (error: Error) => void;
-      timer: ReturnType<typeof setTimeout>;
       // When the request left this client, for the passive latency sample
       // reported when its response is matched (ADR 0015 decision 1). Null for
       // the teardown fence, whose answer waits on everything the server had
@@ -2197,9 +2197,10 @@ export class RosbridgeClient implements IProtocolClient {
   /**
    * Register one `call_service` frame under its `id` and write it. The entry
    * leaves the map on the first of: its response frame
-   * ({@link handleServiceResponse}, which clears the timer and calls `resolve`
-   * or `reject`), `onTimeout` after `timeoutMs` with no frame, or connection
-   * close (`cleanupConnection()` rejects every entry). `startedAt` is the
+   * ({@link handleServiceResponse} takes it, which stops its timer, then calls
+   * `resolve` or `reject`), `onTimeout` after `timeoutMs` with no frame, or
+   * connection close (`cleanupConnection()` rejects every entry through
+   * `PendingCalls.rejectAll`). `startedAt` is the
    * latency-sample start, or null for a call whose answer is no sample.
    *
    * A `send` that throws propagates to the caller and leaves the entry
@@ -2216,28 +2217,18 @@ export class RosbridgeClient implements IProtocolClient {
       onTimeout: () => void;
     },
   ): void {
-    const { id } = frame;
-    const timer = setTimeout(() => {
-      this.pendingServiceCalls.delete(id);
-      handlers.onTimeout();
-    }, timeoutMs);
-    this.pendingServiceCalls.set(id, {
-      resolve: handlers.resolve,
-      reject: handlers.reject,
-      timer,
-      startedAt,
-      service: frame.service,
-    });
+    this.pendingServiceCalls.add(
+      frame.id,
+      { resolve: handlers.resolve, reject: handlers.reject, startedAt, service: frame.service },
+      timeoutMs,
+      () => handlers.onTimeout(),
+    );
     this.send({ op: 'call_service', ...frame });
   }
 
   private handleServiceResponse(msg: Record<string, unknown>): void {
-    const id = msg.id as string;
-    const pending = this.pendingServiceCalls.get(id);
+    const pending = this.pendingServiceCalls.take(msg.id as string);
     if (!pending) return;
-
-    clearTimeout(pending.timer);
-    this.pendingServiceCalls.delete(id);
 
     // A matched response frame is a completed round trip whether the service
     // succeeded or failed, so both report (ADR 0015 decision 1). A timeout
@@ -2516,11 +2507,7 @@ export class RosbridgeClient implements IProtocolClient {
     // next connection's onopen starts a new probe.
     this.stopLatencyProbe();
     this.stopRosapiConfirm();
-    for (const [, pending] of this.pendingServiceCalls) {
-      clearTimeout(pending.timer);
-      pending.reject(new Error('Connection closed'));
-    }
-    this.pendingServiceCalls.clear();
+    this.pendingServiceCalls.rejectAll('Connection closed');
 
     // Dispatch correlation is connection-scoped: the per-connection handler
     // server-side owns the goal, so once this connection ends the terminal

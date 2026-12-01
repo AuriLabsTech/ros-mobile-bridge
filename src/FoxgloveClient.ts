@@ -96,6 +96,7 @@ import { base64ToUint8 } from './base64';
 import * as parameters from './parameters';
 import type { ParameterPort } from './parameters';
 import { ControlOutbox } from './ControlOutbox';
+import { PendingCalls } from './PendingCalls';
 import { ReconnectCycle } from './ReconnectCycle';
 import { getMaxLagMs, setModeGetter } from './EventLoopMonitor';
 import {
@@ -963,15 +964,13 @@ export class FoxgloveClient implements IProtocolClient {
 
   // Service calls
   private nextServiceCallId = 1;
-  private pendingServiceCalls = new Map<
+  // A call with no deadline (the action composition's dispatch and standing
+  // get_result, see callServiceInternal) is added with a null timeout.
+  private pendingServiceCalls = new PendingCalls<
     number,
     {
       resolve: (v: Record<string, unknown>) => void;
       reject: (e: Error) => void;
-      // `null` = no deadline: the action composition's dispatch and standing
-      // get_result (see callServiceInternal). Every cleanup path must
-      // null-check.
-      timer: ReturnType<typeof setTimeout> | null;
       // An action composition owns this call. A failure frame that names no
       // callId makes no claim about it, so the blunt level-2 path leaves it
       // alone (ADR 0009). A disconnect still clears it: that one is not a
@@ -1980,28 +1979,24 @@ export class FoxgloveClient implements IProtocolClient {
     const callId = this.nextServiceCallId++;
 
     const promise = new Promise<Record<string, unknown>>((resolve, reject) => {
-      let timer: ReturnType<typeof setTimeout> | null = null;
-      if (timeoutMs !== null) {
-        const armMs = timeoutMs ?? 30_000;
-        timer = setTimeout(() => {
-          this.pendingServiceCalls.delete(callId);
+      this.pendingServiceCalls.add(
+        callId,
+        {
+          resolve,
+          reject,
+          actionOwned: options?.actionOwned === true,
+          workGoverned: options?.workGoverned === true,
+          startedAt: Date.now(),
+          service,
+        },
+        timeoutMs === null ? null : (timeoutMs ?? 30_000),
+        () =>
           reject(
             timeoutMs !== undefined
               ? new Error(`Service call "${service}" timed out after ${timeoutMs}ms`)
               : new Error(`Service call "${service}" timed out after 30s`),
-          );
-        }, armMs);
-      }
-
-      this.pendingServiceCalls.set(callId, {
-        resolve,
-        reject,
-        timer,
-        actionOwned: options?.actionOwned === true,
-        workGoverned: options?.workGoverned === true,
-        startedAt: Date.now(),
-        service,
-      });
+          ),
+      );
 
       // Encode the request as CDR. JSON-encoded service requests are
       // rejected by foxglove-sdk-cpp v0.18.0+ ("Unsupported encoding") even
@@ -2053,8 +2048,7 @@ export class FoxgloveClient implements IProtocolClient {
           );
         }
       } catch (err) {
-        if (timer !== null) clearTimeout(timer);
-        this.pendingServiceCalls.delete(callId);
+        this.pendingServiceCalls.take(callId);
         reject(
           new Error(
             `Failed to encode request for "${service}": ${err instanceof Error ? err.message : String(err)}`,
@@ -2069,10 +2063,7 @@ export class FoxgloveClient implements IProtocolClient {
     return {
       promise,
       forget: () => {
-        const pending = this.pendingServiceCalls.get(callId);
-        if (!pending) return;
-        if (pending.timer !== null) clearTimeout(pending.timer);
-        this.pendingServiceCalls.delete(callId);
+        this.pendingServiceCalls.take(callId);
       },
     };
   }
@@ -3825,11 +3816,8 @@ export class FoxgloveClient implements IProtocolClient {
     encoding: string,
     payload: Uint8Array,
   ): void {
-    const pending = this.pendingServiceCalls.get(callId);
+    const pending = this.pendingServiceCalls.take(callId);
     if (!pending) return;
-
-    if (pending.timer !== null) clearTimeout(pending.timer);
-    this.pendingServiceCalls.delete(callId);
 
     // The round trip is complete the moment the response is matched to its
     // request. Reported before decoding, so the number measures the
@@ -3987,11 +3975,9 @@ export class FoxgloveClient implements IProtocolClient {
    * or schema mismatch into a long, opaque hang.
    */
   private handleServiceCallFailure(msg: FoxgloveServiceFailure): void {
-    const pending = this.pendingServiceCalls.get(msg.callId);
+    const pending = this.pendingServiceCalls.take(msg.callId);
     if (!pending) return;
 
-    if (pending.timer !== null) clearTimeout(pending.timer);
-    this.pendingServiceCalls.delete(msg.callId);
     // A failure frame is still a completed round trip: the request reached the
     // bridge and an answer came back. What did not happen is the service call
     // succeeding, which is a different fact from how long the wire took. The
@@ -4033,12 +4019,10 @@ export class FoxgloveClient implements IProtocolClient {
     reason: string,
     scope: 'all' | 'except-action-owned' = 'all',
   ): void {
-    for (const [callId, pending] of this.pendingServiceCalls) {
-      if (scope === 'except-action-owned' && pending.actionOwned) continue;
-      if (pending.timer !== null) clearTimeout(pending.timer);
-      this.pendingServiceCalls.delete(callId);
-      pending.reject(new Error(reason));
-    }
+    this.pendingServiceCalls.rejectAll(
+      reason,
+      scope === 'except-action-owned' ? (pending) => pending.actionOwned : undefined,
+    );
   }
 
   // ── Private: reconnection ────────────────────────────────────────────────
