@@ -36,9 +36,19 @@ describe('RosbridgeClient against a stock ujson rosbridge_server', () => {
     clients.push(client);
     await client.connect(inject('rosbridgeUrl'));
     // Makes /rosbridge_websocket a subscriber of the sensor topic, which the
-    // answer must not list.
+    // answer must not list. Typed, because when this file runs first, this
+    // test runs within about a second of the fixture starting. In CI run
+    // 46906142002 (2026-12-02, Jazzy, Fast DDS) the bridge log shows rosbridge
+    // refusing the type-less subscribe 13 ms after connect ("Cannot infer
+    // topic type ... not yet advertised"). The client repairs a refused
+    // subscribe when a topics read lists the topic; when the read on connect
+    // does not list it yet, that is the 30 s topics poll, past the wait below.
+    // Seen once; whether every earlier miss of this test had the same cause
+    // is unverified. A typed subscribe does not need the graph.
     const received: RosMessage[] = [];
-    client.subscribe('/endpoints/sensor_out', (m) => received.push(m));
+    client.subscribe('/endpoints/sensor_out', (m) => received.push(m), {
+      schemaName: 'std_msgs/msg/Float32',
+    });
     await waitFor(() => received.length >= 1, 20_000, 'delivery on /endpoints/sensor_out');
 
     // rosapi's view of the graph can lag the robot's for a moment after the
