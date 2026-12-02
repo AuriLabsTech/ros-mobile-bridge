@@ -875,6 +875,39 @@ export type ProtocolType = 'foxglove-ws' | 'rosbridge' | 'zenoh';
 export type PublishPermission = 'allowed' | 'refused' | 'unknown';
 
 /**
+ * Whether `ROBOT_NOW` can be resolved right now, as returned by
+ * {@link IProtocolClient.getRobotTimeStatus} (ADR 0037).
+ */
+export interface RobotTimeStatus {
+  /**
+   * - `'bridge'`: the bridge stamps the field itself on arrival (rosbridge).
+   *   Always resolvable.
+   * - `'estimate'`: the library fills it from its estimate of robot time,
+   *   built from timestamps the server already sends (Foxglove).
+   * - `'unknown'`: a publish holding `ROBOT_NOW` throws
+   *   `RobotTimeUnknownError` now.
+   */
+  source: 'bridge' | 'estimate' | 'unknown';
+  /**
+   * Whether the server says it runs on simulated time (`use_sim_time`):
+   * `true` or `false` on Foxglove, from the server's `time` capability;
+   * `null` where the transport does not say (rosbridge) or before the
+   * handshake. This is the bridge's clock mode, never the robot's
+   * controllers': a bridge on wall time beside controllers on simulated
+   * time is outside what the library can see.
+   */
+  simTime: boolean | null;
+  /**
+   * How long ago, in ms on this device's monotonic clock, the newest server
+   * timestamp behind the estimate arrived; `null` when there is none, when the
+   * source is `'bridge'`, or when this runtime has no monotonic clock (under
+   * simulated time the estimate works without one). Apply a tighter limit
+   * than the library's if you need one.
+   */
+  sampleAgeMs: number | null;
+}
+
+/**
  * Why the client cannot read one of the robot's lists, in
  * {@link ListDiscoveryState}. A closed set, so each value maps to a remedy:
  *
@@ -1686,6 +1719,15 @@ export interface IProtocolClient {
    * later. `options.priority` decides how a publish is queued under load (see
    * {@link PublishOptions}). Whether the server accepts publishing at all is
    * reported by {@link IProtocolClient.getPublishPermission}.
+   *
+   * A `Time` field holding `ROBOT_NOW` is stamped with the robot's time (ADR
+   * 0037). When robot time is unknown at the call, `publish()` throws
+   * `RobotTimeUnknownError` and sends nothing. On Foxglove WebSocket the
+   * stamp is filled when the message leaves, which can be later than the call
+   * (the 150 ms hold, or the outbox under load); if robot time turned unknown
+   * in between, that message is dropped with a logged warning instead of
+   * going out with a wrong stamp. {@link IProtocolClient.getRobotTimeStatus}
+   * reads `'unknown'` while that can happen.
    */
   publish(
     topic: string,
@@ -2173,6 +2215,32 @@ export interface IProtocolClient {
    * current inside that callback.
    */
   getPublishPermission(): PublishPermission;
+
+  /**
+   * Whether a `publish()` holding `ROBOT_NOW` can be stamped with the robot's
+   * time right now, and how (ADR 0037). Check it before publishing a stamped
+   * command and choose your own fallback when it reads `'unknown'`: the
+   * library throws `RobotTimeUnknownError` rather than guess.
+   *
+   * - **rosbridge:** always `'bridge'`. The bridge stamps the field on
+   *   arrival with its node clock (simulated time from rosbridge 2.0.0).
+   * - **Foxglove WebSocket:** `'estimate'` once messages from the server,
+   *   on any subscriptions, have arrived over at least 1 s with consistent
+   *   timestamps, or, under simulated time, once the first `time` tick
+   *   arrived. A burst arriving at once does not count: it may be latched
+   *   messages replayed with old timestamps. `'unknown'` before that, after
+   *   10 s with no message, after this device slept, after disconnect, and
+   *   after a message arrives with a timestamp more than 1 s behind the
+   *   estimate: a replay, or a message held up on a slow link, until the
+   *   next on-time message; a robot clock stepped back, until messages at the
+   *   new time have arrived over 1 s and it is relearnt. On a slow topic that
+   *   can last up to the 10 s silence limit. The library subscribes to nothing
+   *   to keep it alive: subscribe to a topic the robot streams.
+   *
+   * The estimate trails robot time by the fastest one-way delay seen
+   * recently, never leads it; its accuracy on a given link is not promised.
+   */
+  getRobotTimeStatus(): RobotTimeStatus;
 
   /**
    * Whether the client can read the robot's topic and service lists right now

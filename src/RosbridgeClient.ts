@@ -57,6 +57,7 @@ import {
   type ProtocolLogger,
   type PublishOptions,
   type PublishPermission,
+  type RobotTimeStatus,
   type RosMessage,
   type SchemaDefinition,
   type SendActionGoalOptions,
@@ -68,6 +69,7 @@ import {
   type TopicEndpoints,
   type TopicInfo,
 } from './types';
+import { BridgeStampedClock, refuseRobotNow } from './robotTime';
 import { distinctTopics, LookupGate, notKnown, stringList, withoutBridge } from './topicEndpoints';
 import { CircuitBreaker, DEFAULT_BREAKER_CONFIG } from './CircuitBreaker';
 import {
@@ -575,6 +577,13 @@ export class RosbridgeClient implements IProtocolClient {
     // rosbridge announces no server-wide answer, and the library does not
     // guess from rosapi (ADR 0022).
     return 'unknown';
+  }
+
+  // ADR 0037: rosbridge fills "now" with its node clock on arrival.
+  private readonly robotClock = new BridgeStampedClock();
+
+  getRobotTimeStatus(): RobotTimeStatus {
+    return this.robotClock.status();
   }
 
   getLinkBacklogMs(): number | null {
@@ -1263,7 +1272,7 @@ export class RosbridgeClient implements IProtocolClient {
       this.advertisedTopics.add(topic);
     }
 
-    const payload = { op: 'publish' as const, topic, msg: data };
+    const payload = { op: 'publish' as const, topic, msg: this.robotClock.stamp(data) };
 
     if (options?.priority === 'control') {
       // Conflates by topic: a pending publish on this topic is replaced in
@@ -1309,6 +1318,7 @@ export class RosbridgeClient implements IProtocolClient {
     request: Record<string, unknown>,
     options?: CallServiceOptions,
   ): Promise<Record<string, unknown>> {
+    refuseRobotNow(request, 'callService');
     return this.requestService(service, request, options, true);
   }
 
@@ -1366,6 +1376,7 @@ export class RosbridgeClient implements IProtocolClient {
     goal: Record<string, unknown>,
     options?: SendActionGoalOptions,
   ): ActionGoalHandle {
+    refuseRobotNow(goal, 'sendActionGoal');
     if (!this.ws || this.status !== 'connected') {
       throw new Error('Not connected');
     }

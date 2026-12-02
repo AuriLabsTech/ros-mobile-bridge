@@ -388,6 +388,34 @@ export class ProtocolMismatchError extends Error {
 }
 
 /**
+ * Thrown synchronously by `publish()` when the message holds `ROBOT_NOW` and
+ * the library does not know the robot's time right now (ADR 0037). Nothing is
+ * sent. The library never falls back to zero or to this device's clock: that
+ * choice is yours. Check `IProtocolClient.getRobotTimeStatus()` before
+ * publishing and stamp the message yourself when it reports `'unknown'`.
+ *
+ * On Foxglove robot time is unknown until messages have arrived over at
+ * least 1 s after connecting (or, under simulated time, until the first
+ * `time` tick), and again after a disconnect, after this device slept, after
+ * 10 s with no message from the server, and after a message whose timestamp
+ * is far behind, until the next on-time one; `getRobotTimeStatus()` lists
+ * each case. On
+ * rosbridge it is never unknown: the bridge stamps the field itself.
+ */
+export class RobotTimeUnknownError extends Error {
+  constructor(message?: string) {
+    super(
+      message ??
+        'Robot time is not known yet, so ROBOT_NOW cannot be resolved. Subscribe to a topic ' +
+          'the robot publishes, or check getRobotTimeStatus() and stamp the message yourself.',
+    );
+    this.name = 'RobotTimeUnknownError';
+    // Keep `instanceof` working when the class is transpiled to an older target.
+    Object.setPrototypeOf(this, RobotTimeUnknownError.prototype);
+  }
+}
+
+/**
  * Internal: validate a caller-supplied background-timer interval
  * (`ProtocolClientOptions.discoveryRefreshMs`, `latencyProbeMs`).
  *

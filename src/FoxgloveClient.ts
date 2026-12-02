@@ -59,6 +59,7 @@ import {
   type ProtocolLogger,
   type PublishOptions,
   type PublishPermission,
+  type RobotTimeStatus,
   type RosMessage,
   type SchemaDefinition,
   type SendActionGoalOptions,
@@ -90,6 +91,7 @@ import {
   recordLinkStamp,
   type LinkBacklogTracker,
 } from './LinkBacklog';
+import { EstimatedClock, refuseRobotNow } from './robotTime';
 import { withSource } from './topicSource';
 import { connectAfterDisconnect } from './connectAfterDisconnect';
 import { base64ToUint8 } from './base64';
@@ -728,6 +730,7 @@ function readGraphMap(frame: Record<string, unknown>): GraphMap {
 // JSON op `serviceCallFailure`, not as a binary frame.
 enum BinaryOpcode {
   MESSAGE_DATA = 0x01,
+  TIME = 0x02,
   SERVICE_CALL_RESPONSE = 0x03,
 }
 
@@ -1073,6 +1076,14 @@ export class FoxgloveClient implements IProtocolClient {
   getPublishPermission(): PublishPermission {
     if (!this.serverInfoReceived) return 'unknown';
     return this.serverCapabilities.includes('clientPublish') ? 'allowed' : 'refused';
+  }
+
+  // ADR 0037: robot time estimated from the frame stamps and `time` ops the
+  // server already sends; reset with the connection.
+  private readonly robotClock = new EstimatedClock();
+
+  getRobotTimeStatus(): RobotTimeStatus {
+    return this.robotClock.status();
   }
 
   // Set when the handshake completes (`serverInfo`, then the first
@@ -1718,6 +1729,10 @@ export class FoxgloveClient implements IProtocolClient {
     if (!this.ws || this.status !== 'connected') {
       return;
     }
+    // Throws before anything reaches the wire; the stamp itself is filled
+    // when the frame leaves (sendBinaryMessage), so a held first publish is
+    // not 150 ms old on arrival (ADR 0037, 2026-12-02 amendment).
+    this.robotClock.check(data);
 
     let clientChannelId = this.advertisedTopics.get(topic);
     if (clientChannelId === undefined) {
@@ -1865,7 +1880,19 @@ export class FoxgloveClient implements IProtocolClient {
   private sendBinaryMessage(channelId: number, data: Record<string, unknown>): void {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
 
-    const jsonPayload = JSON.stringify(data);
+    const stamped = this.robotClock.stamp(data);
+    if (stamped === null) {
+      // Robot time was known at publish() and is not now (the device slept,
+      // or the server went quiet, inside the hold or the outbox tick).
+      // Sending it with a stamp the library no longer trusts is the failure
+      // ADR 0037 rules out, and publish() has already returned.
+      this.logger.warn(
+        `[FoxgloveClient] A publish holding ROBOT_NOW on channel ${channelId} was dropped: ` +
+          'robot time became unknown before it was sent.',
+      );
+      return;
+    }
+    const jsonPayload = JSON.stringify(stamped);
     const payloadBytes = TEXT_ENCODER.encode(jsonPayload);
 
     const buffer = new ArrayBuffer(1 + 4 + payloadBytes.byteLength);
@@ -1930,6 +1957,7 @@ export class FoxgloveClient implements IProtocolClient {
     // Foxglove WS has no wire-level timeout, so the caller's value governs
     // the local timer directly; there is no backstop margin to add because
     // there is no server-reasoned frame to wait for.
+    refuseRobotNow(request, 'callService');
     const timeoutMs = options?.timeoutMs;
     validateCallServiceTimeoutMs(timeoutMs);
     // The bridge sends its service list after the handshake, so right after
@@ -2081,6 +2109,7 @@ export class FoxgloveClient implements IProtocolClient {
     goal: Record<string, unknown>,
     options?: SendActionGoalOptions,
   ): ActionGoalHandle {
+    refuseRobotNow(goal, 'sendActionGoal');
     if (!this.ws || this.status !== 'connected') {
       throw new Error('Not connected');
     }
@@ -2948,8 +2977,16 @@ export class FoxgloveClient implements IProtocolClient {
       case BinaryOpcode.SERVICE_CALL_RESPONSE:
         this.handleBinaryServiceCallResponse(buffer, view);
         return;
+      case BinaryOpcode.TIME:
+        // [uint8 op=0x02] [uint64LE timestamp]: the bridge's sim time, sent
+        // to every client on each /clock tick (ADR 0037).
+        if (buffer.byteLength < 9) return;
+        this.robotClock.observeTimeTick(
+          view.getUint32(5, true) * 0x100000000 + view.getUint32(1, true),
+        );
+        return;
       default:
-        // Spec-listed but currently unused (0x02 TIME, 0x04
+        // Spec-listed but currently unused (0x04
         // FETCH_ASSET_RESPONSE) and any future opcode — drop silently
         // rather than logging on the hot path.
         return;
@@ -2967,6 +3004,9 @@ export class FoxgloveClient implements IProtocolClient {
     const timestampNs = timestampHigh * 0x100000000 + timestampLow;
     const sec = Math.floor(timestampNs / 1_000_000_000);
     const nsec = timestampNs % 1_000_000_000;
+    // Every frame the bridge stamped says what time the robot had, whichever
+    // subscription it belongs to, paused or not (ADR 0037).
+    this.robotClock.observeStamp(timestampNs);
 
     const payloadOffset = 13;
     // Zero-copy view, NOT `buffer.slice(payloadOffset)`. `ArrayBuffer.slice`
@@ -3315,6 +3355,8 @@ export class FoxgloveClient implements IProtocolClient {
     this.log(`Received serverInfo: ${info.name} (sessionId: ${info.sessionId ?? 'none'})`);
     this.serverInfoReceived = true;
     this.serverCapabilities = stringList(info.capabilities);
+    // foxglove_bridge advertises `time` exactly when it runs use_sim_time.
+    this.robotClock.setSimTime(this.serverCapabilities.includes('time'));
   }
 
   /**
@@ -4272,6 +4314,7 @@ export class FoxgloveClient implements IProtocolClient {
     this.touchedAt.clear();
     this.serverCapabilities = [];
     this.serverInfoReceived = false;
+    this.robotClock.reset();
     this.nextSubscriptionId = 1;
     this.nextClientChannelId = 1;
     this.nextServiceCallId = 1;

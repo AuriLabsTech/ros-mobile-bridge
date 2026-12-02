@@ -1,6 +1,7 @@
 import { afterAll, afterEach, describe, expect, inject, it, onTestFinished } from 'vitest';
 import { RosbridgeClient } from '../../src/RosbridgeClient';
 import type { RosMessage, TopicEndpoints, TopicInfo } from '../../src/types';
+import { ROBOT_NOW } from '../../src/robotTime';
 import {
   execInBridge,
   startInBridge,
@@ -261,6 +262,55 @@ describe('RosbridgeClient against a stock ujson rosbridge_server', () => {
     } finally {
       await stopPublisher(topic);
     }
+  });
+
+  it('ROBOT_NOW is stamped by the bridge, at the root header and inside an array (ADR 0037)', async () => {
+    const client = makeClient();
+    await client.connect(inject('rosbridgeUrl'));
+    expect(client.getRobotTimeStatus().source).toBe('bridge');
+
+    const twist = '/integration/robot_now/twist';
+    const markers = '/integration/robot_now/markers';
+    const gotTwist: RosMessage[] = [];
+    const gotMarkers: RosMessage[] = [];
+    client.subscribe(twist, (m) => gotTwist.push(m), {
+      schemaName: 'geometry_msgs/msg/TwistStamped',
+    });
+    client.subscribe(markers, (m) => gotMarkers.push(m), {
+      schemaName: 'visualization_msgs/msg/MarkerArray',
+    });
+
+    // The bridge's first publish on a fresh topic can be lost while its
+    // publisher comes up, so publish until each arrives.
+    const deadline = Date.now() + 30_000;
+    while ((gotTwist.length === 0 || gotMarkers.length === 0) && Date.now() < deadline) {
+      client.publish(twist, 'geometry_msgs/msg/TwistStamped', {
+        header: { stamp: ROBOT_NOW, frame_id: 'base_link' },
+        twist: { linear: { x: 0.1, y: 0, z: 0 }, angular: { x: 0, y: 0, z: 0 } },
+      });
+      client.publish(markers, 'visualization_msgs/msg/MarkerArray', {
+        markers: [
+          { header: { stamp: { sec: 7, nanosec: 0 }, frame_id: 'map' }, id: 1 },
+          { header: { stamp: ROBOT_NOW, frame_id: 'map' }, id: 2 },
+        ],
+      });
+      await new Promise((r) => setTimeout(r, 200));
+    }
+
+    type Stamp = { sec: number; nanosec: number };
+    const ms = (s: Stamp): number => s.sec * 1000 + s.nanosec / 1e6;
+    // The bridge's clock is this machine's (Docker shares the host's kernel
+    // clock), so a stamp from it lands near Date.now(), never at zero.
+    const near = (s: Stamp): void => expect(Math.abs(ms(s) - Date.now())).toBeLessThan(60_000);
+
+    const t = gotTwist[0]?.data as { header: { stamp: Stamp } } | undefined;
+    expect(t, `delivery on ${twist}`).toBeDefined();
+    near(t!.header.stamp);
+
+    const m = gotMarkers[0]?.data as { markers: Array<{ header: { stamp: Stamp } }> } | undefined;
+    expect(m, `delivery on ${markers}`).toBeDefined();
+    expect(m!.markers[0]!.header.stamp).toEqual({ sec: 7, nanosec: 0 });
+    near(m!.markers[1]!.header.stamp);
   });
 
   it('rejects an aborted connection attempt with AbortError and leaves the client reusable', async () => {

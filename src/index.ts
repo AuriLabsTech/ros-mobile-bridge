@@ -43,6 +43,7 @@ export type {
   SubscribeOptions,
   PublishOptions,
   PublishPermission,
+  RobotTimeStatus,
   DiscoveryState,
   ListDiscoveryState,
   DiscoveryUnavailableReason,
@@ -76,8 +77,13 @@ export {
   ActionGoalError,
   ParameterServiceError,
   ProtocolMismatchError,
+  RobotTimeUnknownError,
   ServiceResponseDecodeError,
 } from './errors';
+
+// Robot time for stamped publishes (ADR 0037): put `ROBOT_NOW` in a time
+// field; `publish()` throws `RobotTimeUnknownError` when it cannot be resolved.
+export { ROBOT_NOW } from './robotTime';
 export type {
   ActionGoalErrorReason,
   DetectedProtocol,

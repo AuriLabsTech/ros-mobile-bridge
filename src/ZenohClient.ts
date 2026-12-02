@@ -38,6 +38,7 @@ import type {
   ParameterSetResult,
   PublishOptions,
   PublishPermission,
+  RobotTimeStatus,
   RosMessage,
   SchemaDefinition,
   SendActionGoalOptions,
@@ -205,6 +206,12 @@ export class ZenohClient implements IProtocolClient {
     // No Zenoh signal for this is known yet (ADR 0022): 'unknown' until the
     // transport establishes one.
     return 'unknown';
+  }
+
+  getRobotTimeStatus(): RobotTimeStatus {
+    // ADR 0037: the client will feed an EstimatedClock from each sample's
+    // attachment source_timestamp, and from /clock under sim time.
+    return { source: 'unknown', simTime: null, sampleAgeMs: null };
   }
 
   // ADR 0034: both lists come from the one liveliness interest the router
