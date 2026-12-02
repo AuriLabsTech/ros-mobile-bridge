@@ -310,6 +310,15 @@ const TOPICS_REDISCOVERY_ATTEMPTS = 5;
 const TOPICS_REDISCOVERY_RETRY_MS = 600;
 
 /**
+ * Gaps between the topic re-reads made while a subscription waits without a
+ * type (ADR 0038): rosbridge refuses such a subscribe to a topic it has not
+ * seen and never retries it, so the client repairs it when a read lists the
+ * topic. Five reads over 31 s, about one poll interval, then the ordinary
+ * poll takes over.
+ */
+const WAITING_REREAD_GAPS_MS = [1_000, 2_000, 4_000, 8_000, 16_000] as const;
+
+/**
  * Default cadence for the two background timers this client runs: the
  * discovery refresh (topics + services) and the idle latency probe. Both are
  * overridable per client via `ProtocolClientOptions.discoveryRefreshMs` and
@@ -380,6 +389,14 @@ export class RosbridgeClient implements IProtocolClient {
   private availableServices: ServiceInfo[] = [];
   private servicesPollTimer: ReturnType<typeof setInterval> | null = null;
   private topicsPollTimer: ReturnType<typeof setInterval> | null = null;
+  private waitingRereadTimer: ReturnType<typeof setTimeout> | null = null;
+  // Bumped on every stop or restart of the waiting re-reads, so a read that
+  // settles afterwards does not arm a second schedule beside the new one.
+  private waitingRereadGeneration = 0;
+  // A schedule read is waiting on rosapi, and whether a restart came in
+  // meanwhile; the restart then starts over when that read settles.
+  private waitingRereadInFlight = false;
+  private waitingRereadRestart = false;
 
   private readonly discoveryRefreshMs: number;
   private readonly latencyProbeMs: number;
@@ -665,6 +682,7 @@ export class RosbridgeClient implements IProtocolClient {
     this.stopServicesPoll();
     this.stopTopicsPoll();
     this.stopTopicsRetry();
+    this.stopWaitingRereads();
     this.stopRosapiConfirm();
     try {
       try {
@@ -1122,6 +1140,9 @@ export class RosbridgeClient implements IProtocolClient {
       // reach the wire: the topic's existing subscription was established
       // under whatever the previous consumers asked for.
       this.syncWirePolicy(topic);
+      // A further consumer of a topic still waiting for its type waits too:
+      // restart the re-reads, which may have ended (ADR 0038 decision 1).
+      if (existing.pending && !existing.schemaName) this.startWaitingRereads();
       return this.unsubscribeClosure(topic, onMessage);
     }
 
@@ -1179,6 +1200,7 @@ export class RosbridgeClient implements IProtocolClient {
     });
 
     this.send(this.buildSubscribeFrame(topic, messageType));
+    if (!messageType) this.startWaitingRereads();
 
     return this.unsubscribeClosure(topic, onMessage);
   }
@@ -1579,6 +1601,73 @@ export class RosbridgeClient implements IProtocolClient {
     if (this.topicsPollTimer) {
       clearInterval(this.topicsPollTimer);
       this.topicsPollTimer = null;
+    }
+  }
+
+  /**
+   * Re-read the topic list five times, {@link WAITING_REREAD_GAPS_MS} apart,
+   * after a subscribe that went out without a type (ADR 0038). rosbridge
+   * refuses that subscribe for a topic it has not seen and never retries it;
+   * the read that lists the topic lets `resubscribeNewlyTypedTopics` repair
+   * it, instead of the repair waiting for the next topics-poll tick. A
+   * further subscribe that leaves a subscription waiting without a type
+   * restarts the schedule. Each tick checks first whether anything still
+   * waits, so a repair, a delivery or an unsubscribe ends it. A discovery
+   * job like the polls, so `discoveryRefreshMs: 0` turns it off with them
+   * (ADR 0015).
+   *
+   * The next gap starts only when the previous read has settled, so the
+   * schedule never has two reads of its own waiting on a slow rosapi, the
+   * node that fails under parallel load. A restart while a read waits
+   * starts the schedule over when that read settles, not beside it. A read
+   * that settles after the schedule was stopped schedules nothing: the
+   * `generation` it carries is stale.
+   */
+  private startWaitingRereads(): void {
+    if (this.discoveryRefreshMs === 0 || this.disconnecting) return;
+    if (this.waitingRereadInFlight) {
+      if (this.waitingRereadTimer) clearTimeout(this.waitingRereadTimer);
+      this.waitingRereadTimer = null;
+      this.waitingRereadRestart = true;
+      return;
+    }
+    this.stopWaitingRereads();
+    this.scheduleWaitingReread(0, this.waitingRereadGeneration);
+  }
+
+  private scheduleWaitingReread(step: number, generation: number): void {
+    const gap = WAITING_REREAD_GAPS_MS[step];
+    if (gap === undefined) return;
+    this.waitingRereadTimer = setTimeout(() => {
+      this.waitingRereadTimer = null;
+      if (!this.isConnected || this.disconnecting || !this.hasSubscriptionWaitingForType()) {
+        return;
+      }
+      this.waitingRereadInFlight = true;
+      void this.pollTopics().then(() => {
+        if (generation !== this.waitingRereadGeneration) return;
+        this.waitingRereadInFlight = false;
+        const next = this.waitingRereadRestart ? 0 : step + 1;
+        this.waitingRereadRestart = false;
+        this.scheduleWaitingReread(next, generation);
+      });
+    }, gap);
+  }
+
+  private hasSubscriptionWaitingForType(): boolean {
+    for (const sub of this.activeSubscriptions.values()) {
+      if (sub.pending && !sub.schemaName) return true;
+    }
+    return false;
+  }
+
+  private stopWaitingRereads(): void {
+    this.waitingRereadGeneration++;
+    this.waitingRereadInFlight = false;
+    this.waitingRereadRestart = false;
+    if (this.waitingRereadTimer) {
+      clearTimeout(this.waitingRereadTimer);
+      this.waitingRereadTimer = null;
     }
   }
 
@@ -2493,6 +2582,7 @@ export class RosbridgeClient implements IProtocolClient {
     this.stopServicesPoll();
     this.stopTopicsPoll();
     this.stopTopicsRetry();
+    this.stopWaitingRereads();
     this.fragments.clear();
     for (const sub of this.activeSubscriptions.values()) {
       this.cancelAllDrains(sub);

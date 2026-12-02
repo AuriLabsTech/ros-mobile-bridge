@@ -1156,7 +1156,12 @@ export interface ProtocolClientOptions {
    *   from connect to disconnect and `getAvailableTopics()` serves the
    *   frozen set. Disable it only if you refresh on demand yourself. A
    *   failed read does not stop either poll: each keeps asking, which is how
-   *   the client notices a `rosapi` that comes back. With this disabled, an
+   *   the client notices a `rosapi` that comes back. It also drives the
+   *   extra topic reads made after a `subscribe()` that goes out without a
+   *   message type, up to five, at least 1, 2, 4, 8 and 16 seconds apart,
+   *   so a topic the server had not seen
+   *   yet starts delivering soon after it appears instead of at the next
+   *   poll. With this disabled, an
    *   `'unavailable'` topics state in {@link IProtocolClient.getDiscoveryState}
    *   clears when `getAvailableTopics()` reads again, and a services state
    *   when the client reconnects.
