@@ -241,6 +241,28 @@ describe('a listener that disconnects mid-step', () => {
     expect(seen.at(-1)).toBe('disconnected');
   });
 
+  it("a status listener that connects on the 'disconnected' a disconnect() announces gets a settled attempt", async () => {
+    const client = new ZenohClient();
+    const first = client.connect(URL);
+    first.catch(() => {});
+    let fromListener: Promise<void> | null = null;
+    client.onStatusChange((s) => {
+      if (s === 'disconnected' && !fromListener) fromListener = client.connect(URL);
+    });
+
+    await client.disconnect();
+    expect(fromListener).not.toBeNull();
+    let outcome = 'pending';
+    fromListener!.then(
+      () => (outcome = 'resolved'),
+      () => (outcome = 'rejected'),
+    );
+    // Whatever the listener's attempt becomes, it must not stay pending past
+    // its own connect timeout.
+    await vi.advanceTimersByTimeAsync(11_000);
+    expect(outcome).not.toBe('pending');
+  });
+
   it('a log listener on a socket error during connect leaves disconnected, with no error recorded', async () => {
     const client = new ZenohClient();
     const seen = statuses(client);

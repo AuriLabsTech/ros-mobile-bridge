@@ -27,6 +27,22 @@ export interface LinkRelay {
    * frozen.
    */
   freeze(): void;
+  /**
+   * The other direction: stops passing the client's bytes to the bridge on
+   * every open connection, for good, so the bridge hears nothing more from
+   * this client. The bridge's bytes still reach the client.
+   */
+  freezeUpstream(): void;
+  /**
+   * Writes `bytes` to the bridge once on every open connection, right after
+   * the client's next chunk has been passed on, so the bytes land between two
+   * of the client's frames when its frames are small. Resolves once written.
+   * Assumes each chunk ends on a frame boundary, which holds for an idle
+   * client's few-byte keepalives but is not guaranteed by TCP: a split frame
+   * would make the bridge see a corrupt frame instead. Never settles if the
+   * client sends nothing more; the caller's test timeout bounds that.
+   */
+  injectUpstream(bytes: Uint8Array): Promise<void>;
   /** Destroys every connection and stops listening. */
   close(): Promise<void>;
 }
@@ -38,13 +54,21 @@ export async function startLinkRelay(targetUrl: string): Promise<LinkRelay> {
     throw new Error(`startLinkRelay needs an explicit port in ${targetUrl}`);
   }
   const targetPort = Number(target.port);
-  const pairs = new Set<{ client: net.Socket; upstream: net.Socket; frozen: boolean }>();
+  interface Pair {
+    client: net.Socket;
+    upstream: net.Socket;
+    frozen: boolean;
+    upstreamFrozen: boolean;
+    /** Bytes to write to the bridge after the client's next chunk. */
+    inject: { bytes: Uint8Array; done: () => void } | null;
+  }
+  const pairs = new Set<Pair>();
   let accepted = 0;
 
   const server = net.createServer((client) => {
     accepted++;
     const upstream = net.connect(targetPort, target.hostname);
-    const pair = { client, upstream, frozen: false };
+    const pair: Pair = { client, upstream, frozen: false, upstreamFrozen: false, inject: null };
     pairs.add(pair);
     const end = (): void => {
       if (!pairs.delete(pair)) return;
@@ -55,7 +79,15 @@ export async function startLinkRelay(targetUrl: string): Promise<LinkRelay> {
       s.on('error', end);
       s.on('close', end);
     }
-    client.pipe(upstream);
+    client.on('data', (chunk) => {
+      if (pair.upstreamFrozen) return;
+      upstream.write(chunk);
+      const inject = pair.inject;
+      if (inject) {
+        pair.inject = null;
+        upstream.write(inject.bytes, () => inject.done());
+      }
+    });
     upstream.on('data', (chunk) => {
       if (!pair.frozen) client.write(chunk);
     });
@@ -82,6 +114,22 @@ export async function startLinkRelay(targetUrl: string): Promise<LinkRelay> {
     drop,
     freeze() {
       for (const pair of pairs) pair.frozen = true;
+    },
+    freezeUpstream() {
+      for (const pair of pairs) pair.upstreamFrozen = true;
+    },
+    injectUpstream(bytes) {
+      if (pairs.size === 0) {
+        return Promise.reject(new Error('injectUpstream: no connection is open'));
+      }
+      return Promise.all(
+        [...pairs].map(
+          (pair) =>
+            new Promise<void>((resolve) => {
+              pair.inject = { bytes, done: resolve };
+            }),
+        ),
+      ).then(() => undefined);
     },
     close() {
       drop();

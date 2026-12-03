@@ -223,9 +223,6 @@ export class ZenohClient implements IProtocolClient {
 
   async disconnect(): Promise<void> {
     this.intentionalDisconnect = true;
-    this.abortPendingConnect(
-      connectAbortReason(undefined, 'Connection attempt cancelled by disconnect()'),
-    );
     // No cycle runs after a disconnect(), so reconnectAttempt reads 0.
     this.reconnect.end();
 
@@ -243,6 +240,14 @@ export class ZenohClient implements IProtocolClient {
       else abandonSocket(ws);
     }
     this.cleanup();
+    // Announce last, once the old link is gone: a listener that connect()s
+    // on 'disconnected' starts an attempt nothing here tears down again.
+    if (this.connectReject) {
+      this.abortPendingConnect(
+        connectAbortReason(undefined, 'Connection attempt cancelled by disconnect()'),
+      );
+      return;
+    }
     this.setStatus('disconnected');
   }
 
