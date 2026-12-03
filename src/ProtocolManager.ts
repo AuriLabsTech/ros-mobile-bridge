@@ -108,9 +108,15 @@ export class ProtocolManager {
     options: ConnectionOptions,
     connectOptions?: ConnectOptions,
   ): Promise<IProtocolClient> {
+    // Forget the old client once it is torn down, so a failure further on
+    // (a refused option, a bad URL, a failed connect) never leaves a
+    // disconnected client behind as the active one. A disconnect that
+    // rejects keeps it, so manager.disconnect() can still reach it.
     if (this.activeClient) {
       await this.activeClient.disconnect();
     }
+    this.activeClient = null;
+    this.activeOptions = null;
 
     const client = this.createClient(options);
     // Infer TLS from a pasted `wss://` / `https://` host when `secure` is unset,

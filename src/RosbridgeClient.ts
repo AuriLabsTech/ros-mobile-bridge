@@ -1763,8 +1763,9 @@ export class RosbridgeClient implements IProtocolClient {
           this.emptyConnectionLists();
           // Arm the reconnect before announcing, so a status listener's
           // connect() cancels it through cleanup().
-          if (wasConnected) this.reconnect.scheduleNext();
-          this.setStatus('disconnected');
+          const announce = (): void => this.setStatus('disconnected');
+          if (wasConnected) this.reconnect.scheduleNext(announce);
+          else announce();
         };
 
         this.ws.onmessage = (event: MessageEvent) => {
@@ -1801,8 +1802,11 @@ export class RosbridgeClient implements IProtocolClient {
     this.cleanup();
     // The last allowed attempt ends the cycle in 'disconnected' with the
     // count at 0 (ADR 0035): within a cycle, 'error' means a retry follows.
-    const outcome = reconnecting ? this.reconnect.scheduleNext() : 'skipped';
-    this.setStatus(outcome === 'gave-up' ? 'disconnected' : 'error');
+    const announce = (outcome: 'armed' | 'skipped' | 'gave-up'): void => {
+      this.setStatus(outcome === 'gave-up' ? 'disconnected' : 'error');
+    };
+    if (reconnecting) this.reconnect.scheduleNext(announce);
+    else announce('skipped');
   }
 
   // ── Private: message handling ──────────────────────────────────────────

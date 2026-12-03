@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { ProtocolManager } from '../src/ProtocolManager';
 import { installMockWebSocket, type MockWebSocketHandle } from './_helpers/mock-websocket';
 
@@ -273,6 +273,50 @@ describe('ProtocolManager: client options it cannot honour', () => {
       await expect(pending).rejects.toThrow(RangeError);
       await expect(pending).rejects.toThrow(/reconnect\.maxAttempts/);
       expect(ws.getInstances()).toHaveLength(0);
+    },
+  );
+
+  // A second connect() tears the first client down before it builds the
+  // new one, so a failure after that point must not leave the torn-down
+  // client behind as the active one.
+  it.each([
+    [
+      'a refused client option',
+      (m: ProtocolManager) => {
+        m.setClientOptions({ reconnect: { maxAttempts: -1 } });
+        return m.connect({ protocol: 'rosbridge', host: 'otherhost', port: 9090 });
+      },
+    ],
+    [
+      'an invalid URL',
+      (m: ProtocolManager) => m.connect({ protocol: 'rosbridge', host: 'bad host', port: 9090 }),
+    ],
+    [
+      'a refused connection',
+      (m: ProtocolManager) => {
+        const pending = m.connect({ protocol: 'rosbridge', host: 'otherhost', port: 9090 });
+        // The old client's disconnect settles first, then the new socket exists.
+        return vi
+          .waitFor(() => expect(ws.getInstances()).toHaveLength(2), { timeout: 4000 })
+          .then(() => {
+            ws.last().simulateError('refused');
+            return pending;
+          });
+      },
+    ],
+  ] as const)(
+    'a failed second connect() after %s leaves no active client',
+    async (_label, secondConnect) => {
+      const manager = new ProtocolManager();
+      const first = manager.connect({ protocol: 'rosbridge', host: 'robot.local', port: 9090 });
+      ws.last().simulateOpen();
+      const clientA = await first;
+
+      await expect(secondConnect(manager)).rejects.toThrow();
+
+      expect(clientA.isConnected).toBe(false);
+      expect(manager.getClient()).toBeNull();
+      expect(manager.getOptions()).toBeNull();
     },
   );
 });

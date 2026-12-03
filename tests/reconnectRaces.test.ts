@@ -349,6 +349,56 @@ describe.each(transports)('$name: giving up after the last reconnect attempt', (
     await disconnectUnderFakeTimers(client);
   });
 
+  it('a log listener that connects on the give-up line is not announced disconnected over its connect', async () => {
+    const client = make();
+    let listenerConnect: Promise<void> | null = null;
+    client.onLog((line) => {
+      if (line.includes('Max reconnect attempts') && listenerConnect === null) {
+        listenerConnect = client.connect('ws://robot:9090');
+      }
+    });
+    const statuses: string[] = [];
+    client.onStatusChange((s) => statuses.push(s));
+    await exhaustReconnects(client);
+
+    expect(listenerConnect).not.toBeNull();
+    expect(statuses.at(-1)).toBe('connecting');
+
+    open(ws.last());
+    await expect(listenerConnect).resolves.toBeUndefined();
+    expect(statuses.at(-1)).toBe('connected');
+
+    await disconnectUnderFakeTimers(client);
+  });
+
+  it('a log listener that connects on a scheduling line is not announced error over its connect', async () => {
+    const client = make();
+    const first = client.connect('ws://robot:9090');
+    open(ws.last());
+    await first;
+    ws.last().simulateClose(1006, 'gone'); // arms attempt 1
+    await advanceToReconnect(1);
+
+    let listenerConnect: Promise<void> | null = null;
+    client.onLog((line) => {
+      if (line.includes('Scheduling reconnect attempt 2') && listenerConnect === null) {
+        listenerConnect = client.connect('ws://robot:9090');
+      }
+    });
+    const statuses: string[] = [];
+    client.onStatusChange((s) => statuses.push(s));
+    ws.last().simulateError('refused'); // attempt 1 fails, logs the line for attempt 2
+
+    expect(listenerConnect).not.toBeNull();
+    expect(statuses.at(-1)).toBe('connecting');
+
+    open(ws.last());
+    await expect(listenerConnect).resolves.toBeUndefined();
+    expect(statuses.at(-1)).toBe('connected');
+
+    await disconnectUnderFakeTimers(client);
+  });
+
   it('giving up reports disconnected with reconnectAttempt at 0, and nothing follows (ADR 0035)', async () => {
     const client = make();
     const statuses: string[] = [];

@@ -4056,8 +4056,11 @@ export class FoxgloveClient implements IProtocolClient {
     this.cleanup();
     // The last allowed attempt ends the cycle in 'disconnected' with the
     // count at 0 (ADR 0035): within a cycle, 'error' means a retry follows.
-    const outcome = wasConnected || reconnecting ? this.reconnect.scheduleNext() : 'skipped';
-    this.setStatus(wasConnected || outcome === 'gave-up' ? 'disconnected' : 'error');
+    const announce = (outcome: 'armed' | 'skipped' | 'gave-up'): void => {
+      this.setStatus(wasConnected || outcome === 'gave-up' ? 'disconnected' : 'error');
+    };
+    if (wasConnected || reconnecting) this.reconnect.scheduleNext(announce);
+    else announce('skipped');
   }
 
   private handleClose(_code: number, _reason: string): void {
@@ -4074,8 +4077,9 @@ export class FoxgloveClient implements IProtocolClient {
     // Arm the reconnect before announcing, so a status listener's connect()
     // cancels it (see handleConnectionError).
     this.cleanup();
-    if (wasConnected) this.reconnect.scheduleNext();
-    this.setStatus('disconnected');
+    const announce = (): void => this.setStatus('disconnected');
+    if (wasConnected) this.reconnect.scheduleNext(announce);
+    else announce();
   }
 
   // ── Private: unsubscribe ─────────────────────────────────────────────────

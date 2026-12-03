@@ -11,6 +11,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MAX_RECONNECT_ATTEMPTS, ReconnectCycle } from '../src/ReconnectCycle';
 
+/** The status callback, for tests that do not look at the status. */
+const noAnnounce = (): void => {};
+
 function makeCycle(
   stopped = () => false,
   limits: { maxAttempts?: number; maxDelayMs?: number } = {},
@@ -32,7 +35,7 @@ function makeCycle(
 /** Arm and cancel `n` attempts, as `n` failed attempts would. */
 function burn(cycle: ReconnectCycle, n: number): void {
   for (let i = 0; i < n; i++) {
-    expect(cycle.scheduleNext()).toBe('armed');
+    expect(cycle.scheduleNext(noAnnounce)).toBe('armed');
     cycle.cancel();
   }
 }
@@ -46,10 +49,50 @@ describe('ReconnectCycle', () => {
     vi.useRealTimers();
   });
 
+  it('announces after arming and before the scheduling line', () => {
+    const { cycle, log } = makeCycle();
+    const order: string[] = [];
+    log.mockImplementation((m: string) => order.push(`log:${m.split(' 1/')[0]}`));
+    cycle.scheduleNext((outcome) => order.push(`announce:${outcome}:${cycle.waiting}`));
+    expect(order).toEqual(['announce:armed:true', 'log:Scheduling reconnect attempt']);
+  });
+
+  it('logs no scheduling line for an attempt the announce cancelled', () => {
+    const { cycle, log } = makeCycle();
+    expect(cycle.scheduleNext(() => cycle.cancel())).toBe('armed');
+    expect(log).not.toHaveBeenCalled();
+  });
+
+  it('logs no scheduling line for an attempt the announce replaced with a newer one', () => {
+    const { cycle, log } = makeCycle();
+    // A listener's connect() that fails at once cancels this attempt and arms the next.
+    cycle.scheduleNext(() => {
+      cycle.cancel();
+      cycle.scheduleNext(noAnnounce);
+    });
+    const lines = log.mock.calls.map((args) => String(args[0]));
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toMatch(/^Scheduling reconnect attempt 2\//);
+  });
+
+  it('announces giving up with the count at 0, before the give-up lines', () => {
+    const { cycle, log, logger } = makeCycle(() => false, { maxAttempts: 1 });
+    burn(cycle, 1);
+    log.mockClear();
+    let countAtAnnounce = -1;
+    cycle.scheduleNext(() => {
+      countAtAnnounce = cycle.attempts;
+      expect(log).not.toHaveBeenCalled();
+      expect(logger.warn).not.toHaveBeenCalled();
+    });
+    expect(countAtAnnounce).toBe(0);
+    expect(logger.warn).toHaveBeenCalledTimes(1);
+  });
+
   it('backs off 1, 2, 4, 8 then 16 s and counts each attempt when it is armed', async () => {
     const { cycle, attempt } = makeCycle();
     for (const [n, delay] of [1_000, 2_000, 4_000, 8_000, 16_000].entries()) {
-      cycle.scheduleNext();
+      cycle.scheduleNext(noAnnounce);
       expect(cycle.attempts).toBe(n + 1);
       expect(cycle.waiting).toBe(true);
       await vi.advanceTimersByTimeAsync(delay - 1);
@@ -62,8 +105,8 @@ describe('ReconnectCycle', () => {
 
   it('arms one attempt at a time', async () => {
     const { cycle, attempt } = makeCycle();
-    cycle.scheduleNext();
-    cycle.scheduleNext();
+    cycle.scheduleNext(noAnnounce);
+    cycle.scheduleNext(noAnnounce);
     expect(cycle.attempts).toBe(1);
     await vi.advanceTimersByTimeAsync(10_000);
     expect(attempt).toHaveBeenCalledTimes(1);
@@ -72,10 +115,10 @@ describe('ReconnectCycle', () => {
   it('gives up at the limit, saying so through log and logger.warn, and ends the cycle', () => {
     const { cycle, log, logger } = makeCycle();
     for (let n = 0; n < MAX_RECONNECT_ATTEMPTS; n++) {
-      cycle.scheduleNext();
+      cycle.scheduleNext(noAnnounce);
       cycle.cancel();
     }
-    expect(cycle.scheduleNext()).toBe('gave-up');
+    expect(cycle.scheduleNext(noAnnounce)).toBe('gave-up');
     expect(cycle.waiting).toBe(false);
     // The count is back to 0 before the caller announces anything, so a
     // status other than 'connected' with attempt 0 reads as idle (ADR 0035).
@@ -88,27 +131,27 @@ describe('ReconnectCycle', () => {
     let stopped = false;
     const { cycle, log, logger } = makeCycle(() => stopped);
     for (let n = 0; n < MAX_RECONNECT_ATTEMPTS; n++) {
-      cycle.scheduleNext();
+      cycle.scheduleNext(noAnnounce);
       if (n < MAX_RECONNECT_ATTEMPTS - 1) cycle.cancel();
     }
     log.mockClear();
     // Attempt 5 is armed: a second request is a no-op, not a give-up.
-    expect(cycle.scheduleNext()).toBe('skipped');
+    expect(cycle.scheduleNext(noAnnounce)).toBe('skipped');
     cycle.cancel();
     // Stopped by an intentional disconnect at the limit: no give-up either.
     stopped = true;
-    expect(cycle.scheduleNext()).toBe('skipped');
+    expect(cycle.scheduleNext(noAnnounce)).toBe('skipped');
     expect(log).not.toHaveBeenCalled();
     expect(logger.warn).not.toHaveBeenCalled();
   });
 
   it('cancel keeps the count, end sets it back to 0', async () => {
     const { cycle, attempt } = makeCycle();
-    cycle.scheduleNext();
+    cycle.scheduleNext(noAnnounce);
     cycle.cancel();
     expect(cycle.attempts).toBe(1);
     expect(cycle.waiting).toBe(false);
-    cycle.scheduleNext();
+    cycle.scheduleNext(noAnnounce);
     cycle.end();
     expect(cycle.attempts).toBe(0);
     expect(cycle.waiting).toBe(false);
@@ -122,22 +165,22 @@ describe('ReconnectCycle', () => {
     attempt.mockImplementationOnce(() => {
       throw failure;
     });
-    cycle.scheduleNext();
+    cycle.scheduleNext(noAnnounce);
     await vi.advanceTimersByTimeAsync(1_000);
     expect(logger.error).toHaveBeenCalledWith('[TestClient] Reconnect failed:', failure);
-    expect(cycle.scheduleNext()).toBe('armed');
+    expect(cycle.scheduleNext(noAnnounce)).toBe('armed');
   });
 
   it('gives up after maxAttempts when the owner sets it', () => {
     const { cycle, log } = makeCycle(undefined, { maxAttempts: 2 });
     burn(cycle, 2);
-    expect(cycle.scheduleNext()).toBe('gave-up');
+    expect(cycle.scheduleNext(noAnnounce)).toBe('gave-up');
     expect(log).toHaveBeenLastCalledWith('Max reconnect attempts (2) reached.');
   });
 
   it('with maxAttempts 0 gives up at once and never arms an attempt', async () => {
     const { cycle, attempt } = makeCycle(undefined, { maxAttempts: 0 });
-    expect(cycle.scheduleNext()).toBe('gave-up');
+    expect(cycle.scheduleNext(noAnnounce)).toBe('gave-up');
     expect(cycle.attempts).toBe(0);
     await vi.advanceTimersByTimeAsync(60_000);
     expect(attempt).not.toHaveBeenCalled();
@@ -154,7 +197,7 @@ describe('ReconnectCycle', () => {
     const { cycle, attempt } = makeCycle(undefined, { maxAttempts: Infinity, maxDelayMs: 60_000 });
     // 1, 2, 4, 8, 16, 32 s, then 60 s from the seventh attempt on.
     burn(cycle, 6);
-    cycle.scheduleNext();
+    cycle.scheduleNext(noAnnounce);
     await vi.advanceTimersByTimeAsync(59_999);
     expect(attempt).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(1);
@@ -164,7 +207,7 @@ describe('ReconnectCycle', () => {
   it('a maxDelayMs of 1000 makes every wait 1 s', async () => {
     const { cycle, attempt } = makeCycle(undefined, { maxDelayMs: 1_000 });
     burn(cycle, 3);
-    cycle.scheduleNext();
+    cycle.scheduleNext(noAnnounce);
     await vi.advanceTimersByTimeAsync(1_000);
     expect(attempt).toHaveBeenCalledTimes(1);
   });
@@ -200,7 +243,7 @@ describe('ReconnectCycle', () => {
 
   it('with maxAttempts 0 notes the drop through log, without a warning: the app chose it', () => {
     const { cycle, log, logger } = makeCycle(undefined, { maxAttempts: 0 });
-    expect(cycle.scheduleNext()).toBe('gave-up');
+    expect(cycle.scheduleNext(noAnnounce)).toBe('gave-up');
     expect(log).toHaveBeenLastCalledWith('Automatic reconnect is off (maxAttempts 0).');
     expect(logger.warn).not.toHaveBeenCalled();
   });
@@ -214,7 +257,7 @@ describe('ReconnectCycle', () => {
     const { cycle, attempt, logger } = makeCycle();
     const failure = new Error('refused');
     attempt.mockRejectedValueOnce(failure);
-    cycle.scheduleNext();
+    cycle.scheduleNext(noAnnounce);
     await vi.advanceTimersByTimeAsync(1_000);
     expect(logger.error).toHaveBeenCalledWith('[TestClient] Reconnect failed:', failure);
   });

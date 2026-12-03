@@ -99,16 +99,28 @@ export class ReconnectCycle {
   }
 
   /**
-   * Arm the next attempt after its backoff delay and return `'armed'`.
-   * Returns `'skipped'` and changes nothing when stopped or when an attempt
-   * is already armed. At the limit it gives up: it logs the give-up line,
-   * ends the cycle (the count goes back to 0) and returns `'gave-up'`, so
-   * the caller announces `'disconnected'` with the count already at 0
-   * (ADR 0035). The caller announces the status itself; this never sets one.
+   * Arm the next attempt after its backoff delay: `'armed'`. When stopped
+   * or when an attempt is already armed: `'skipped'`, nothing changes. At
+   * the limit it gives up: the cycle ends (the count goes back to 0) and the
+   * outcome is `'gave-up'`, so the caller announces `'disconnected'` with
+   * the count already at 0 (ADR 0035).
+   *
+   * The caller's status goes out through `announce`, called once with the
+   * outcome after the timer is armed and before any log line. So a status
+   * listener's connect() finds the timer to cancel, and a connect() from a
+   * listener on a log line comes after the status, which never overwrites
+   * it. This never sets a status itself.
    */
-  scheduleNext(): 'armed' | 'skipped' | 'gave-up' {
-    if (this.options.stopped() || this.timer !== null) return 'skipped';
+  scheduleNext(
+    announce: (outcome: 'armed' | 'skipped' | 'gave-up') => void,
+  ): 'armed' | 'skipped' | 'gave-up' {
+    if (this.options.stopped() || this.timer !== null) {
+      announce('skipped');
+      return 'skipped';
+    }
     if (this.count >= this.maxAttempts) {
+      this.count = 0;
+      announce('gave-up');
       if (this.maxAttempts === 0) {
         // The app turned reconnect off: a drop is no failure to warn about.
         this.options.log('Automatic reconnect is off (maxAttempts 0).');
@@ -118,7 +130,6 @@ export class ReconnectCycle {
           `[${this.options.name}] Max reconnect attempts (${this.maxAttempts}) reached`,
         );
       }
-      this.count = 0;
       return 'gave-up';
     }
 
@@ -126,9 +137,19 @@ export class ReconnectCycle {
     // and Math.min of Infinity and a finite cap is the cap.
     const delay = Math.min(BASE_RECONNECT_DELAY_MS * 2 ** this.count, this.maxDelayMs);
     const total = Number.isFinite(this.maxAttempts) ? `/${this.maxAttempts}` : '';
-    this.options.log(`Scheduling reconnect attempt ${this.count + 1}${total} in ${delay}ms...`);
+    const line = `Scheduling reconnect attempt ${this.count + 1}${total} in ${delay}ms...`;
     this.count++;
-    this.timer = setTimeout(() => {
+    const armed = this.arm(delay);
+    announce('armed');
+    // A status listener's connect() or disconnect() may have cancelled the
+    // timer, or a connect() that failed at once replaced it with a newer
+    // one: the line would then describe an attempt that never runs.
+    if (this.timer === armed) this.options.log(line);
+    return 'armed';
+  }
+
+  private arm(delay: number): ReturnType<typeof setTimeout> {
+    return (this.timer = setTimeout(() => {
       this.timer = null;
       // Through a promise, so an attempt that throws before it returns one
       // is logged like a rejection instead of escaping the timer.
@@ -137,8 +158,7 @@ export class ReconnectCycle {
         .catch((err: unknown) => {
           this.options.logger.error(`[${this.options.name}] Reconnect failed:`, err);
         });
-    }, delay);
-    return 'armed';
+    }, delay));
   }
 
   /** Cancel the armed attempt, if any. The count stays: the cycle may go on. */
