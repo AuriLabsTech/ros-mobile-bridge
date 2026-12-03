@@ -5,8 +5,9 @@
  * ZenohClient: the third `IProtocolClient`, built stage by stage.
  *
  * The session lifecycle works: connect, the lease, disconnect and the
- * automatic reconnect. The methods of the later stages (graph, subscribe,
- * publish, services, schemas) still throw `Not implemented; v0.2.0`. The
+ * automatic reconnect. So do the topic and service lists, from the robot's
+ * liveliness tokens. The methods of the later stages (subscribe, publish,
+ * service calls, schemas) still throw `Not implemented; v0.2.0`. The
  * class stays unexported from `src/index.ts` until actions work on it.
  *
  * `ProtocolManager.connect` throws a clear "Zenoh support is planned for
@@ -53,9 +54,21 @@ import { abandonSocket } from './abandonSocket';
 import { DiscoveryStateHolder } from './discoveryState';
 import { connectAbortReason, validateBackgroundIntervalMs } from './errors';
 import { ListenerSet } from './listeners';
+import { randomBytes } from './randomBytes';
 import { ReconnectCycle } from './ReconnectCycle';
+import { RosGraph } from './rmwZenoh/graph';
+import { nodeToken } from './rmwZenoh/keyexpr';
 import { safeLogger } from './safeLogger';
+import { withSource } from './topicSource';
 import { CLIENT_LEASE_MS, ZenohSession, type SessionEnd } from './zenoh/session';
+
+/** Every liveliness token of every ROS domain: the domain is read from them (ADR 0030 decision 13). */
+const GRAPH_KEY = '@ros2_lv/**';
+
+/** Lowercase hex of `bytes`, the form a token carries a Zenoh session id in. */
+function hex(bytes: Uint8Array): string {
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+}
 
 const NOT_IMPLEMENTED = (): Error => new Error('Not implemented; v0.2.0');
 
@@ -118,6 +131,35 @@ export class ZenohClient implements IProtocolClient {
     (err) => this.logger.error('[ZenohClient] Log listener error:', err),
     'every',
   );
+  private readonly topicsListeners = new ListenerSet<TopicInfo[]>(
+    (err) => this.logger.error('[ZenohClient] Topics listener error:', err),
+    'latest',
+  );
+  private readonly servicesListeners = new ListenerSet<ServiceInfo[]>(
+    (err) => this.logger.error('[ZenohClient] Services listener error:', err),
+    'latest',
+  );
+
+  /**
+   * The robot's graph from the liveliness tokens (stage 2). The domain is
+   * detected; the `domainId` setting that pins it lands with the export.
+   */
+  private readonly graph = new RosGraph({
+    warn: (message) => this.logger.warn(`[ZenohClient] ${message}`),
+  });
+  /** The standing graph interest on the current session, once declared. */
+  private graphInterest: number | null = null;
+  /** The first full view of the graph arrived on the current session. */
+  private graphViewComplete = false;
+  /** This client's own node token is declared on the current session. */
+  private nodeDeclared = false;
+  /** The current session's id, lowercase hex. */
+  private sessionZid = '';
+  /** The lists as last handed to their listeners, to tell a change. */
+  private lastTopicsKey = '[]';
+  private lastServicesKey = '[]';
+  /** Topics this client advertises: none until the publish path (stage 4). */
+  private readonly advertisedTopics = new Set<string>();
 
   constructor(options?: ProtocolClientOptions) {
     validateBackgroundIntervalMs('discoveryRefreshMs', options?.discoveryRefreshMs);
@@ -161,12 +203,15 @@ export class ZenohClient implements IProtocolClient {
     return 'unknown';
   }
 
-  // ADR 0034: the lists come from a liveliness read answered by the router.
-  // An explicit refusal of that read will set 'refused'; a timeout will not.
-  // Nothing is read yet, so both lists stay 'unknown' and no listener is ever
-  // called after registration. The transport passes its logger here once it
-  // sets a state, as the other two clients do.
-  private readonly discovery = new DiscoveryStateHolder(() => {});
+  // ADR 0034: both lists come from the one liveliness interest the router
+  // answers. They turn 'available' once its first full view is in and a
+  // domain is in use: with no domain, the client cannot tell which nodes are
+  // the robot's, so the lists stay not read yet. The Zenoh protocol has no
+  // refusal for an interest (a router access-control deny is silent), so
+  // 'unavailable' is never set here.
+  private readonly discovery = new DiscoveryStateHolder((err) =>
+    this.logger.error('[ZenohClient] Discovery state listener error:', err),
+  );
 
   getDiscoveryState(): DiscoveryState {
     return this.discovery.get();
@@ -204,6 +249,9 @@ export class ZenohClient implements IProtocolClient {
     this.intentionalDisconnect = false;
     // Only here: an automatic reconnect attempt keeps the previous reason.
     this.lastError = null;
+    // Likewise the domain: an automatic reconnect keeps it, a connect()
+    // detects it again (ADR 0030 decision 13.4).
+    this.graph.reset({ keepDomain: false });
 
     this.log(`Opening WebSocket to ${this.url}...`);
     let attempt = this.performConnect();
@@ -340,6 +388,9 @@ export class ZenohClient implements IProtocolClient {
 
   /** A session over `ws`. Its callbacks act only while it is the current one. */
   private openSession(ws: WebSocket): ZenohSession {
+    const zid = randomBytes(16);
+    this.sessionZid = hex(zid);
+    this.graph.ownSession(this.sessionZid);
     const session: ZenohSession = new ZenohSession(
       {
         onOpen: (info) => {
@@ -356,6 +407,8 @@ export class ZenohClient implements IProtocolClient {
           this.setStatus('connected');
           if (this.session !== session) return;
           this.log(`Zenoh session open (router lease ${info.routerLeaseMs}ms).`);
+          if (this.session !== session) return;
+          this.graphInterest = session.interest(GRAPH_KEY, 'current-future');
         },
         onClosed: (cause) => {
           if (this.session !== session) return;
@@ -367,8 +420,21 @@ export class ZenohClient implements IProtocolClient {
         // Stage 3 matches keys against subscriptions; none exist yet.
         admitPush: () => false,
         onPush: () => {},
-        onToken: () => {},
-        onDeclareFinal: () => {},
+        onToken: (ev) => {
+          if (this.session !== session || this.graphInterest === null) return;
+          // A token of the current phase carries the interest's id; one that
+          // comes later carries none. The graph interest is the only one.
+          if (ev.interestId !== null && ev.interestId !== this.graphInterest) return;
+          if (ev.kind === 'declare') this.graph.declare(ev.key);
+          else this.graph.undeclare(ev.key);
+          this.graphChanged(session);
+        },
+        onDeclareFinal: (interestId) => {
+          if (this.session !== session || interestId !== this.graphInterest) return;
+          this.graphViewComplete = true;
+          this.graph.snapshotDone();
+          this.graphChanged(session);
+        },
       },
       {
         send: (batch) => {
@@ -381,9 +447,56 @@ export class ZenohClient implements IProtocolClient {
               : batch.slice(),
           );
         },
+        zid,
       },
     );
     return session;
+  }
+
+  /**
+   * After the graph took a token or its first full view: declare this
+   * client's node once a domain is in use, set the lists' state, and tell
+   * the list listeners what changed. Each step may run a listener that
+   * disconnects, so each checks the session is still current.
+   */
+  private graphChanged(session: ZenohSession): void {
+    const domain = this.graph.domainId();
+    if (domain === undefined || !this.graphViewComplete) return;
+    if (!this.nodeDeclared) {
+      this.nodeDeclared = true;
+      // The client appears in `ros2 node list`, as any ROS process does.
+      session.declareToken(
+        nodeToken({
+          domainId: domain,
+          zid: this.sessionZid,
+          nodeId: '0',
+          enclave: '/',
+          namespace: '/',
+          name: `ros_mobile_bridge_${this.sessionZid.slice(0, 8)}`,
+        }),
+      );
+    }
+    this.discovery.set({ topics: { state: 'available' }, services: { state: 'available' } });
+    if (this.session !== session) return;
+    this.announceLists();
+  }
+
+  /** Tell each list's listeners its current contents, if they changed since last told. */
+  private announceLists(): void {
+    const topics = this.graph.topics();
+    const topicsKey = JSON.stringify(topics);
+    const services = this.graph.services();
+    const servicesKey = JSON.stringify(services);
+    const session = this.session;
+    if (topicsKey !== this.lastTopicsKey) {
+      this.lastTopicsKey = topicsKey;
+      this.topicsListeners.emit(withSource(topics, this.advertisedTopics));
+      if (this.session !== session) return;
+    }
+    if (servicesKey !== this.lastServicesKey) {
+      this.lastServicesKey = servicesKey;
+      this.servicesListeners.emit(services);
+    }
   }
 
   /** A failed attempt: reject the caller, record why, and retry only within a cycle. */
@@ -455,6 +568,13 @@ export class ZenohClient implements IProtocolClient {
       abandonSocket(this.ws);
       this.ws = null;
     }
+    this.graphInterest = null;
+    this.graphViewComplete = false;
+    this.nodeDeclared = false;
+    // The graph's tokens go in setStatus, with the lists' state, once the
+    // status has left 'connected': a listener that connect()s here would be
+    // told the dying link is up, and a status listener reads lists and state
+    // that agree.
   }
 
   private clearConnectionTimeout(): void {
@@ -468,6 +588,16 @@ export class ZenohClient implements IProtocolClient {
     if (this.status === status) return;
     this.status = status;
     this.statusListeners.emit(status);
+    // A status listener may have moved the status on; that round told this.
+    if (this.status !== status || status === 'connected') return;
+    // The graph dies with the session (a graph holds tokens only while
+    // 'connected'); the domain in use does not. Not read yet before the list
+    // listeners hear the emptied lists: an empty list next to 'available'
+    // would read as a robot with nothing on it.
+    this.graph.reset({ keepDomain: true });
+    this.discovery.reset();
+    if (this.status !== status) return;
+    this.announceLists();
   }
 
   private log(message: string): void {
@@ -478,7 +608,7 @@ export class ZenohClient implements IProtocolClient {
   }
 
   async getAvailableTopics(): Promise<TopicInfo[]> {
-    throw NOT_IMPLEMENTED();
+    return withSource(this.graph.topics(), this.advertisedTopics);
   }
 
   /**
@@ -565,11 +695,11 @@ export class ZenohClient implements IProtocolClient {
   }
 
   getAvailableServices(): ServiceInfo[] {
-    throw NOT_IMPLEMENTED();
+    return this.graph.services();
   }
 
-  onServicesChange(_cb: (services: ServiceInfo[]) => void): () => void {
-    throw NOT_IMPLEMENTED();
+  onServicesChange(cb: (services: ServiceInfo[]) => void): () => void {
+    return this.servicesListeners.addWithInitialCall(cb, this.getAvailableServices());
   }
 
   // Planned (ADR 0021): the shared parameters.ts over this client's
@@ -628,8 +758,8 @@ export class ZenohClient implements IProtocolClient {
     return this.statusListeners.addWithInitialCall(cb, this.status);
   }
 
-  onTopicsChange(_cb: (topics: TopicInfo[]) => void): () => void {
-    throw NOT_IMPLEMENTED();
+  onTopicsChange(cb: (topics: TopicInfo[]) => void): () => void {
+    return this.topicsListeners.add(cb);
   }
 
   onLog(cb: (log: string) => void): () => void {

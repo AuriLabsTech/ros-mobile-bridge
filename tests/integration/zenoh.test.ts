@@ -1,6 +1,14 @@
 import { afterEach, beforeEach, describe, expect, inject, it } from 'vitest';
 import { ZenohClient } from '../../src/ZenohClient';
-import { RMW } from './helpers/fixture';
+import {
+  RMW,
+  ROS_SETUP,
+  execInBridge,
+  startInBridge,
+  startPublisher,
+  stopInBridge,
+  stopPublisher,
+} from './helpers/fixture';
 import { startLinkRelay, type LinkRelay } from './helpers/linkRelay';
 import { startTlsRelay, type TlsRelay } from './helpers/tlsRelay';
 import { waitFor } from './helpers/wait';
@@ -137,4 +145,98 @@ describe.runIf(RMW === 'rmw_zenoh_cpp')('ZenohClient session lifecycle against r
       expect(client.isConnected).toBe(false);
     }, 20_000);
   });
+});
+
+/**
+ * Stage 2: the lists from the router's liveliness tokens, on the domain the
+ * nodes are on (ADR 0030 decision 13; the fixture runs domain 17).
+ */
+describe.runIf(RMW === 'rmw_zenoh_cpp')('ZenohClient graph against rmw_zenohd', () => {
+  const clients: ZenohClient[] = [];
+  const warnings: string[] = [];
+
+  function makeClient(): ZenohClient {
+    const client = new ZenohClient({
+      logger: {
+        log: () => {},
+        warn: (...args: unknown[]) => warnings.push(args.map(String).join(' ')),
+        error: () => {},
+      },
+    });
+    clients.push(client);
+    return client;
+  }
+
+  async function connectedWithLists(): Promise<ZenohClient> {
+    const client = makeClient();
+    await client.connect(inject('zenohUrl')!);
+    await waitFor(
+      () => client.getDiscoveryState().topics.state === 'available',
+      10_000,
+      'the topic list',
+    );
+    return client;
+  }
+
+  afterEach(async () => {
+    warnings.length = 0;
+    for (const client of clients.splice(0)) await client.disconnect();
+    await stopInBridge('topic pub.* /zenoh_graph_');
+  });
+
+  it("lists the fixture's topics and services on domain 17, both available", async () => {
+    const client = await connectedWithLists();
+    const topics = await client.getAvailableTopics();
+    expect(topics).toContainEqual({
+      topic: '/chatter',
+      schemaName: 'std_msgs/msg/String',
+      encoding: 'cdr',
+      source: 'robot',
+    });
+    expect(client.getAvailableServices()).toContainEqual({
+      name: '/fixture/empty',
+      type: 'std_srvs/srv/Empty',
+    });
+    expect(client.getDiscoveryState()).toEqual({
+      topics: { state: 'available' },
+      services: { state: 'available' },
+    });
+  });
+
+  it('appears in ros2 node list as ros_mobile_bridge_<8 hex digits>', async () => {
+    await connectedWithLists();
+    let nodes = '';
+    await waitFor(
+      async () => {
+        nodes = await execInBridge(`${ROS_SETUP} && ros2 node list --no-daemon`);
+        return /\/ros_mobile_bridge_[0-9a-f]{8}\b/.test(nodes);
+      },
+      20_000,
+      'the client in ros2 node list',
+      1_000,
+    );
+  }, 30_000);
+
+  it('adds a topic when its publisher starts and drops it when the publisher stops', async () => {
+    const client = await connectedWithLists();
+    const has = async () =>
+      (await client.getAvailableTopics()).some((t) => t.topic === '/zenoh_graph_probe');
+    expect(await has()).toBe(false);
+    await startPublisher('/zenoh_graph_probe', 'std_msgs/msg/String', '{data: x}', 2);
+    await waitFor(has, 15_000, 'the new publisher in the list');
+    await stopPublisher('/zenoh_graph_probe');
+    await waitFor(async () => !(await has()), 15_000, 'the stopped publisher leaving the list');
+  }, 40_000);
+
+  it('stays on domain 17 when a node on another domain shares the router, and warns once naming it', async () => {
+    const client = await connectedWithLists();
+    await startInBridge(
+      "ROS_DOMAIN_ID=3 exec ros2 topic pub -r 2 /zenoh_graph_dom3 std_msgs/msg/String '{data: x}'",
+    );
+    await waitFor(() => warnings.some((w) => /domain 3/.test(w)), 15_000, 'the domain-3 warning');
+    const topics = await client.getAvailableTopics();
+    expect(topics.some((t) => t.topic === '/zenoh_graph_dom3')).toBe(false);
+    expect(topics.some((t) => t.topic === '/chatter')).toBe(true);
+    expect(warnings.filter((w) => /domain 3/.test(w))).toHaveLength(1);
+  }, 30_000);
 });

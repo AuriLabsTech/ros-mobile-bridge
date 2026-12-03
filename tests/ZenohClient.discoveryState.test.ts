@@ -7,8 +7,8 @@ import type { DiscoveryState } from '../src/types';
 
 const UNKNOWN: DiscoveryState = { topics: { state: 'unknown' }, services: { state: 'unknown' } };
 
-/** The Zenoh skeleton reads nothing yet, so both lists are not read yet (ADR 0034). */
-describe('ZenohClient skeleton discovery state (ADR 0034)', () => {
+/** Before any connection both lists are not read yet (ADR 0034); `ZenohClient.graph.test.ts` covers the rest. */
+describe('ZenohClient discovery state before connecting (ADR 0034)', () => {
   it('reports both lists not read yet, and calls a new listener once with that', () => {
     const client = new ZenohClient();
     const seen: DiscoveryState[] = [];

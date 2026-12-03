@@ -40,7 +40,7 @@ export const RMW = process.env.RMB_RMW || 'rmw_fastrtps_cpp';
 const PROJECT = `rmb-integration-${ROS_DISTRO}-${RMW.replace(/_/g, '-')}`;
 const COMPOSE_ENV = { ...process.env, RMB_ROS_DISTRO: ROS_DISTRO, RMB_RMW: RMW };
 
-const ROS_SETUP = 'source "/opt/ros/$ROS_DISTRO/setup.bash"';
+export const ROS_SETUP = 'source "/opt/ros/$ROS_DISTRO/setup.bash"';
 
 async function compose(args: string[], timeoutMs = 60_000): Promise<string> {
   const { stdout } = await execFileP(

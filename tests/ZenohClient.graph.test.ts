@@ -1,0 +1,325 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Benjamín Arratia
+
+/**
+ * ZenohClient stage 2: the topic and service lists from the router's
+ * liveliness tokens, the domain they are read on (ADR 0030 decision 13), the
+ * client's own node token, and the lists' discovery state (ADR 0034).
+ */
+
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { ZenohClient } from '../src/ZenohClient';
+import {
+  DEFAULT_QOS,
+  endpointToken,
+  nodeToken,
+  type EndpointKind,
+  type NodeInfo,
+} from '../src/rmwZenoh/keyexpr';
+import type { DiscoveryState, ServiceInfo, TopicInfo } from '../src/types';
+import {
+  advanceToReconnect,
+  installMockWebSocket,
+  type MockWebSocket,
+  type MockWebSocketHandle,
+} from './_helpers/mock-websocket';
+import { dFinal, dToken, frame, initAck, openAck, uToken } from './zenoh/routerFrames';
+
+const URL = 'ws://robot.local:7448';
+const STRING_HASH = 'RIHS01_df668c740482bbd48fb39d76a70dfd4bd59db1288021743503259e948f6b1a18';
+/** The client's graph interest is the first interest of each session. */
+const GRAPH_INTEREST = 1;
+const AVAILABLE: DiscoveryState = {
+  topics: { state: 'available' },
+  services: { state: 'available' },
+};
+const UNKNOWN: DiscoveryState = { topics: { state: 'unknown' }, services: { state: 'unknown' } };
+
+let mock: MockWebSocketHandle;
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  mock = installMockWebSocket();
+});
+afterEach(() => {
+  mock.restore();
+  vi.useRealTimers();
+});
+
+function node(domainId: number, zid = 'c26adc9d8932fed91e0d0a47365cc5e7'): NodeInfo {
+  return { domainId, zid, nodeId: '0', enclave: '/', namespace: '/', name: 'talker' };
+}
+
+function endpoint(n: NodeInfo, kind: EndpointKind, name: string, ddsType: string): string {
+  return endpointToken({
+    node: n,
+    entityId: '1',
+    kind,
+    name,
+    ddsType,
+    hashSegment: STRING_HASH,
+    qos: DEFAULT_QOS,
+  });
+}
+
+const chatter = (domain: number, zid?: string) =>
+  endpoint(node(domain, zid), 'publisher', '/chatter', 'std_msgs::msg::dds_::String_');
+const addTwoInts = (domain: number) =>
+  endpoint(node(domain), 'service-server', '/add', 'example_interfaces::srv::dds_::AddTwoInts_');
+
+/** A router on one socket: sends frames with consecutive sequence numbers. */
+class Router {
+  private sn = 0;
+  constructor(readonly ws: MockWebSocket) {}
+
+  open(): void {
+    this.ws.simulateOpen();
+    this.raw(initAck());
+    this.raw(openAck(60));
+  }
+
+  /** The current view: each token with the interest's id, then D_FINAL. */
+  snapshot(...tokens: string[]): void {
+    this.send(...tokens.map((t, i) => dToken(100 + i, t, GRAPH_INTEREST)), dFinal(GRAPH_INTEREST));
+  }
+
+  /** A later change: a token with no interest id. */
+  declare(id: number, token: string): void {
+    this.send(dToken(id, token));
+  }
+
+  undeclare(id: number): void {
+    this.send(uToken(id));
+  }
+
+  private send(...messages: Uint8Array[]): void {
+    this.raw(frame(true, this.sn++, ...messages));
+  }
+
+  private raw(bytes: Uint8Array): void {
+    this.ws.simulateMessage(
+      bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength),
+    );
+  }
+
+  /** Everything the client wrote, as text where it is text. */
+  sentText(): string {
+    return this.ws.sentBinary.map((b) => new TextDecoder().decode(new Uint8Array(b))).join('\n');
+  }
+}
+
+function logger() {
+  const warnings: string[] = [];
+  return {
+    warnings,
+    logger: {
+      log: () => {},
+      warn: (...args: unknown[]) => warnings.push(args.map(String).join(' ')),
+      error: () => {},
+    },
+  };
+}
+
+async function connected(client: ZenohClient): Promise<Router> {
+  const done = client.connect(URL);
+  const router = new Router(mock.last());
+  router.open();
+  await done;
+  return router;
+}
+
+describe('the graph interest', () => {
+  it('asks the router for every liveliness token once the session opens', async () => {
+    const router = await connected(new ZenohClient());
+    expect(router.sentText()).toContain('@ros2_lv/**');
+  });
+
+  it('keeps the lists empty and not read yet until the first full view is in', async () => {
+    const client = new ZenohClient();
+    const router = await connected(client);
+    router.declare(5, chatter(3));
+    expect(await client.getAvailableTopics()).toEqual([]);
+    expect(client.getDiscoveryState()).toEqual(UNKNOWN);
+  });
+});
+
+describe('the lists', () => {
+  it('lists topics and services once the view is in, as available, and tells the listeners', async () => {
+    const client = new ZenohClient();
+    const topicsSeen: TopicInfo[][] = [];
+    const servicesSeen: ServiceInfo[][] = [];
+    client.onTopicsChange((t) => topicsSeen.push(t));
+    client.onServicesChange((s) => servicesSeen.push(s));
+    const router = await connected(client);
+    router.snapshot(nodeToken(node(3)), chatter(3), addTwoInts(3));
+
+    const topic = {
+      topic: '/chatter',
+      schemaName: 'std_msgs/msg/String',
+      encoding: 'cdr',
+      source: 'robot',
+    };
+    const service = { name: '/add', type: 'example_interfaces/srv/AddTwoInts' };
+    expect(await client.getAvailableTopics()).toEqual([topic]);
+    expect(client.getAvailableServices()).toEqual([service]);
+    expect(client.getDiscoveryState()).toEqual(AVAILABLE);
+    expect(topicsSeen).toEqual([[topic]]);
+    expect(servicesSeen).toEqual([[], [service]]);
+  });
+
+  it('follows later tokens: a new publisher joins the list, its undeclare removes it', async () => {
+    const client = new ZenohClient();
+    const topicsSeen: string[][] = [];
+    client.onTopicsChange((t) => topicsSeen.push(t.map((x) => x.topic)));
+    const router = await connected(client);
+    router.snapshot(nodeToken(node(3)));
+    router.declare(7, chatter(3));
+    router.undeclare(7);
+    expect(topicsSeen).toEqual([['/chatter'], []]);
+  });
+
+  it('tells a listener nothing when a token changes nothing in its list', async () => {
+    const client = new ZenohClient();
+    let calls = 0;
+    client.onTopicsChange(() => calls++);
+    const router = await connected(client);
+    router.snapshot(nodeToken(node(3)), chatter(3));
+    router.declare(7, chatter(3, 'dd'));
+    expect(calls).toBe(1);
+  });
+
+  it('empties the lists and sets them not read yet on a drop, state first', async () => {
+    const client = new ZenohClient();
+    const router = await connected(client);
+    router.snapshot(nodeToken(node(3)), chatter(3));
+    const order: string[] = [];
+    client.onDiscoveryStateChange((s) => order.push(`state ${s.topics.state}`));
+    client.onTopicsChange((t) => order.push(`topics ${t.length}`));
+    router.ws.simulateClose(1006);
+    expect(order).toEqual(['state available', 'state unknown', 'topics 0']);
+    expect(await client.getAvailableTopics()).toEqual([]);
+  });
+
+  it('on a drop, a discovery listener hears not read yet only once the status left connected', async () => {
+    const client = new ZenohClient();
+    const router = await connected(client);
+    router.snapshot(nodeToken(node(3)), chatter(3));
+    const connectedThen: boolean[] = [];
+    client.onDiscoveryStateChange((s) => {
+      if (s.topics.state === 'unknown') connectedThen.push(client.isConnected);
+    });
+    client.onTopicsChange(() => connectedThen.push(client.isConnected));
+    router.ws.simulateClose(1006);
+    expect(connectedThen).toEqual([false, false]);
+  });
+
+  it('a status listener told disconnected reads lists and state that agree', async () => {
+    const client = new ZenohClient();
+    const router = await connected(client);
+    router.snapshot(nodeToken(node(3)), chatter(3));
+    let read: { state: string; topics: Promise<TopicInfo[]> } | null = null;
+    client.onStatusChange((s) => {
+      if (s === 'disconnected') {
+        read = {
+          state: client.getDiscoveryState().topics.state,
+          topics: client.getAvailableTopics(),
+        };
+      }
+    });
+    router.ws.simulateClose(1006);
+    expect(read).not.toBeNull();
+    const { state, topics } = read!;
+    const count = (await topics).length;
+    // 'available' with an empty list would read as a robot with nothing on it.
+    expect(state === 'available' && count === 0).toBe(false);
+  });
+
+  it('on disconnect(), a discovery listener that connects again starts a new attempt', async () => {
+    const client = new ZenohClient();
+    const router = await connected(client);
+    router.snapshot(nodeToken(node(3)), chatter(3));
+    const sockets = mock.getInstances().length;
+    let again: Promise<void> | null = null;
+    client.onDiscoveryStateChange((s) => {
+      if (s.topics.state === 'unknown' && again === null) again = client.connect(URL);
+    });
+    await client.disconnect();
+    expect(again).not.toBeNull();
+    expect(mock.getInstances().length).toBe(sockets + 1);
+    let status = '';
+    client.onStatusChange((s) => (status = s))();
+    expect(status).toBe('connecting');
+  });
+
+  it('a topics listener that disconnects stops the services listeners hearing that round', async () => {
+    const client = new ZenohClient();
+    const router = await connected(client);
+    client.onTopicsChange(() => void client.disconnect());
+    const services: ServiceInfo[][] = [];
+    client.onServicesChange((s) => services.push(s));
+    router.snapshot(nodeToken(node(3)), chatter(3), addTwoInts(3));
+    expect(client.isConnected).toBe(false);
+    expect(services.every((s) => s.length === 0)).toBe(true);
+  });
+});
+
+describe('the domain (ADR 0030 decision 13)', () => {
+  it('reads only the domain the nodes are on, and declares its own node there', async () => {
+    const client = new ZenohClient();
+    const router = await connected(client);
+    router.snapshot(nodeToken(node(3)), chatter(3));
+    expect(router.sentText()).toMatch(
+      /@ros2_lv\/3\/[0-9a-f]{32}\/0\/0\/NN\/%\/%\/ros_mobile_bridge_[0-9a-f]{8}/,
+    );
+  });
+
+  it('with nodes on two domains: no domain, one warning naming both, no node token, lists not read yet', async () => {
+    const { warnings, logger: log } = logger();
+    const client = new ZenohClient({ logger: log });
+    const router = await connected(client);
+    router.snapshot(chatter(3), chatter(4, 'dd'));
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toMatch(/3, 4/);
+    expect(router.sentText()).not.toContain('ros_mobile_bridge_');
+    expect(client.getDiscoveryState()).toEqual(UNKNOWN);
+    expect(await client.getAvailableTopics()).toEqual([]);
+  });
+
+  it('with an empty graph at connect, adopts the domain of the first node that appears', async () => {
+    const client = new ZenohClient();
+    const router = await connected(client);
+    router.snapshot();
+    expect(client.getDiscoveryState()).toEqual(UNKNOWN);
+    router.declare(9, chatter(5));
+    expect(client.getDiscoveryState()).toEqual(AVAILABLE);
+    expect((await client.getAvailableTopics()).map((t) => t.topic)).toEqual(['/chatter']);
+  });
+
+  it('an automatic reconnect keeps the domain; a new connect() detects again', async () => {
+    const client = new ZenohClient();
+    const first = await connected(client);
+    first.snapshot(chatter(3));
+    first.ws.simulateClose(1006);
+    await advanceToReconnect(1);
+    const second = new Router(mock.last());
+    second.open();
+    second.snapshot(chatter(4, 'dd'), chatter(3));
+    expect(client.isConnected).toBe(true);
+    expect((await client.getAvailableTopics()).length).toBe(1);
+    expect(second.sentText()).toMatch(/@ros2_lv\/3\/[0-9a-f]{32}\/0\/0\/NN/);
+
+    await client.disconnect();
+    const third = await connected(client);
+    third.snapshot(chatter(4, 'dd'));
+    expect(third.sentText()).toMatch(/@ros2_lv\/4\/[0-9a-f]{32}\/0\/0\/NN/);
+  });
+
+  it('leaves out its own node token when the router reports it back', async () => {
+    const client = new ZenohClient();
+    const router = await connected(client);
+    router.snapshot(chatter(3));
+    const own = /@ros2_lv\/3\/([0-9a-f]{32})\/0\/0\/NN/.exec(router.sentText())![1]!;
+    router.declare(11, chatter(3, own).replace('/chatter', '/mine').replace('%chatter', '%mine'));
+    expect((await client.getAvailableTopics()).map((t) => t.topic)).toEqual(['/chatter']);
+  });
+});
