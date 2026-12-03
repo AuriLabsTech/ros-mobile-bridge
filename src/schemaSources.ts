@@ -185,8 +185,12 @@ export class SchemaSources {
   }
 }
 
-/** The types one supplied file defines, each with its body text. */
-function unitsOf(key: string, text: string): Unit[] {
+/**
+ * The types one supplied file defines, each with its body text. Line endings
+ * are made `\n` first: a file saved on Windows ends its lines with `\r\n`,
+ * and every line rule below reads `\n` only.
+ */
+function unitsOf(key: string, raw: string): Unit[] {
   const kind = KEY.exec(key)?.[1] as Kind | undefined;
   if (!kind) {
     throw new TypeError(
@@ -194,6 +198,7 @@ function unitsOf(key: string, text: string): Unit[] {
         `such as "my_robot/msg/Dock".`,
     );
   }
+  const text = raw.replace(/\r\n/g, '\n');
   checkLines(key, text);
   const parts = splitOnDividers(text);
   const pkg = key.split('/')[0]!;

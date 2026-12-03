@@ -67,6 +67,31 @@ describe('SchemaSources.local with supplied schema texts', () => {
     expect(point?.definitions.map((f) => f.name)).toEqual(['x', 'y', 'z']);
   });
 
+  it('reads a text with Windows line endings as it reads the same text with \\n', () => {
+    const sources = new SchemaSources({
+      'my_robot/msg/Dock': 'Point target\r\nbool fast\r\n',
+      'my_robot/msg/Point': 'float64 x\r\nfloat64 y\r\n',
+      'my_robot/srv/StartDock': 'Point at\r\n---\r\nbool ok\r\n',
+    });
+    const found = sources.local('my_robot/msg/Dock');
+    expect(fieldsOf(found)).toEqual(['my_robot/Point target', 'bool fast']);
+    const point = found?.defs.find((d) => d.name === 'my_robot/Point');
+    expect(point?.definitions.map((f) => f.name)).toEqual(['x', 'y']);
+    expect(fieldsOf(sources.local('my_robot/srv/StartDock_Request'))).toEqual([
+      'my_robot/Point at',
+    ]);
+    expect(fieldsOf(sources.local('my_robot/srv/StartDock_Response'))).toEqual(['bool ok']);
+  });
+
+  it('names the right line when it refuses a text with Windows line endings', () => {
+    expect(() => new SchemaSources({ 'my_robot/msg/Dock': 'bool a\r\nfloat65 b\r\n' })).toThrow(
+      /"my_robot\/msg\/Dock", line 2/,
+    );
+    expect(() => new SchemaSources({ 'my_robot/msg/Dock': 'bool a\r\n---\r\nbool b' })).toThrow(
+      /"my_robot\/msg\/Dock", line 2: a message has no "---" line/,
+    );
+  });
+
   it('gives both sides of a supplied service, by 3-part and 2-part name', () => {
     const sources = new SchemaSources({ 'my_robot/srv/StartDock': 'int32 bay\n---\nbool ok' });
     expect(sources.local('my_robot/srv/StartDock_Request')).toMatchObject({ kind: 'srv' });

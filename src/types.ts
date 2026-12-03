@@ -1214,7 +1214,8 @@ export interface ProtocolClientOptions {
   /**
    * Definitions of your own types, for when the robot does not send them.
    * Each key is a 3-part schema name; each value is the text of that type's
-   * `.msg`, `.srv` or `.action` file, as it is on disk:
+   * `.msg`, `.srv` or `.action` file, as it is on disk. Lines may end with
+   * `\n` or with `\r\n`, as a file saved on Windows does:
    *
    * ```ts
    * new RosbridgeClient({
