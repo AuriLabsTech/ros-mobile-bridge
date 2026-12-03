@@ -91,7 +91,8 @@ import { PendingCalls } from './PendingCalls';
 import { ReconnectCycle } from './ReconnectCycle';
 import { getMaxLagMs, setModeGetter } from './EventLoopMonitor';
 import { matchesSchema } from './schemaName';
-import { bundledServiceSideDefinition, rawTypesDefinition } from './schemaDefinition';
+import { rawTypesDefinition, toSchemaDefinition } from './schemaDefinition';
+import { SchemaSources } from './schemaSources';
 import {
   type BandwidthTracker,
   buildEffectivePresets,
@@ -364,6 +365,8 @@ function newCallbackEntry(options: SubscribeOptions | undefined): RosbridgeCallb
 export class RosbridgeClient implements IProtocolClient {
   private readonly onLatency: ((rttMs: number) => void) | undefined;
   private readonly logger: ProtocolLogger;
+  /** Definitions the library holds, read where rosapi has none to give. */
+  private readonly schemaSources = new SchemaSources();
   private readonly getThrottleMode: () => ThrottleMode;
   private readonly presets: Record<ThrottleMode, BucketDef[]>;
 
@@ -1104,11 +1107,15 @@ export class RosbridgeClient implements IProtocolClient {
   }
 
   async getSchemaDefinition(schemaName: string): Promise<SchemaDefinition | null> {
-    const bundled = bundledServiceSideDefinition(schemaName);
-    if (bundled) return bundled;
-    // `topics_and_raw_types` describes message types only, so a service or
-    // action name is not worth a call. Never the type-detail services: they
-    // stop rosapi_node on a bounded field (ADR 0032).
+    // `topics_and_raw_types` describes message types only, so a service side
+    // the library holds is answered from it with no call, and a name whose
+    // kind is not `msg` is not worth one. For a message type the robot's text
+    // comes first and the library's own only after it (ADR 0030 amendment
+    // 7.1); the bundle holds no message types yet, so nothing follows the
+    // call today. Never the type-detail services: they stop rosapi_node on a
+    // bounded field (ADR 0032).
+    const local = this.schemaSources.local(schemaName);
+    if (local?.kind === 'srv') return toSchemaDefinition(local.defs, local.name);
     const parts = schemaName.split('/');
     if (parts.length === 3 && parts[1] !== 'msg') return null;
     if (!this.ws || !this.isConnected) return null;

@@ -27,9 +27,9 @@ import { stripInterfaceKind } from './schemaName';
  * The lookup surface is intentionally narrow:
  * `getBundledServiceSchema(serviceType)` returns request- and
  * response-side schema strings or `null`. This module is **not** exported
- * from `src/index.ts`; it is an internal fallback that the Foxglove
- * protocol client consults only when the bridge-advertised schema is
- * missing. Bridge-shipped schemas remain authoritative when present.
+ * from `src/index.ts`; both clients reach it through `schemaSources.ts`,
+ * only when the robot sent no schema text they could read. A schema text
+ * the robot sends remains authoritative when present.
  */
 
 const SEP = '\n================================================================================\n';

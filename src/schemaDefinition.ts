@@ -26,7 +26,6 @@ import type {
   SchemaDefinition,
   TypeDefinition,
 } from './types';
-import { getBundledServiceSchema } from './builtinSchemas';
 import { sameTypeName } from './schemaName';
 import { rootDefinition } from './schemaToTemplate';
 
@@ -258,23 +257,6 @@ export function toSchemaDefinition(
     all.get(root)!.constants.push(...toConstants(constants.get(rootName)!));
   }
   return rooted(all, root);
-}
-
-/**
- * The request or response of a service the library bundles
- * (`builtinSchemas.ts`), by its `<Service>_Request` / `_Response` name, or
- * `null`. A name that carries a kind other than `srv` never matches: every
- * bundled type is a service.
- */
-export function bundledServiceSideDefinition(schemaName: string): SchemaDefinition | null {
-  const side = /^(.+)_(Request|Response)$/.exec(schemaName);
-  if (!side) return null;
-  const kind = schemaName.split('/').length === 3 ? schemaName.split('/')[1] : 'srv';
-  if (kind !== 'srv') return null;
-  const bundled = getBundledServiceSchema(side[1]!);
-  if (!bundled) return null;
-  const text = side[2] === 'Request' ? bundled.request : bundled.response;
-  return toSchemaDefinition(parseRosMsgDef(text, { ros2: true }), withKind(schemaName, 'srv'));
 }
 
 /**

@@ -190,6 +190,16 @@ describe('RosbridgeClient.getSchemaDefinition', () => {
     expect(env.socket.sentJson.length).toBe(before);
   });
 
+  it('describes a bundled service side named in the 2-part form without asking the robot', async () => {
+    const env = await connected();
+    const before = env.socket.sentJson.length;
+    const def = await env.client.getSchemaDefinition('rcl_interfaces/GetParameters_Request');
+    expect(def?.types['rcl_interfaces/srv/GetParameters_Request']?.fields).toEqual([
+      { name: 'names', type: 'string', isComplex: false, isArray: true },
+    ]);
+    expect(env.socket.sentJson.length).toBe(before);
+  });
+
   it('answers null for a service side outside the bundle without asking the robot', async () => {
     const env = await connected();
     const before = env.socket.sentJson.length;

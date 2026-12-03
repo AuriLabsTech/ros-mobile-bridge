@@ -112,7 +112,7 @@ import { sameTypeName } from './schemaName';
 import { rootDefinition, schemaToTemplate } from './schemaToTemplate';
 import { goalDefinition, toSchemaDefinition, withKind } from './schemaDefinition';
 import { jsonSchemaToTemplate } from './jsonSchemaToTemplate';
-import { getBundledServiceSchema } from './builtinSchemas';
+import { SchemaSources } from './schemaSources';
 import { ProtobufReader } from './protobufReader';
 import { randomBytes } from './randomBytes';
 import { safeLogger } from './safeLogger';
@@ -1023,6 +1023,8 @@ export class FoxgloveClient implements IProtocolClient {
   private serviceResponseDefs = new Map<number, MessageDefinition[]>();
   /** `<side>:<service id>` pairs with no usable definition, so they are not re-parsed. */
   private unusableServiceDefs = new Set<string>();
+  /** Definitions the library holds, read where the bridge sent no usable schema text. */
+  private readonly schemaSources = new SchemaSources();
   private serviceRequestCodecs = new Map<number, CdrPayloadCodec>();
   private serviceResponseCodecs = new Map<number, CdrPayloadCodec>();
 
@@ -2652,13 +2654,12 @@ export class FoxgloveClient implements IProtocolClient {
       }
     }
 
-    const bundled = getBundledServiceSchema(svc.type);
-    if (bundled) {
-      const defs = parseRosMsgDef(side === 'request' ? bundled.request : bundled.response, {
-        ros2: true,
-      });
-      cache.set(svc.id, defs);
-      return defs;
+    const local = this.schemaSources.local(
+      `${svc.type}_${side === 'request' ? 'Request' : 'Response'}`,
+    );
+    if (local) {
+      cache.set(svc.id, local.defs);
+      return local.defs;
     }
     this.unusableServiceDefs.add(unusableKey);
     return null;
