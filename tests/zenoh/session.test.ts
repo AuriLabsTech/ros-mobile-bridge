@@ -15,149 +15,28 @@ import {
   type SessionEnd,
 } from '../../src/zenoh/session';
 import { FRAGMENT_HEADER_MAX, readTransportMessage } from '../../src/zenoh/transport';
-
-const hex = (u: Uint8Array): string =>
-  Array.from(u, (b) => b.toString(16).padStart(2, '0')).join('');
-const fromHex = (s: string): Uint8Array =>
-  new Uint8Array((s.replace(/\s+/g, '').match(/../g) ?? []).map((b) => parseInt(b, 16)));
-const concat = (...parts: Uint8Array[]): Uint8Array => {
-  const w = new ByteWriter(64);
-  for (const p of parts) w.raw(p);
-  return w.finish().slice();
-};
-const utf8 = (s: string): Uint8Array => new TextEncoder().encode(s);
+import {
+  COOKIE,
+  ROUTER_ZID,
+  concat,
+  dFinal,
+  dKeyexpr,
+  dToken,
+  fragment,
+  frame,
+  fromHex,
+  hex,
+  initAck,
+  openAck,
+  reply,
+  replyErr,
+  responseFinal,
+  scopedPut,
+  uToken,
+  utf8,
+} from './routerFrames';
 
 const ZID = fromHex('00112233445566778899aabbccddeeff');
-const ROUTER_ZID = '25a1b64d49bc0428e79421ed9175d2db';
-const COOKIE = 'c0ffee';
-
-// ---------------------------------------------------------------------------
-// Router-side bytes, written by hand from the layouts in `transport.ts` and
-// `network.ts`.
-
-/** InitAck, version 9, router, 16-byte zid. With `batch`, the S flag and 32/32 resolution. */
-function initAck(opts: { batch?: number; version?: number } = {}): Uint8Array {
-  const w = new ByteWriter(64).u8(opts.batch === undefined ? 0x21 : 0x61);
-  w.u8(opts.version ?? 0x09)
-    .u8(0xf0)
-    .raw(fromHex(ROUTER_ZID));
-  if (opts.batch !== undefined)
-    w.u8(0x0a)
-      .u8(opts.batch & 0xff)
-      .u8(opts.batch >> 8);
-  return w.bytes(fromHex(COOKIE)).finish().slice();
-}
-
-/** OpenAck with the lease in seconds (T set) or milliseconds. */
-function openAck(lease: number, inSeconds = true): Uint8Array {
-  return new ByteWriter(16)
-    .u8(0x22 | (inSeconds ? 0x40 : 0))
-    .vle(lease)
-    .vle(0)
-    .finish()
-    .slice();
-}
-
-function frame(reliable: boolean, sn: number, ...messages: Uint8Array[]): Uint8Array {
-  return concat(
-    new ByteWriter(8)
-      .u8(reliable ? 0x25 : 0x05)
-      .vle(sn)
-      .finish(),
-    ...messages,
-  );
-}
-
-function fragment(
-  reliable: boolean,
-  sn: number,
-  more: boolean,
-  chunk: Uint8Array,
-  marker?: 'first' | 'drop',
-): Uint8Array {
-  const h = 0x06 | (reliable ? 0x20 : 0) | (more ? 0x40 : 0) | (marker ? 0x80 : 0);
-  const w = new ByteWriter(8 + chunk.length).u8(h).vle(sn);
-  if (marker === 'first') w.u8(0x02); // unit extension, id 2
-  if (marker === 'drop') w.u8(0x03); // unit extension, id 3
-  return w.raw(chunk).finish().slice();
-}
-
-/** PUSH of a PUT whose key is `scope` (a router key id) plus `suffix`, M set. */
-function scopedPut(scope: number, suffix: string, payload: Uint8Array): Uint8Array {
-  return new ByteWriter(64)
-    .u8(0x1d | 0x20 | 0x40)
-    .vle(scope)
-    .str(suffix)
-    .u8(0x01)
-    .bytes(payload)
-    .finish()
-    .slice();
-}
-
-function dKeyexpr(id: number, key: string): Uint8Array {
-  return new ByteWriter(32)
-    .u8(0x1e)
-    .u8(0x00 | 0x20)
-    .vle(id)
-    .vle(0)
-    .str(key)
-    .finish()
-    .slice();
-}
-
-function dToken(id: number, key: string, interestId?: number): Uint8Array {
-  const w = new ByteWriter(32).u8(0x1e | (interestId === undefined ? 0 : 0x20));
-  if (interestId !== undefined) w.vle(interestId);
-  return w
-    .u8(0x06 | 0x20)
-    .vle(id)
-    .vle(0)
-    .str(key)
-    .finish()
-    .slice();
-}
-
-function uToken(id: number): Uint8Array {
-  return new ByteWriter(8).u8(0x1e).u8(0x07).vle(id).finish().slice();
-}
-
-function dFinal(interestId: number): Uint8Array {
-  return new ByteWriter(8)
-    .u8(0x1e | 0x20)
-    .vle(interestId)
-    .u8(0x1a)
-    .finish()
-    .slice();
-}
-
-function reply(rid: number, key: string, payload: Uint8Array): Uint8Array {
-  return new ByteWriter(64)
-    .u8(0x1b | 0x20)
-    .vle(rid)
-    .vle(0)
-    .str(key)
-    .u8(0x04)
-    .u8(0x01)
-    .bytes(payload)
-    .finish()
-    .slice();
-}
-
-function replyErr(rid: number, key: string, payload: Uint8Array): Uint8Array {
-  return new ByteWriter(64)
-    .u8(0x1b | 0x20)
-    .vle(rid)
-    .vle(0)
-    .str(key)
-    .u8(0x05)
-    .bytes(payload)
-    .finish()
-    .slice();
-}
-
-function responseFinal(rid: number): Uint8Array {
-  return new ByteWriter(8).u8(0x1a).vle(rid).finish().slice();
-}
 
 // ---------------------------------------------------------------------------
 // Harness

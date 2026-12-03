@@ -2140,7 +2140,10 @@ export interface IProtocolClient {
    * only at the start of the next `connect()`: automatic reconnect attempts
    * keep it, so after a reconnect succeeds it can still name the last failure
    * while the status is `'connected'`. A connection that drops does not set
-   * it.
+   * it, except where the transport can name a likely cause the app can fix:
+   * on Zenoh, a router closing the WebSocket with code 1005 while this
+   * client's keepalives were on time sets an error that points to WebSocket
+   * pings.
    */
   getLastError(): Error | null;
 

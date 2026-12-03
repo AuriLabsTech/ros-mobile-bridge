@@ -2,13 +2,12 @@
 // Copyright 2026 Benjamín Arratia
 
 /**
- * ZenohClient: roadmap-as-code skeleton.
+ * ZenohClient: the third `IProtocolClient`, built stage by stage.
  *
- * The Zenoh transport is planned for v0.2.0 of `ros-mobile-bridge`. Every
- * method signature in this file matches `IProtocolClient` so a future
- * implementation has its surface area written down; every method body
- * throws `Not implemented; v0.2.0`. The class is deliberately not exported
- * from `src/index.ts` in v0.1.x.
+ * The session lifecycle works: connect, the lease, disconnect and the
+ * automatic reconnect. The methods of the later stages (graph, subscribe,
+ * publish, services, schemas) still throw `Not implemented; v0.2.0`. The
+ * class stays unexported from `src/index.ts` until actions work on it.
  *
  * `ProtocolManager.connect` throws a clear "Zenoh support is planned for
  * v0.2.0" error when called with `protocol: 'zenoh'`, so the only way to
@@ -47,26 +46,113 @@ import type {
   SubscriptionStats,
   TopicEndpoints,
   TopicInfo,
+  ProtocolClientOptions,
+  ProtocolLogger,
 } from './types';
+import { abandonSocket } from './abandonSocket';
 import { DiscoveryStateHolder } from './discoveryState';
+import { connectAbortReason, validateBackgroundIntervalMs } from './errors';
+import { ListenerSet } from './listeners';
+import { ReconnectCycle } from './ReconnectCycle';
+import { safeLogger } from './safeLogger';
+import { CLIENT_LEASE_MS, ZenohSession, type SessionEnd } from './zenoh/session';
 
 const NOT_IMPLEMENTED = (): Error => new Error('Not implemented; v0.2.0');
 
+/** Take the client's handlers off a socket it closes on purpose, so its close event reports nothing. */
+function detachSocket(ws: WebSocket): void {
+  ws.onopen = null;
+  ws.onmessage = null;
+  ws.onerror = () => {}; // an unlistened 'error' crashes Node's `ws`
+  ws.onclose = null;
+}
+
+/** How long one connect attempt may take, socket open to session open. */
+const CONNECTION_TIMEOUT_MS = 10_000;
+
+/** The error a session end reports when it ends a connect attempt. */
+function sessionEndError(cause: SessionEnd): Error {
+  switch (cause.kind) {
+    case 'version-mismatch':
+      return new Error(
+        `The robot's Zenoh router speaks protocol version ${cause.theirs}; this client ` +
+          `speaks version ${cause.ours}, the version of every Zenoh 1.x release. ` +
+          'Use a router from Zenoh 1.0 or later.',
+      );
+    case 'router-close':
+      return new Error(
+        `The Zenoh router closed the session before it opened (reason ${cause.reason}). ` +
+          'Reason 0 can mean the router requires a user and password, and reason 2 that ' +
+          "it runs a Zenoh older than 1.0; the router's log names the cause.",
+      );
+    case 'lease-expired':
+      return new Error(`The Zenoh router sent nothing for ${cause.silentMs}ms.`);
+    case 'protocol-error':
+      return new Error(`Zenoh protocol error: ${cause.message}`);
+    case 'local-close':
+      return new Error('The Zenoh session was closed.');
+  }
+}
+
 export class ZenohClient implements IProtocolClient {
+  private readonly logger: ProtocolLogger;
+  private readonly reconnect: ReconnectCycle;
+
+  private ws: WebSocket | null = null;
+  /** The session on the current link; a link's callbacks act only while theirs is current. */
+  private session: ZenohSession | null = null;
+  private url = '';
+  private status: ConnectionStatus = 'disconnected';
+  private lastError: Error | null = null;
+  private intentionalDisconnect = false;
+  private connectResolve: (() => void) | null = null;
+  private connectReject: ((err: Error) => void) | null = null;
+  private pendingConnect: Promise<void> | null = null;
+  private connectionTimeoutTimer: ReturnType<typeof setTimeout> | null = null;
+
+  private readonly statusListeners = new ListenerSet<ConnectionStatus>(
+    (err) => this.logger.error('[ZenohClient] Status listener error:', err),
+    'latest',
+  );
+  private readonly logListeners = new ListenerSet<string>(
+    (err) => this.logger.error('[ZenohClient] Log listener error:', err),
+    'every',
+  );
+
+  constructor(options?: ProtocolClientOptions) {
+    validateBackgroundIntervalMs('discoveryRefreshMs', options?.discoveryRefreshMs);
+    validateBackgroundIntervalMs('latencyProbeMs', options?.latencyProbeMs);
+    // Throws on a reconnect limit it cannot honour (ADR 0035). The logger is
+    // read through closures: it is set below.
+    this.reconnect = new ReconnectCycle({
+      name: 'ZenohClient',
+      attempt: () => this.performConnect(),
+      stopped: () => this.intentionalDisconnect,
+      log: (message) => this.log(message),
+      logger: {
+        warn: (...args) => this.logger.warn(...args),
+        error: (...args) => this.logger.error(...args),
+      },
+      maxAttempts: options?.reconnect?.maxAttempts,
+      maxDelayMs: options?.reconnect?.maxDelayMs,
+    });
+    this.logger = safeLogger(options?.logger);
+  }
+
   get isConnected(): boolean {
-    throw NOT_IMPLEMENTED();
+    return this.status === 'connected';
   }
 
   get reconnectAttempt(): number {
-    throw NOT_IMPLEMENTED();
+    return this.reconnect.attempts;
   }
 
   get maxReconnectAttempts(): number {
-    throw NOT_IMPLEMENTED();
+    return this.reconnect.maxAttempts;
   }
 
   getLastError(): Error | null {
-    throw NOT_IMPLEMENTED();
+    return this.lastError;
   }
 
   getPublishPermission(): PublishPermission {
@@ -96,12 +182,294 @@ export class ZenohClient implements IProtocolClient {
     return null;
   }
 
-  async connect(_url: string, _options?: ConnectOptions): Promise<void> {
-    throw NOT_IMPLEMENTED();
+  // Not `async`: the caller receives the exact promise held in
+  // `pendingConnect`, so a cancellation can pre-handle it (ADR 0003).
+  connect(url: string, options?: ConnectOptions): Promise<void> {
+    if (this.status === 'connecting' || this.status === 'connected') {
+      return Promise.resolve();
+    }
+
+    const signal = options?.signal;
+    if (signal?.aborted) {
+      const rejected = Promise.reject(connectAbortReason(signal));
+      rejected.catch(() => {}); // pre-handled cancellation (ADR 0003)
+      return rejected;
+    }
+
+    const target = url.trim();
+    // A connect() to the same address while the automatic reconnect waits
+    // takes that attempt's place in the cycle; another address starts afresh.
+    if (!this.reconnect.waiting || target !== this.url) this.reconnect.end();
+    this.url = target;
+    this.intentionalDisconnect = false;
+    // Only here: an automatic reconnect attempt keeps the previous reason.
+    this.lastError = null;
+
+    this.log(`Opening WebSocket to ${this.url}...`);
+    let attempt = this.performConnect();
+    if (signal) {
+      const onAbort = (): void => {
+        this.abortPendingConnect(connectAbortReason(signal));
+      };
+      signal.addEventListener('abort', onAbort);
+      // The signal governs the attempt, never the connection.
+      attempt = attempt.finally(() => {
+        signal.removeEventListener('abort', onAbort);
+      });
+    }
+    this.pendingConnect = attempt;
+    return attempt;
   }
 
   async disconnect(): Promise<void> {
-    throw NOT_IMPLEMENTED();
+    this.intentionalDisconnect = true;
+    this.abortPendingConnect(
+      connectAbortReason(undefined, 'Connection attempt cancelled by disconnect()'),
+    );
+    // No cycle runs after a disconnect(), so reconnectAttempt reads 0.
+    this.reconnect.end();
+
+    // Stage 1 order (ADR 0030, ADR 0018): a Zenoh CLOSE, then the socket's
+    // close with 1000. The outbox drain and the fence ahead of the CLOSE come
+    // with the publish path, which is what they protect.
+    const session = this.session;
+    const ws = this.ws;
+    this.session = null;
+    this.ws = null;
+    session?.close();
+    if (ws) {
+      detachSocket(ws);
+      if (ws.readyState === WebSocket.OPEN) ws.close(1000);
+      else abandonSocket(ws);
+    }
+    this.cleanup();
+    this.setStatus('disconnected');
+  }
+
+  /**
+   * Settle the in-flight connect attempt as cancelled: no error, status
+   * 'disconnected', no reconnect. No-op when no attempt is pending.
+   */
+  private abortPendingConnect(reason: unknown): void {
+    const reject = this.connectReject;
+    if (!reject) return;
+    this.connectResolve = null;
+    this.connectReject = null;
+    this.pendingConnect?.catch(() => {}); // pre-handled cancellation (ADR 0003)
+    this.pendingConnect = null;
+    this.cleanup();
+    this.reconnect.end();
+    this.setStatus('disconnected');
+    reject(reason as Error);
+  }
+
+  private performConnect(): Promise<void> {
+    this.cleanup();
+    this.setStatus('connecting');
+
+    return new Promise<void>((resolve, reject) => {
+      this.connectResolve = resolve;
+      this.connectReject = reject;
+
+      try {
+        const ws = new WebSocket(this.url);
+        ws.binaryType = 'arraybuffer';
+        this.ws = ws;
+
+        // onerror and onclose log first, then act only if `ws` is still the
+        // current socket: a log listener may have called disconnect().
+        ws.onopen = () => {
+          this.log('WebSocket open, opening the Zenoh session...');
+          const session = this.openSession(ws);
+          this.session = session;
+          try {
+            session.start();
+          } catch (err) {
+            // A throw must not escape the socket handler (see onmessage).
+            this.handleConnectionError(err instanceof Error ? err : new Error(String(err)));
+          }
+        };
+
+        ws.onmessage = (event: MessageEvent) => {
+          const session = this.session;
+          if (!session || !(event.data instanceof ArrayBuffer)) return;
+          try {
+            session.receive(new Uint8Array(event.data));
+          } catch (err) {
+            // Never let a malformed batch escape the socket handler: on Node it
+            // kills the process, on React Native release builds it is fatal.
+            this.logger.error('[ZenohClient] Error handling inbound batch:', err);
+          }
+        };
+
+        ws.onerror = (event: Event) => {
+          const detail =
+            (event as Event & { message?: string }).message ??
+            'Handshake failed or connection rejected by the router';
+          this.log(`WebSocket error: ${detail}`);
+          if (this.ws !== ws) return;
+          this.handleConnectionError(new Error(`WebSocket error: ${detail}`));
+        };
+
+        ws.onclose = (event: CloseEvent) => {
+          this.log(`WebSocket closed: code=${event.code}, reason=${event.reason || 'none'}`);
+          if (this.ws !== ws) return;
+          this.handleClose(event.code);
+        };
+
+        // Covers the whole attempt, socket open to session open.
+        this.connectionTimeoutTimer = setTimeout(() => {
+          this.handleConnectionError(
+            new Error(
+              `Connection timeout after ${CONNECTION_TIMEOUT_MS}ms: ` +
+                'the Zenoh session did not open. Check the address and that the ' +
+                "router's ws listener is on.",
+            ),
+          );
+        }, CONNECTION_TIMEOUT_MS);
+      } catch (err) {
+        this.handleConnectionError(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  }
+
+  /** A session over `ws`. Its callbacks act only while it is the current one. */
+  private openSession(ws: WebSocket): ZenohSession {
+    const session: ZenohSession = new ZenohSession(
+      {
+        onOpen: (info) => {
+          if (this.session !== session) return;
+          this.clearConnectionTimeout();
+          this.reconnect.end();
+          // Settle the attempt before announcing it: a status or log
+          // listener that disconnects on 'connected' must find it done.
+          const resolve = this.connectResolve;
+          this.connectResolve = null;
+          this.connectReject = null;
+          this.pendingConnect = null;
+          resolve?.();
+          this.setStatus('connected');
+          if (this.session !== session) return;
+          this.log(`Zenoh session open (router lease ${info.routerLeaseMs}ms).`);
+        },
+        onClosed: (cause) => {
+          if (this.session !== session) return;
+          this.log(`Zenoh session ended: ${cause.kind}.`);
+          if (this.session !== session) return;
+          if (this.connectReject) this.handleConnectionError(sessionEndError(cause));
+          else this.handleDrop();
+        },
+        // Stage 3 matches keys against subscriptions; none exist yet.
+        admitPush: () => false,
+        onPush: () => {},
+        onToken: () => {},
+        onDeclareFinal: () => {},
+      },
+      {
+        send: (batch) => {
+          if (ws.readyState !== WebSocket.OPEN) return;
+          // A view into a larger buffer goes out as its own copy: some
+          // runtimes send the whole underlying buffer of a view.
+          ws.send(
+            batch.byteOffset === 0 && batch.byteLength === batch.buffer.byteLength
+              ? batch
+              : batch.slice(),
+          );
+        },
+      },
+    );
+    return session;
+  }
+
+  /** A failed attempt: reject the caller, record why, and retry only within a cycle. */
+  private handleConnectionError(error: Error): void {
+    this.clearConnectionTimeout();
+    const wasConnected = this.status === 'connected';
+    const reconnecting = this.reconnect.attempts > 0;
+    // A socket error on a live link is a drop, not a failed attempt.
+    if (!wasConnected) this.lastError = error;
+
+    const reject = this.connectReject;
+    this.connectResolve = null;
+    this.connectReject = null;
+    this.pendingConnect = null;
+    reject?.(error);
+
+    // Clean up and arm the reconnect before announcing, so a status
+    // listener's connect() finds the timer to cancel.
+    this.cleanup();
+    const announce = (outcome: 'armed' | 'skipped' | 'gave-up'): void => {
+      this.setStatus(wasConnected || outcome === 'gave-up' ? 'disconnected' : 'error');
+    };
+    if (wasConnected || reconnecting) this.reconnect.scheduleNext(announce);
+    else announce('skipped');
+  }
+
+  /** The socket closed: a failed attempt before the session opened, a drop after. */
+  private handleClose(code: number): void {
+    if (this.connectReject) {
+      this.handleConnectionError(new Error('Connection closed before the Zenoh session opened'));
+      return;
+    }
+    // ADR 0030 decision 12. A router that receives a WebSocket Ping closes
+    // with 1005 and no Zenoh CLOSE first (research 2026-10-21, "Ping close
+    // signature"). A router CLOSE ends the session before the socket closes,
+    // and the socket is detached then, so it never reaches this line. Late
+    // keepalives give the router its own cause, so they rule the hint out.
+    const link = this.session?.linkState();
+    if (code === 1005 && link && Date.now() - link.lastTxMs < CLIENT_LEASE_MS) {
+      this.lastError = new Error(
+        'The router closed the WebSocket with code 1005 and no Zenoh CLOSE, while this ' +
+          "client's keepalives were on time. A likely cause is a WebSocket Ping, which " +
+          'ends a Zenoh ws session: on Android, check for a pingInterval set on the ' +
+          "OkHttp client React Native's WebSocket shares, or a WebSocket.ping() call.",
+      );
+    }
+    this.handleDrop();
+  }
+
+  /** A live link ended without disconnect(): report it and start the cycle. */
+  private handleDrop(): void {
+    const wasConnected = this.status === 'connected';
+    this.cleanup();
+    const announce = (): void => this.setStatus('disconnected');
+    if (wasConnected) this.reconnect.scheduleNext(announce);
+    else announce();
+  }
+
+  /** Drop everything that dies with a link: the session, the socket, the timers. */
+  private cleanup(): void {
+    this.clearConnectionTimeout();
+    this.reconnect.cancel();
+    const session = this.session;
+    this.session = null;
+    // Not current any more, so its own end report is ignored; its socket is
+    // closed or about to be, so its CLOSE goes nowhere.
+    session?.close();
+    if (this.ws) {
+      abandonSocket(this.ws);
+      this.ws = null;
+    }
+  }
+
+  private clearConnectionTimeout(): void {
+    if (this.connectionTimeoutTimer) {
+      clearTimeout(this.connectionTimeoutTimer);
+      this.connectionTimeoutTimer = null;
+    }
+  }
+
+  private setStatus(status: ConnectionStatus): void {
+    if (this.status === status) return;
+    this.status = status;
+    this.statusListeners.emit(status);
+  }
+
+  private log(message: string): void {
+    const timestamp = new Date().toISOString().substring(11, 23);
+    const formatted = `[${timestamp}] ${message}`;
+    this.logger.log(`[ZenohClient] ${formatted}`);
+    this.logListeners.emit(formatted);
   }
 
   async getAvailableTopics(): Promise<TopicInfo[]> {
@@ -251,15 +619,15 @@ export class ZenohClient implements IProtocolClient {
     throw NOT_IMPLEMENTED();
   }
 
-  onStatusChange(_cb: (status: ConnectionStatus) => void): () => void {
-    throw NOT_IMPLEMENTED();
+  onStatusChange(cb: (status: ConnectionStatus) => void): () => void {
+    return this.statusListeners.addWithInitialCall(cb, this.status);
   }
 
   onTopicsChange(_cb: (topics: TopicInfo[]) => void): () => void {
     throw NOT_IMPLEMENTED();
   }
 
-  onLog(_cb: (log: string) => void): () => void {
-    throw NOT_IMPLEMENTED();
+  onLog(cb: (log: string) => void): () => void {
+    return this.logListeners.add(cb);
   }
 }
