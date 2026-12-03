@@ -93,6 +93,7 @@ import { getMaxLagMs, setModeGetter } from './EventLoopMonitor';
 import { matchesSchema } from './schemaName';
 import { rawTypesDefinition, toSchemaDefinition } from './schemaDefinition';
 import { SchemaSources } from './schemaSources';
+import { schemaToTemplate } from './schemaToTemplate';
 import {
   type BandwidthTracker,
   buildEffectivePresets,
@@ -366,7 +367,7 @@ export class RosbridgeClient implements IProtocolClient {
   private readonly onLatency: ((rttMs: number) => void) | undefined;
   private readonly logger: ProtocolLogger;
   /** Definitions the library holds, read where rosapi has none to give. */
-  private readonly schemaSources = new SchemaSources();
+  private readonly schemaSources: SchemaSources;
   private readonly getThrottleMode: () => ThrottleMode;
   private readonly presets: Record<ThrottleMode, BucketDef[]>;
 
@@ -430,6 +431,7 @@ export class RosbridgeClient implements IProtocolClient {
     this.readTopicEndpoints = options?.readTopicEndpoints ?? false;
     this.onLatency = options?.onLatency;
     this.logger = safeLogger(options?.logger);
+    this.schemaSources = new SchemaSources(options?.schemaTexts, (line) => this.logger.warn(line));
     this.getThrottleMode = options?.getThrottleMode ?? (() => 'auto');
     this.presets = buildEffectivePresets(options?.presetOverrides, this.logger);
     // Wire the EventLoopMonitor's mode getter from our own throttle-mode
@@ -1098,35 +1100,38 @@ export class RosbridgeClient implements IProtocolClient {
     }
   }
 
-  getSchemaTemplate(_schemaName: string): Record<string, unknown> | null {
-    // rosbridge's /rosapi/message_details is async and not surfaced through
-    // the current IProtocolClient contract. Consumers that need a template
-    // for a rosbridge connection should compose one client-side. Foxglove WS
-    // does the heavy lifting via inline schemas.
-    return null;
+  getSchemaTemplate(schemaName: string): Record<string, unknown> | null {
+    // Only the definitions the library holds: a supplied schema text or the
+    // bundle. The robot's own text comes through an async rosapi call this
+    // synchronous method cannot wait for (getSchemaDefinition can), and the
+    // type-detail services stop rosapi_node on a bounded field (ADR 0032).
+    const local = this.schemaSources.local(schemaName);
+    return local ? schemaToTemplate(local.defs) : null;
   }
 
   async getSchemaDefinition(schemaName: string): Promise<SchemaDefinition | null> {
-    // `topics_and_raw_types` describes message types only, so a service side
-    // the library holds is answered from it with no call, and a name whose
-    // kind is not `msg` is not worth one. For a message type the robot's text
-    // comes first and the library's own only after it (ADR 0030 amendment
-    // 7.1); the bundle holds no message types yet, so nothing follows the
-    // call today. Never the type-detail services: they stop rosapi_node on a
-    // bounded field (ADR 0032).
+    // `topics_and_raw_types` describes message types only, so a service or
+    // action type the library holds is answered from it with no call, and a
+    // name whose kind is not `msg` is not worth one. For a message type the
+    // robot's text comes first and the library's own only after it (ADR 0030
+    // amendment 7.1). Never the type-detail services: they stop rosapi_node
+    // on a bounded field (ADR 0032).
     const local = this.schemaSources.local(schemaName);
-    if (local?.kind === 'srv') return toSchemaDefinition(local.defs, local.name);
+    const fromLocal = (): SchemaDefinition | null =>
+      local ? toSchemaDefinition(local.defs, local.name) : null;
+    if (local && local.kind !== 'msg') return fromLocal();
     const parts = schemaName.split('/');
     if (parts.length === 3 && parts[1] !== 'msg') return null;
-    if (!this.ws || !this.isConnected) return null;
+    if (!this.ws || !this.isConnected) return fromLocal();
     try {
       // Asked like the other rosapi lookups: their timeout, no latency sample
       // (the answer waits on reading files on the robot, ADR 0016), and an
       // answer from a connection that has since changed is dropped.
       const ask = this.rosapiAsker(this.ws);
-      return rawTypesDefinition(await ask('/rosapi/topics_and_raw_types', {}), schemaName);
+      const robot = rawTypesDefinition(await ask('/rosapi/topics_and_raw_types', {}), schemaName);
+      return robot ?? fromLocal();
     } catch {
-      return null;
+      return fromLocal();
     }
   }
 

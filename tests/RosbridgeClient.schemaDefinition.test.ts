@@ -102,12 +102,16 @@ describe('RosbridgeClient.getSchemaDefinition', () => {
     ws.restore();
   });
 
-  async function connected(): Promise<{
+  async function connected(schemaTexts?: Record<string, string>): Promise<{
     client: RosbridgeClient;
     socket: Socket;
     answered: Set<string>;
   }> {
-    const client = new RosbridgeClient({ latencyProbeMs: 0, discoveryRefreshMs: 0 });
+    const client = new RosbridgeClient({
+      latencyProbeMs: 0,
+      discoveryRefreshMs: 0,
+      ...(schemaTexts ? { schemaTexts } : {}),
+    });
     const p = client.connect('ws://localhost:9090');
     const socket = ws.last();
     socket.simulateOpen();
@@ -234,5 +238,82 @@ describe('RosbridgeClient.getSchemaDefinition', () => {
   it('answers null when not connected', async () => {
     const client = new RosbridgeClient({ latencyProbeMs: 0, discoveryRefreshMs: 0 });
     expect(await client.getSchemaDefinition('geometry_msgs/msg/PointStamped')).toBeNull();
+  });
+
+  describe('with supplied schema texts (ADR 0030 amendment 7.1)', () => {
+    const DOCK = { 'my_robot/msg/Dock': 'int32 bay\nbool fast' };
+
+    it('answers a message type no topic carries from its supplied text, after asking rosapi', async () => {
+      const env = await connected(DOCK);
+      const def = await ask(env, 'my_robot/msg/Dock');
+      expect(def?.root).toBe('my_robot/msg/Dock');
+      expect(def?.types['my_robot/msg/Dock']?.fields.map((f) => f.name)).toEqual(['bay', 'fast']);
+      expect(calledServices(env.socket)).toContain('/rosapi/topics_and_raw_types');
+    });
+
+    it("keeps the robot's own text over a supplied one", async () => {
+      const env = await connected({ 'geometry_msgs/msg/PointStamped': 'int8 only' });
+      const def = await ask(env, 'geometry_msgs/msg/PointStamped');
+      expect(def?.types['geometry_msgs/msg/PointStamped']?.fields.map((f) => f.name)).toEqual([
+        'header',
+        'point',
+      ]);
+    });
+
+    it('answers from the supplied text when the raw-types call fails', async () => {
+      const env = await connected(DOCK);
+      const def = await ask(env, 'my_robot/msg/Dock', { failRaw: true });
+      expect(def?.root).toBe('my_robot/msg/Dock');
+    });
+
+    it('answers from the supplied text when not connected', async () => {
+      const client = new RosbridgeClient({ latencyProbeMs: 0, schemaTexts: DOCK });
+      expect((await client.getSchemaDefinition('my_robot/msg/Dock'))?.root).toBe(
+        'my_robot/msg/Dock',
+      );
+    });
+
+    it('answers a supplied service side and action goal without asking the robot', async () => {
+      const env = await connected({
+        'my_robot/srv/StartDock': 'int32 bay\n---\nbool ok',
+        'my_robot/action/Dock': 'int32 bay\n---\nbool ok\n---\nfloat32 progress',
+      });
+      const before = env.socket.sentJson.length;
+      const side = await env.client.getSchemaDefinition('my_robot/srv/StartDock_Response');
+      expect(side?.types['my_robot/srv/StartDock_Response']?.fields.map((f) => f.name)).toEqual([
+        'ok',
+      ]);
+      const goal = await env.client.getSchemaDefinition('my_robot/action/Dock_Goal');
+      expect(goal?.types['my_robot/action/Dock_Goal']?.fields.map((f) => f.name)).toEqual(['bay']);
+      expect(env.socket.sentJson.length).toBe(before);
+    });
+
+    it('refuses a text that does not parse when the client is built', () => {
+      expect(
+        () => new RosbridgeClient({ schemaTexts: { 'my_robot/msg/Dock': 'int32 bay\nnot valid' } }),
+      ).toThrow(TypeError);
+    });
+  });
+});
+
+describe('RosbridgeClient.getSchemaTemplate with supplied schema texts', () => {
+  it('answers a supplied type, which it never did without them', () => {
+    const client = new RosbridgeClient({
+      latencyProbeMs: 0,
+      schemaTexts: { 'my_robot/srv/StartDock': 'int32 bay\nstring name\n---\nbool ok' },
+    });
+    expect(client.getSchemaTemplate('my_robot/srv/StartDock_Request')).toEqual({
+      bay: 0,
+      name: '',
+    });
+    expect(client.getSchemaTemplate('my_robot/srv/Other_Request')).toBeNull();
+  });
+
+  it('answers a bundled service side without them, and null for anything else', () => {
+    const client = new RosbridgeClient({ latencyProbeMs: 0 });
+    expect(client.getSchemaTemplate('rcl_interfaces/srv/GetParameters_Request')).toEqual({
+      names: [],
+    });
+    expect(client.getSchemaTemplate('geometry_msgs/msg/Point')).toBeNull();
   });
 });

@@ -276,6 +276,21 @@ describe('ProtocolManager: client options it cannot honour', () => {
     },
   );
 
+  it.each(['foxglove-ws', 'rosbridge'] as const)(
+    'a schema text that does not parse rejects connect() with a TypeError (%s)',
+    async (protocol) => {
+      const manager = new ProtocolManager();
+      manager.setClientOptions({ schemaTexts: { 'my_robot/msg/Dock': 'not valid' } });
+      let pending: Promise<unknown> | undefined;
+      expect(() => {
+        pending = manager.connect({ protocol, host: 'robot.local', port: 9090 });
+      }).not.toThrow();
+      await expect(pending).rejects.toThrow(TypeError);
+      await expect(pending).rejects.toThrow(/"my_robot\/msg\/Dock", line 1/);
+      expect(ws.getInstances()).toHaveLength(0);
+    },
+  );
+
   // A second connect() tears the first client down before it builds the
   // new one, so a failure after that point must not leave the torn-down
   // client behind as the active one.

@@ -1212,6 +1212,50 @@ export interface ProtocolClientOptions {
   reconnect?: ReconnectOptions;
 
   /**
+   * Definitions of your own types, for when the robot does not send them.
+   * Each key is a 3-part schema name; each value is the text of that type's
+   * `.msg`, `.srv` or `.action` file, as it is on disk:
+   *
+   * ```ts
+   * new RosbridgeClient({
+   *   schemaTexts: {
+   *     'my_robot/msg/Dock': 'geometry_msgs/Point target\nbool fast',
+   *     'my_robot/srv/StartDock': 'my_robot/Dock dock\n---\nbool ok',
+   *     'geometry_msgs/msg/Point': 'float64 x\nfloat64 y\nfloat64 z',
+   *   },
+   * });
+   * ```
+   *
+   * A type a text refers to, such as `geometry_msgs/Point` above, is looked
+   * up among the other supplied texts, so supply those too. References read
+   * as ROS reads them: a short name (`Dock`) is in the file's own package,
+   * `Header` is `std_msgs/Header`, and `pkg/Type` and `pkg/msg/Type` are
+   * the same type. A `.srv` text
+   * gives `<Service>_Request` and `<Service>_Response`; an `.action` text
+   * gives `<Action>_Goal`, `_Result` and `_Feedback`, and the request and
+   * response types ROS 2 derives from them (`_SendGoal_Request`, ...).
+   *
+   * A schema text the robot sends always wins. A supplied text is read only
+   * where the robot sends none:
+   * - **Foxglove WebSocket:** a service the bridge advertises with no
+   *   schema text, for `callService()`, `getSchemaTemplate()` and
+   *   `getSchemaDefinition()`.
+   * - **rosbridge:** `getSchemaDefinition()` for a message type rosapi does
+   *   not describe and for any service or action type, and
+   *   `getSchemaTemplate()`, which cannot wait for rosapi and so answers
+   *   from the supplied text alone. No rosapi call is added.
+   *
+   * A text that does not parse, or a key that is not a 3-part `msg`, `srv`
+   * or `action` name, throws a `TypeError` synchronously at construction,
+   * naming the key, and the line where one line is to blame. So does a
+   * message type and an action part that ROS would give the same name
+   * (`my_robot/msg/Nav_Goal` beside `my_robot/action/Nav`). A text that refers to a type supplied
+   * nowhere is not refused: a lookup that needs it answers as if nothing
+   * were supplied, and the client warns once naming the missing type.
+   */
+  schemaTexts?: Readonly<Record<string, string>>;
+
+  /**
    * Allow this client to learn which nodes publish and which subscribe to each
    * topic, for {@link IProtocolClient.getTopicEndpoints}. Defaults to `false`:
    * with it off, that method answers "not known" for every topic and the
@@ -2006,8 +2050,11 @@ export interface IProtocolClient {
   /**
    * Returns a default JSON template for a message schema, with every field
    * set to its zero / empty default. Returns `null` if the schema is
-   * unknown or the protocol does not carry it (rosbridge does not embed
-   * schemas in its wire format; Foxglove WS does).
+   * unknown or the protocol does not carry it. rosbridge does not embed
+   * schemas in its wire format, so there it answers only the types the
+   * library holds: the bundled system services (parameters, `CancelGoal`)
+   * and the types in {@link ProtocolClientOptions.schemaTexts}. Foxglove WS
+   * embeds them.
    *
    * Any message type the bridge describes is accepted, not only topic types:
    * on Foxglove WS that includes the request and response of an advertised
@@ -2047,7 +2094,10 @@ export interface IProtocolClient {
    * - **rosbridge:** a message type some topic currently carries, read with
    *   one `/rosapi/topics_and_raw_types` call per lookup, and the request and
    *   response of the system services the library bundles (parameters,
-   *   `CancelGoal`), with no call. Any other service or action type gives
+   *   `CancelGoal`), with no call. A type in
+   *   {@link ProtocolClientOptions.schemaTexts} answers too: a message type
+   *   from its supplied text when no topic's text describes it, a service or
+   *   action type with no call. Any other service or action type gives
    *   `null`. The library never asks rosapi's type-detail services, which
    *   stop `rosapi_node` on types with a bounded field on every released
    *   rosbridge.

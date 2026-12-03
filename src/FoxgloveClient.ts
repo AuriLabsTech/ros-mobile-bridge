@@ -864,6 +864,7 @@ export class FoxgloveClient implements IProtocolClient {
     this.readTopicEndpoints = options?.readTopicEndpoints ?? false;
     this.onLatency = options?.onLatency;
     this.logger = safeLogger(options?.logger);
+    this.schemaSources = new SchemaSources(options?.schemaTexts, (line) => this.logger.warn(line));
     this.getThrottleMode = options?.getThrottleMode ?? (() => 'auto');
     this.presets = buildEffectivePresets(options?.presetOverrides, this.logger);
     // Wire the EventLoopMonitor's mode getter from our own throttle-mode
@@ -1024,7 +1025,7 @@ export class FoxgloveClient implements IProtocolClient {
   /** `<side>:<service id>` pairs with no usable definition, so they are not re-parsed. */
   private unusableServiceDefs = new Set<string>();
   /** Definitions the library holds, read where the bridge sent no usable schema text. */
-  private readonly schemaSources = new SchemaSources();
+  private readonly schemaSources: SchemaSources;
   private serviceRequestCodecs = new Map<number, CdrPayloadCodec>();
   private serviceResponseCodecs = new Map<number, CdrPayloadCodec>();
 
@@ -2598,8 +2599,10 @@ export class FoxgloveClient implements IProtocolClient {
   /**
    * Resolve the parsed request-side {@link MessageDefinition}[] for a
    * service, preferring the bridge-advertised schema and falling back to
-   * the built-in bundle (`src/builtinSchemas.ts`) when the bridge omitted
-   * one. Returns `null` if neither source has anything for this service —
+   * the definitions the library holds (`schemaTexts`, then the built-in
+   * bundle, through `src/schemaSources.ts`) when the bridge omitted one or
+   * sent one it could not read. Returns `null` if no source has anything
+   * for this service:
    * callers then choose between the {@link EMPTY_REQUEST_CDR} fallback (for
    * empty requests) and an explicit error (for non-empty ones). Cached
    * per service id; parse + bundle lookup runs at most once per service
@@ -2648,7 +2651,7 @@ export class FoxgloveClient implements IProtocolClient {
         // read, then fall through to the floor.
         this.logger.warn(
           `[FoxgloveClient] Could not parse the advertised ${side} schema for "${svc.name}" ` +
-            `(type "${svc.type}"); falling back to the built-in bundle. ` +
+            `(type "${svc.type}"); falling back to schemaTexts, then the built-in bundle. ` +
             `${err instanceof Error ? err.message : String(err)}`,
         );
       }
