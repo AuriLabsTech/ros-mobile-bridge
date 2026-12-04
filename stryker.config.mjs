@@ -51,4 +51,8 @@ export default {
   htmlReporter: { fileName: 'reports/mutation/index.html' },
   jsonReporter: { fileName: 'reports/mutation/mutation.json' },
   tempDirName: '.stryker-tmp',
+  // Local scratch, never needed by a test. A symlink to a folder there (a
+  // cloned repo's) made the sandbox copy fail with ENOTSUP on macOS before
+  // any mutant ran.
+  ignorePatterns: ['/.cache'],
 };
