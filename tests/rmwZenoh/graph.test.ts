@@ -302,3 +302,37 @@ describe('RosGraph: topic endpoints (ADR 0025 decision 8)', () => {
     ]);
   });
 });
+
+describe('RosGraph: publishers of one topic (the subscribe path)', () => {
+  it("lists the topic's publishers on the domain in use, not its subscribers or another topic's", () => {
+    const { g } = graph(3);
+    const n = node(3);
+    for (const t of [
+      ...talker(3),
+      endpoint(n, 'publisher', '/chatter', 'std_msgs::msg::dds_::Int32_', '2'),
+      endpoint(n, 'subscriber', '/chatter', undefined, '3'),
+      endpoint(n, 'publisher', '/chatter2', undefined, '4'),
+      ...talker(4, '/chatter', 'bb'),
+    ])
+      g.declare(t);
+    g.snapshotDone();
+    expect(
+      g
+        .publishers('/chatter')
+        .map((p) => p.rosType)
+        .sort(),
+    ).toEqual(['std_msgs/msg/Int32', 'std_msgs/msg/String']);
+  });
+
+  it('is empty before the first full view and once the publisher goes', () => {
+    const { g } = graph(3);
+    const [nodeTok, pub] = talker(3);
+    g.declare(nodeTok!);
+    g.declare(pub!);
+    expect(g.publishers('/chatter')).toEqual([]);
+    g.snapshotDone();
+    expect(g.publishers('/chatter')).toHaveLength(1);
+    g.undeclare(pub!);
+    expect(g.publishers('/chatter')).toEqual([]);
+  });
+});

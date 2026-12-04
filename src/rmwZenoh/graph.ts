@@ -17,7 +17,7 @@
  */
 
 import type { ServiceInfo, TopicEndpoints, TopicInfo } from '../types';
-import { parseLivelinessToken, type GraphEntity } from './keyexpr';
+import { parseLivelinessToken, type GraphEndpoint, type GraphEntity } from './keyexpr';
 
 export interface RosGraphOptions {
   /** The domain to use; `undefined` detects it. */
@@ -146,6 +146,15 @@ export class RosGraph {
       publishers: names(publishers.get(topic)),
       subscribers: names(subscribers.get(topic)),
     }));
+  }
+
+  /** The publishers of `topic` on the domain in use; none until the first full view is in. */
+  publishers(topic: string): GraphEndpoint[] {
+    const out: GraphEndpoint[] = [];
+    for (const e of this.inDomain()) {
+      if (e.kind === 'publisher' && e.name === topic) out.push(e);
+    }
+    return out;
   }
 
   /** Nothing until the first full view is in: a list from part of one would look complete. */

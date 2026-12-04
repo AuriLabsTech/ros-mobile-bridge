@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, inject, it } from 'vitest';
 import { ZenohClient } from '../../src/ZenohClient';
+import type { RosMessage } from '../../src/types';
 import {
   RMW,
   ROS_SETUP,
@@ -384,5 +385,60 @@ describe.runIf(RMW === 'rmw_zenoh_cpp')('ZenohClient latency probe against rmw_z
       await client.disconnect();
       await live.shutdown();
     }
+  }, 40_000);
+});
+
+/**
+ * ZenohClient stage 3, first slice, against the real router: a subscribe on
+ * the fixture's `/chatter` (10 Hz, `{data: integration}`) delivers decoded
+ * messages from a supplied schema text, and a subscribe made before its
+ * publisher starts turns active when it does (ADR 0004).
+ */
+describe.runIf(RMW === 'rmw_zenoh_cpp')('ZenohClient subscribe against rmw_zenohd', () => {
+  const clients: ZenohClient[] = [];
+
+  async function connected(): Promise<ZenohClient> {
+    const client = new ZenohClient({
+      schemaTexts: { 'std_msgs/msg/String': 'string data' },
+      latencyProbeMs: 0,
+    });
+    clients.push(client);
+    await client.connect(inject('zenohUrl')!);
+    await waitFor(
+      () => client.getDiscoveryState().topics.state === 'available',
+      10_000,
+      'the topic list',
+    );
+    return client;
+  }
+
+  afterEach(async () => {
+    for (const client of clients.splice(0)) await client.disconnect();
+    await stopInBridge('topic pub.* /zenoh_sub_');
+  });
+
+  it('delivers /chatter decoded, under its type, from the robot', async () => {
+    const client = await connected();
+    const received: RosMessage[] = [];
+    client.subscribe('/chatter', (m) => received.push(m), { disableAdaptive: true });
+    expect(client.getSubscriptionState('/chatter')).toBe('active');
+    await waitFor(() => received.length >= 3, 15_000, 'delivery on /chatter');
+    expect(received[0]).toMatchObject({
+      topic: '/chatter',
+      schemaName: 'std_msgs/msg/String',
+      encoding: 'cdr',
+      data: { data: 'integration' },
+    });
+  }, 30_000);
+
+  it('turns a subscription made before the publisher active when it starts', async () => {
+    const client = await connected();
+    const received: RosMessage[] = [];
+    client.subscribe('/zenoh_sub_late', (m) => received.push(m), { disableAdaptive: true });
+    expect(client.getSubscriptionState('/zenoh_sub_late')).toBe('pending');
+    await startPublisher('/zenoh_sub_late', 'std_msgs/msg/String', '{data: late}', 5);
+    await waitFor(() => received.length >= 1, 15_000, 'delivery on the late topic');
+    expect(client.getSubscriptionState('/zenoh_sub_late')).toBe('active');
+    expect(received[0]!.data).toEqual({ data: 'late' });
   }, 40_000);
 });

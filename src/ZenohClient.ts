@@ -6,9 +6,10 @@
  *
  * The session lifecycle works: connect, the lease, disconnect and the
  * automatic reconnect. So do the topic and service lists, from the robot's
- * liveliness tokens. The methods of the later stages (subscribe, publish,
- * service calls, schemas) still throw `Not implemented; v0.2.0`. The
- * class stays unexported from `src/index.ts` until actions work on it.
+ * liveliness tokens, and subscribing to a volatile topic, decoded from a
+ * supplied schema text or delivered raw. The methods of the later stages
+ * (publish, service calls, schemas) still throw `Not implemented; v0.2.0`.
+ * The class stays unexported from `src/index.ts` until actions work on it.
  *
  * `ProtocolManager.connect` throws a clear "Zenoh support is planned for
  * v0.2.0" error when called with `protocol: 'zenoh'`, so the only way to
@@ -24,6 +25,7 @@
 
 import type {
   ActionGoalHandle,
+  BucketDef,
   CallServiceOptions,
   CircuitBreakerState,
   ConnectOptions,
@@ -46,20 +48,33 @@ import type {
   SubscribeOptions,
   SubscriptionState,
   SubscriptionStats,
+  ThrottleMode,
   TopicEndpoints,
   TopicInfo,
   ProtocolClientOptions,
   ProtocolLogger,
 } from './types';
 import { abandonSocket } from './abandonSocket';
+import { cdrPayloadCodec, fieldlessCdrPayloadCodec, type CdrPayloadCodec } from './cdrPayload';
 import { DiscoveryStateHolder } from './discoveryState';
 import { connectAbortReason, validateBackgroundIntervalMs } from './errors';
-import { ListenerSet } from './listeners';
+import { setModeGetter } from './EventLoopMonitor';
+import { KeyedListenerSets, ListenerSet } from './listeners';
 import { randomBytes } from './randomBytes';
 import { ReconnectCycle } from './ReconnectCycle';
 import { RosGraph } from './rmwZenoh/graph';
-import { nodeToken } from './rmwZenoh/keyexpr';
+import {
+  DEFAULT_QOS,
+  endpointToken,
+  nodeToken,
+  parseDataKey,
+  topicSubscriptionKeyExpr,
+  type NodeInfo,
+} from './rmwZenoh/keyexpr';
 import { safeLogger } from './safeLogger';
+import { SchemaSources } from './schemaSources';
+import { buildEffectivePresets } from './SubscriptionBandwidth';
+import { TopicDelivery, type DeliveryLabel } from './TopicDelivery';
 import { distinctTopics, notKnown } from './topicEndpoints';
 import { withSource } from './topicSource';
 import { CLIENT_LEASE_MS, ZenohSession, type SessionEnd } from './zenoh/session';
@@ -73,6 +88,36 @@ function hex(bytes: Uint8Array): string {
 }
 
 const NOT_IMPLEMENTED = (): Error => new Error('Not implemented; v0.2.0');
+
+/** A type's labels and its codec; `null` when no definition is known (raw delivery). */
+interface ZenohLabel extends DeliveryLabel {
+  readonly codec: CdrPayloadCodec | null;
+}
+
+/**
+ * One subscribed topic (stage 3). Pending until the graph shows publishers
+ * that agree on one type (ADR 0004, ADR 0030 decision 14); then its Zenoh
+ * subscriber and MS token are declared, and they stay declared while the
+ * topic is subscribed, so a publisher that comes back delivers at once.
+ */
+interface ZenohSubscription {
+  readonly topic: string;
+  readonly delivery: TopicDelivery<Uint8Array, ZenohLabel>;
+  /** The type every publisher agrees on; `null` while pending. */
+  label: ZenohLabel | null;
+  subscriberId: number | null;
+  token: { id: number; ddsType: string; hashSegment: string } | null;
+  /** The disagreeing types a warning already named, sorted and joined. */
+  warnedTypes: string | null;
+  warnedRaw: boolean;
+}
+
+/** Unix nanoseconds from a Zenoh NTP64 time: seconds in the upper 32 bits, a binary fraction below. */
+function ntp64ToNs(time: bigint): { sec: number; nsec: number; ns: number } {
+  const sec = Number(time >> 32n);
+  const nsec = Math.floor((Number(time & 0xffffffffn) * 1e9) / 2 ** 32);
+  return { sec, nsec, ns: sec * 1e9 + nsec };
+}
 
 /** Take the client's handlers off a socket it closes on purpose, so its close event reports nothing. */
 function detachSocket(ws: WebSocket): void {
@@ -188,6 +233,20 @@ export class ZenohClient implements IProtocolClient {
   /** Topics this client advertises: none until the publish path (stage 4). */
   private readonly advertisedTopics = new Set<string>();
 
+  private readonly schemaSources: SchemaSources;
+  private readonly getThrottleMode: () => ThrottleMode;
+  private readonly presets: Record<ThrottleMode, BucketDef[]>;
+  /** Subscribed topics on the current link; they end with it (ADR 0004 decision 4). */
+  private readonly subscriptions = new Map<string, ZenohSubscription>();
+  /** Labels by ROS type for the current link, so each type's codec is compiled once. */
+  private readonly labels = new Map<string, ZenohLabel>();
+  /** The next entity id within this client's node, for its endpoint tokens. */
+  private nextEntityId = 1;
+  private readonly breakerListeners = new KeyedListenerSets<string, CircuitBreakerState>(
+    (err) => this.logger.error('[ZenohClient] Breaker listener error:', err),
+    'every',
+  );
+
   constructor(options?: ProtocolClientOptions) {
     validateBackgroundIntervalMs('discoveryRefreshMs', options?.discoveryRefreshMs);
     validateBackgroundIntervalMs('latencyProbeMs', options?.latencyProbeMs);
@@ -209,6 +268,10 @@ export class ZenohClient implements IProtocolClient {
     this.readTopicEndpoints = options?.readTopicEndpoints ?? false;
     this.onLatency = options?.onLatency;
     this.latencyProbeMs = options?.latencyProbeMs ?? DEFAULT_LATENCY_PROBE_MS;
+    this.schemaSources = new SchemaSources(options?.schemaTexts, (line) => this.logger.warn(line));
+    this.getThrottleMode = options?.getThrottleMode ?? (() => 'auto');
+    this.presets = buildEffectivePresets(options?.presetOverrides, this.logger);
+    setModeGetter(this.getThrottleMode);
   }
 
   get isConnected(): boolean {
@@ -258,9 +321,15 @@ export class ZenohClient implements IProtocolClient {
   }
 
   getLinkBacklogMs(): number | null {
-    // ADR 0028: the sample's HLC timestamp, when the router stamps samples.
-    // Not known until the transport reads one.
-    return null;
+    // ADR 0028, from each sample's HLC stamp when the router puts one. Every
+    // topic shares the link, so the one furthest behind is the link's.
+    let worst: number | null = null;
+    const now = Date.now();
+    for (const sub of this.subscriptions.values()) {
+      const ms = sub.delivery.linkBacklogMs(now);
+      if (ms !== null && (worst === null || ms > worst)) worst = ms;
+    }
+    return worst;
   }
 
   // Not `async`: the caller receives the exact promise held in
@@ -454,9 +523,25 @@ export class ZenohClient implements IProtocolClient {
           if (this.connectReject) this.handleConnectionError(sessionEndError(cause));
           else this.handleDrop();
         },
-        // Stage 3 matches keys against subscriptions; none exist yet.
-        admitPush: () => false,
-        onPush: () => {},
+        admitPush: (key) => this.subscriptionFor(key) !== null,
+        onPush: (key, sample) => {
+          if (this.session !== session || sample.kind !== 'put') return;
+          const sub = this.subscriptionFor(key);
+          if (!sub?.label) return;
+          const now = Date.now();
+          // The sample's stamp, when the router put one, is the robot side's
+          // clock, as the bridge's stamp is on Foxglove; else this device's.
+          const stamp = sample.timestamp ? ntp64ToNs(sample.timestamp.time) : null;
+          sub.delivery.receive(
+            sample.payload,
+            sub.label,
+            sample.payload.byteLength,
+            stamp ? stamp.sec : Math.floor(now / 1000),
+            stamp ? stamp.nsec : (now % 1000) * 1_000_000,
+            now,
+            stamp ? stamp.ns : null,
+          );
+        },
         onToken: (ev) => {
           if (this.session !== session || this.graphInterest === null) return;
           // A token of the current phase carries the interest's id; one that
@@ -507,20 +592,107 @@ export class ZenohClient implements IProtocolClient {
     if (!this.nodeDeclared) {
       this.nodeDeclared = true;
       // The client appears in `ros2 node list`, as any ROS process does.
-      session.declareToken(
-        nodeToken({
-          domainId: domain,
-          zid: this.sessionZid,
-          nodeId: '0',
-          enclave: '/',
-          namespace: '/',
-          name: `ros_mobile_bridge_${this.sessionZid.slice(0, 8)}`,
-        }),
-      );
+      session.declareToken(nodeToken(this.ownNode(domain)));
     }
+    // Before the listeners: a listener that reads a subscription's state
+    // after a publisher appeared finds it active.
+    for (const sub of this.subscriptions.values()) this.refreshSubscription(sub, session, domain);
     this.discovery.set({ topics: { state: 'available' }, services: { state: 'available' } });
     if (this.session !== session) return;
     this.announceLists();
+  }
+
+  /** This client's node on `domain`: one per session, named for it. */
+  private ownNode(domain: number): NodeInfo {
+    return {
+      domainId: domain,
+      zid: this.sessionZid,
+      nodeId: '0',
+      enclave: '/',
+      namespace: '/',
+      name: `ros_mobile_bridge_${this.sessionZid.slice(0, 8)}`,
+    };
+  }
+
+  /**
+   * Bring one subscription in line with the graph: active once its
+   * publishers agree on one type, pending with one warning while they
+   * disagree, pending while there are none. The first time it turns active
+   * its Zenoh subscriber and MS token are declared; a later change of type
+   * or type hash redeclares the token with the new one.
+   */
+  private refreshSubscription(sub: ZenohSubscription, session: ZenohSession, domain: number): void {
+    const publishers = this.graph.publishers(sub.topic);
+    const types = [...new Set(publishers.map((p) => p.rosType))].sort();
+    if (types.length !== 1) {
+      sub.label = null;
+      const key = types.join(', ');
+      if (types.length > 1 && sub.warnedTypes !== key) {
+        sub.warnedTypes = key;
+        this.logger.warn(
+          `[ZenohClient] ${sub.topic} has publishers of different types (${key}); ` +
+            'the subscription waits until they agree.',
+        );
+      }
+      return;
+    }
+    // Settled: a disagreement that comes back is news again.
+    sub.warnedTypes = null;
+    const publisher = publishers[0]!;
+    if (sub.label?.schemaName !== publisher.rosType) sub.label = this.labelFor(publisher.rosType);
+    if (sub.subscriberId === null && !sub.delivery.paused) {
+      sub.subscriberId = session.declareSubscriber(topicSubscriptionKeyExpr(domain, sub.topic));
+    }
+    if (
+      sub.token?.ddsType !== publisher.ddsType ||
+      sub.token.hashSegment !== publisher.hashSegment
+    ) {
+      if (sub.token) session.undeclare(sub.token.id);
+      // ADR 0033 decision 3 for a volatile topic. A transient local one
+      // (its token and the history query) comes with the next slice.
+      const id = session.declareToken(
+        endpointToken({
+          node: this.ownNode(domain),
+          entityId: String(this.nextEntityId++),
+          kind: 'subscriber',
+          name: sub.topic,
+          ddsType: publisher.ddsType,
+          hashSegment: publisher.hashSegment,
+          qos: DEFAULT_QOS,
+        }),
+      );
+      sub.token = { id, ddsType: publisher.ddsType, hashSegment: publisher.hashSegment };
+    }
+  }
+
+  /** The label and codec for `rosType`, from a supplied schema text or the bundle. */
+  private labelFor(rosType: string): ZenohLabel {
+    let label = this.labels.get(rosType);
+    if (!label) {
+      const local = this.schemaSources.local(rosType);
+      const defs = local?.defs;
+      const codec = !defs
+        ? null
+        : (defs[0]?.definitions.length ?? 0) === 0
+          ? fieldlessCdrPayloadCodec()
+          : cdrPayloadCodec(defs);
+      label = { schemaName: rosType, encoding: 'cdr', codec };
+      this.labels.set(rosType, label);
+    }
+    return label;
+  }
+
+  /**
+   * The subscription a data key's PUT is for, if it should be read: on the
+   * domain in use, of the type the subscription is active on, not paused.
+   * No side effects: the session asks it again for a fragmented message.
+   */
+  private subscriptionFor(key: string): ZenohSubscription | null {
+    const data = parseDataKey(key);
+    if (!data || data.domainId !== this.graph.domainId()) return null;
+    const sub = this.subscriptions.get(data.name);
+    if (!sub?.label || sub.label.schemaName !== data.rosType || sub.delivery.paused) return null;
+    return sub;
   }
 
   /** Tell each list's listeners its current contents, if they changed since last told. */
@@ -616,6 +788,13 @@ export class ZenohClient implements IProtocolClient {
     this.graphInterest = null;
     this.graphViewComplete = false;
     this.nodeDeclared = false;
+    // Subscriptions end with the link, pending ones included: the consumer
+    // resubscribes from onStatusChange (ADR 0004 decision 4). Their
+    // declarations died with the session.
+    for (const sub of this.subscriptions.values()) sub.delivery.dispose();
+    this.subscriptions.clear();
+    this.labels.clear();
+    this.nextEntityId = 1;
     // The graph's tokens go in setStatus, with the lists' state, once the
     // status has left 'connected': a listener that connect()s here would be
     // told the dying link is up, and a status listener reads lists and state
@@ -734,15 +913,121 @@ export class ZenohClient implements IProtocolClient {
   }
 
   subscribe(
-    _topic: string,
-    _onMessage: (msg: RosMessage) => void,
-    _options?: SubscribeOptions,
+    topic: string,
+    onMessage: (msg: RosMessage) => void,
+    options?: SubscribeOptions,
   ): () => void {
-    throw NOT_IMPLEMENTED();
+    const session = this.session;
+    if (!session || this.status !== 'connected') {
+      this.logger.warn(`[ZenohClient] subscribe("${topic}") ignored: client is not connected.`);
+      return () => {};
+    }
+    let sub = this.subscriptions.get(topic);
+    if (!sub) {
+      sub = this.newSubscription(topic, session);
+      this.subscriptions.set(topic, sub);
+      const domain = this.graph.domainId();
+      if (domain !== undefined && this.graphViewComplete) {
+        this.refreshSubscription(sub, session, domain);
+      }
+    }
+    sub.delivery.add(onMessage, options);
+    // At most once: a second call must not detach a later registration of the same callback.
+    let done = false;
+    const owner = sub;
+    return () => {
+      if (done) return;
+      done = true;
+      if (this.subscriptions.get(topic) === owner) this.removeCallback(owner, onMessage);
+    };
   }
 
-  getSubscriptionState(_topic: string): SubscriptionState {
-    throw NOT_IMPLEMENTED();
+  private newSubscription(topic: string, session: ZenohSession): ZenohSubscription {
+    const sub: ZenohSubscription = {
+      topic,
+      label: null,
+      subscriberId: null,
+      token: null,
+      warnedTypes: null,
+      warnedRaw: false,
+      delivery: new TopicDelivery<Uint8Array, ZenohLabel>({
+        topic,
+        throttleMode: this.getThrottleMode,
+        presets: this.presets,
+        // A sample's payload is a view the session never reuses.
+        hold: (payload) => payload,
+        decode: (payload, label) => this.decode(sub, payload, label),
+        onBreakerStateChange: (state) => this.onBreakerState(sub, session, state),
+        logError: (message, err) => this.logger.error(`[ZenohClient] ${message}`, err),
+      }),
+    };
+    return sub;
+  }
+
+  /** Decoded, or the bytes as they came with one warning per topic (ADR 0017's rule). */
+  private decode(
+    sub: ZenohSubscription,
+    payload: Uint8Array,
+    label: ZenohLabel,
+  ): RosMessage['data'] {
+    const result = label.codec?.decode(payload);
+    if (result?.ok) return result.message;
+    if (!sub.warnedRaw) {
+      sub.warnedRaw = true;
+      this.logger.warn(
+        result
+          ? `[ZenohClient] ${sub.topic}: a ${label.schemaName} message did not decode ` +
+              `(${result.detail}); delivering raw bytes.`
+          : `[ZenohClient] ${sub.topic}: no definition of ${label.schemaName} is known; ` +
+              'delivering raw bytes. Supply it in schemaTexts to decode it.',
+      );
+    }
+    return payload;
+  }
+
+  /**
+   * What a breaker state means on Zenoh: a tripped topic undeclares its
+   * subscriber, so the router stops sending it; half open declares it again.
+   */
+  private onBreakerState(
+    sub: ZenohSubscription,
+    session: ZenohSession,
+    state: CircuitBreakerState,
+  ): void {
+    const current = this.session === session && this.subscriptions.get(sub.topic) === sub;
+    if (current && state === 'tripped_auto' && sub.subscriberId !== null) {
+      session.undeclare(sub.subscriberId);
+      sub.subscriberId = null;
+      this.log(`[breaker] ${sub.topic} → tripped_auto (sustained overload)`);
+    } else if (current && state === 'half_open') {
+      sub.delivery.restartLink();
+      const domain = this.graph.domainId();
+      if (domain !== undefined && this.graphViewComplete) {
+        this.refreshSubscription(sub, session, domain);
+      }
+      this.log(`[breaker] ${sub.topic} → half_open (re-subscribed)`);
+    }
+    this.breakerListeners.emit(sub.topic, state);
+  }
+
+  /** Remove one callback; the last one ends the subscription and its declarations. */
+  private removeCallback(sub: ZenohSubscription, onMessage: (msg: RosMessage) => void): void {
+    sub.delivery.remove(onMessage);
+    if (sub.delivery.callbackCount > 0) return;
+    sub.delivery.dispose();
+    this.subscriptions.delete(sub.topic);
+    const session = this.session;
+    if (!session) return;
+    if (sub.subscriberId !== null) session.undeclare(sub.subscriberId);
+    if (sub.token) session.undeclare(sub.token.id);
+  }
+
+  getSubscriptionState(topic: string): SubscriptionState {
+    const sub = this.subscriptions.get(topic);
+    if (!sub) return 'none';
+    // Established: a subscriber is declared and its topic has publishers of
+    // one type. A breaker-paused one stays 'active' (ADR 0004 decision 5).
+    return sub.token !== null && sub.label !== null ? 'active' : 'pending';
   }
 
   publish(
@@ -762,28 +1047,28 @@ export class ZenohClient implements IProtocolClient {
     throw NOT_IMPLEMENTED();
   }
 
-  getBreakerState(_topic: string): CircuitBreakerState {
-    throw NOT_IMPLEMENTED();
+  getBreakerState(topic: string): CircuitBreakerState {
+    return this.subscriptions.get(topic)?.delivery.breakerState() ?? 'closed';
   }
 
-  getBreakerNextRetryAt(_topic: string): number | null {
-    throw NOT_IMPLEMENTED();
+  getBreakerNextRetryAt(topic: string): number | null {
+    return this.subscriptions.get(topic)?.delivery.breakerNextRetryAt() ?? null;
   }
 
-  getSubscriptionStats(_topic: string): SubscriptionStats | null {
-    throw NOT_IMPLEMENTED();
+  getSubscriptionStats(topic: string): SubscriptionStats | null {
+    return this.subscriptions.get(topic)?.delivery.stats() ?? null;
   }
 
-  breakerRetry(_topic: string): void {
-    throw NOT_IMPLEMENTED();
+  breakerRetry(topic: string): void {
+    this.subscriptions.get(topic)?.delivery.breakerRetry();
   }
 
-  breakerDisable(_topic: string): void {
-    throw NOT_IMPLEMENTED();
+  breakerDisable(topic: string): void {
+    this.subscriptions.get(topic)?.delivery.breakerDisable();
   }
 
-  onBreakerStateChange(_topic: string, _cb: (state: CircuitBreakerState) => void): () => void {
-    throw NOT_IMPLEMENTED();
+  onBreakerStateChange(topic: string, cb: (state: CircuitBreakerState) => void): () => void {
+    return this.breakerListeners.add(topic, cb);
   }
 
   async callService(
