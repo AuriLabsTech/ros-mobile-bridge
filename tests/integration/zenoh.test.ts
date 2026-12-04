@@ -13,6 +13,7 @@ import { startLinkRelay, type LinkRelay } from './helpers/linkRelay';
 import { startTlsRelay, type TlsRelay } from './helpers/tlsRelay';
 import { waitFor } from './helpers/wait';
 import { ZENOH_PROTOCOL_VERSION, zenohInitAckAttempt } from './helpers/readiness';
+import { openLiveSession } from './helpers/zenohLive';
 
 /**
  * Native Zenoh against the fixture's own `rmw_zenohd`, over the router's
@@ -289,5 +290,99 @@ describe.runIf(RMW === 'rmw_zenoh_cpp')('ZenohClient graph against rmw_zenohd', 
       15_000,
       'the publisher side empty',
     );
+  }, 40_000);
+});
+
+/**
+ * The latency probe (ADR 0015 decision 5) measures the link only if the
+ * router answers it alone (ADR 0016). Every ROS process in the container but
+ * the router is frozen with SIGSTOP for a few seconds, under the 10 s Zenoh
+ * lease so their sessions survive. A query only a node can answer is the
+ * control: it must not finish while they are frozen, or the freeze missed
+ * the node and the probe's result would prove nothing.
+ */
+describe.runIf(RMW === 'rmw_zenoh_cpp')('ZenohClient latency probe against rmw_zenohd', () => {
+  /**
+   * Every ROS process the entrypoint starts, and the CLI daemon; never
+   * rmw_zenohd. Each name's first letter sits in a class (`[r]osbridge`), so
+   * the pattern never matches the command line of the shell running pgrep,
+   * nor of the commands that shell forks.
+   */
+  const ROBOT_PROCESSES = [
+    'rosbridge',
+    'rosapi',
+    'foxglove',
+    'fixture_nodes',
+    'sdk_server',
+    'ros2 topic',
+    'ros2 launch',
+    '_ros2_daemon',
+  ]
+    .map((name) => `[${name[0]}]${name.slice(1)}`)
+    .join('|');
+  const EMPTY_SERVICE_KEY = '17/fixture/empty/std_srvs::srv::dds_::Empty_/*';
+  const EMPTY_REQUEST_CDR = new Uint8Array([0x00, 0x01, 0x00, 0x00, 0x00]);
+  /** The 33-byte attachment rmw_zenoh expects on a request: seq, time in ns, GID. */
+  const attachment = (seq: number): Uint8Array => {
+    const a = new Uint8Array(33);
+    const dv = new DataView(a.buffer);
+    dv.setBigInt64(0, BigInt(seq), true);
+    dv.setBigInt64(8, BigInt(Date.now()) * 1_000_000n, true);
+    a[16] = 16;
+    for (let i = 0; i < 16; i++) a[17 + i] = 0xa0 + i;
+    return a;
+  };
+
+  it('gets its answer from the router while every robot process is frozen', async () => {
+    const samples: number[] = [];
+    const client = new ZenohClient({ latencyProbeMs: 1_000, onLatency: (ms) => samples.push(ms) });
+    const live = await openLiveSession(inject('zenohUrl')!);
+    /** Ask `/fixture/empty`; the returned list fills with what came back and when. */
+    const askNode = (seq: number): string[] => {
+      const t0 = Date.now();
+      const events: string[] = [];
+      live.session.query(
+        EMPTY_SERVICE_KEY,
+        { payload: EMPTY_REQUEST_CDR, attachment: attachment(seq), target: 'best-matching' },
+        {
+          onReply: () => events.push(`reply +${Date.now() - t0}ms`),
+          onError: () => events.push(`error +${Date.now() - t0}ms`),
+          onFinal: () => events.push(`final +${Date.now() - t0}ms`),
+          onSessionEnd: () => {},
+        },
+      );
+      return events;
+    };
+    try {
+      await client.connect(inject('zenohUrl')!);
+      await waitFor(() => samples.length >= 1, 10_000, 'a latency sample with the nodes running');
+      // The control reaches the node while it runs: a reply, then the final.
+      const running = askNode(1);
+      await waitFor(() => running.length >= 2, 5_000, 'the running node answering the control');
+      expect(running[0]).toMatch(/^reply/);
+
+      await execInBridge(': > /tmp/frozen');
+      // Thaw in `finally` from before the STOP: any failure after it must
+      // leave no process frozen for the tests that follow.
+      try {
+        const frozen = await execInBridge(
+          `pgrep -f -- '${ROBOT_PROCESSES}' > /tmp/frozen; xargs -r kill -STOP < /tmp/frozen; wc -l < /tmp/frozen`,
+        );
+        expect(Number(frozen.trim())).toBeGreaterThan(3);
+        const before = samples.length;
+        const control = askNode(2);
+        await new Promise((r) => setTimeout(r, 3_500));
+        const states = await execInBridge('ps -o pid,stat,args -p $(paste -sd, /tmp/frozen)');
+        expect(control, `a query a frozen node must answer finished; frozen:\n${states}`).toEqual(
+          [],
+        );
+        expect(samples.length - before).toBeGreaterThanOrEqual(2);
+      } finally {
+        await execInBridge('xargs -r kill -CONT < /tmp/frozen');
+      }
+    } finally {
+      await client.disconnect();
+      await live.shutdown();
+    }
   }, 40_000);
 });

@@ -85,6 +85,20 @@ function detachSocket(ws: WebSocket): void {
 /** How long one connect attempt may take, socket open to session open. */
 const CONNECTION_TIMEOUT_MS = 10_000;
 
+/** `latencyProbeMs` when the consumer gives none (ADR 0015 decision 5). */
+const DEFAULT_LATENCY_PROBE_MS = 30_000;
+/** How long a latency probe waits for its D_FINAL before the probe latches off. */
+const LATENCY_PROBE_TIMEOUT_MS = 5_000;
+
+/**
+ * The latency probe's key: this session's own liveliness tokens on any
+ * domain. The router answers it from its own token table, and the answer is
+ * at most this client's node token, whatever the robot runs.
+ */
+function latencyProbeKey(zid: string): string {
+  return `@ros2_lv/*/${zid}/**`;
+}
+
 /** The error a session end reports when it ends a connect attempt. */
 function sessionEndError(cause: SessionEnd): Error {
   switch (cause.kind) {
@@ -114,6 +128,15 @@ export class ZenohClient implements IProtocolClient {
   private readonly reconnect: ReconnectCycle;
   /** `getTopicEndpoints` may answer from the graph (ADR 0025 decision 8). */
   private readonly readTopicEndpoints: boolean;
+  private readonly onLatency: ((rttMs: number) => void) | undefined;
+  private readonly latencyProbeMs: number;
+  private latencyProbeTimer: ReturnType<typeof setInterval> | null = null;
+  /** The probe waiting for its D_FINAL on the current session, if any. */
+  private latencyProbe: {
+    interestId: number;
+    startedAt: number;
+    timer: ReturnType<typeof setTimeout>;
+  } | null = null;
 
   private ws: WebSocket | null = null;
   /** The session on the current link; a link's callbacks act only while theirs is current. */
@@ -184,6 +207,8 @@ export class ZenohClient implements IProtocolClient {
     });
     this.logger = safeLogger(options?.logger);
     this.readTopicEndpoints = options?.readTopicEndpoints ?? false;
+    this.onLatency = options?.onLatency;
+    this.latencyProbeMs = options?.latencyProbeMs ?? DEFAULT_LATENCY_PROBE_MS;
   }
 
   get isConnected(): boolean {
@@ -420,6 +445,7 @@ export class ZenohClient implements IProtocolClient {
           this.log(`Zenoh session open (router lease ${info.routerLeaseMs}ms).`);
           if (this.session !== session) return;
           this.graphInterest = session.interest(GRAPH_KEY, 'current-future');
+          this.startLatencyProbe(session);
         },
         onClosed: (cause) => {
           if (this.session !== session) return;
@@ -441,7 +467,12 @@ export class ZenohClient implements IProtocolClient {
           this.graphChanged(session);
         },
         onDeclareFinal: (interestId) => {
-          if (this.session !== session || interestId !== this.graphInterest) return;
+          if (this.session !== session) return;
+          if (interestId === this.latencyProbe?.interestId) {
+            this.finishLatencyProbe();
+            return;
+          }
+          if (interestId !== this.graphInterest) return;
           this.graphViewComplete = true;
           this.graph.snapshotDone();
           this.graphChanged(session);
@@ -579,6 +610,9 @@ export class ZenohClient implements IProtocolClient {
       abandonSocket(this.ws);
       this.ws = null;
     }
+    // A probe cut short by the link's end says nothing about the router, so
+    // it neither reports nor latches off.
+    this.stopLatencyProbe();
     this.graphInterest = null;
     this.graphViewComplete = false;
     this.nodeDeclared = false;
@@ -586,6 +620,67 @@ export class ZenohClient implements IProtocolClient {
     // status has left 'connected': a listener that connect()s here would be
     // told the dying link is up, and a status listener reads lists and state
     // that agree.
+  }
+
+  // ── Latency probe ───────────────────────────────────────────────────────
+
+  /**
+   * Measure the round trip on an otherwise idle session (ADR 0015 decision
+   * 5): every `latencyProbeMs`, a `current` interest on this session's own
+   * liveliness tokens, timed to the router's D_FINAL for it. The router
+   * answers from its own token table, so no robot process does any work and
+   * the number measures the link (ADR 0016); the answer is at most this
+   * client's node token. A tick while a probe waits sends nothing.
+   *
+   * No D_FINAL within 5 s latches the probe off for the rest of the
+   * connection with one log line, as on rosbridge: a router that does not
+   * answer this (an access-control rule denies silently) will not answer the
+   * next one either.
+   */
+  private startLatencyProbe(session: ZenohSession): void {
+    this.stopLatencyProbe();
+    if (this.latencyProbeMs === 0) return;
+    this.latencyProbeTimer = setInterval(() => {
+      if (this.session !== session || this.latencyProbe) return;
+      const interestId = session.interest(latencyProbeKey(this.sessionZid), 'current');
+      this.latencyProbe = {
+        interestId,
+        startedAt: Date.now(),
+        timer: setTimeout(() => {
+          this.latencyProbe = null;
+          this.log(
+            `Latency probe got no answer from the router within ${LATENCY_PROBE_TIMEOUT_MS}ms; ` +
+              'probe disabled for this connection.',
+          );
+          this.stopLatencyProbe();
+        }, LATENCY_PROBE_TIMEOUT_MS),
+      };
+    }, this.latencyProbeMs);
+  }
+
+  /** The waiting probe's D_FINAL arrived: report the round trip. */
+  private finishLatencyProbe(): void {
+    const probe = this.latencyProbe;
+    if (!probe) return;
+    clearTimeout(probe.timer);
+    this.latencyProbe = null;
+    if (!this.onLatency) return;
+    try {
+      this.onLatency(Date.now() - probe.startedAt);
+    } catch {
+      // metrics must never affect protocol operation
+    }
+  }
+
+  private stopLatencyProbe(): void {
+    if (this.latencyProbeTimer) {
+      clearInterval(this.latencyProbeTimer);
+      this.latencyProbeTimer = null;
+    }
+    if (this.latencyProbe) {
+      clearTimeout(this.latencyProbe.timer);
+      this.latencyProbe = null;
+    }
   }
 
   private clearConnectionTimeout(): void {
