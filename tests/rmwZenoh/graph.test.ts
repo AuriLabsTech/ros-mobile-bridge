@@ -230,3 +230,75 @@ describe('RosGraph: the lists', () => {
     expect(g.topics()).toEqual([]);
   });
 });
+
+describe('RosGraph: topic endpoints (ADR 0025 decision 8)', () => {
+  const sensor = node(3, 'a1', 'sensor');
+  const listener = node(3, 'a2', 'listener');
+  const relay: NodeInfo = { ...node(3, 'a3', 'relay'), namespace: '/robot1/arm' };
+
+  function robot(): RosGraph {
+    const { g } = graph();
+    for (const t of [
+      nodeToken(sensor),
+      endpoint(sensor, 'publisher', '/sensor_out'),
+      nodeToken(listener),
+      endpoint(listener, 'subscriber', '/cmd_in'),
+      nodeToken(relay),
+      endpoint(relay, 'publisher', '/both', undefined, '1'),
+      endpoint(relay, 'subscriber', '/both', undefined, '2'),
+      // A second subscription of the same node on the same topic: one name.
+      endpoint(relay, 'subscriber', '/both', undefined, '3'),
+      endpoint(listener, 'subscriber', '/both'),
+      // Services are not topics.
+      endpoint(sensor, 'service-server', '/sensor_out'),
+      endpoint(sensor, 'service-client', '/cmd_in'),
+    ])
+      g.declare(t);
+    g.snapshotDone();
+    return g;
+  }
+
+  it('lists every topic with a publisher or subscriber, sorted, with fully qualified node names', () => {
+    expect(robot().endpoints(null)).toEqual([
+      {
+        topic: '/both',
+        publishers: ['/robot1/arm/relay'],
+        subscribers: ['/listener', '/robot1/arm/relay'],
+      },
+      { topic: '/cmd_in', publishers: [], subscribers: ['/listener'] },
+      { topic: '/sensor_out', publishers: ['/sensor'], subscribers: [] },
+    ]);
+  });
+
+  it('answers the named topics in the order given, a topic nobody is on with empty sides', () => {
+    expect(robot().endpoints(['/sensor_out', '/nowhere'])).toEqual([
+      { topic: '/sensor_out', publishers: ['/sensor'], subscribers: [] },
+      { topic: '/nowhere', publishers: [], subscribers: [] },
+    ]);
+  });
+
+  it('is not known before the first full view, and while no domain is in use', () => {
+    const { g } = graph();
+    for (const t of talker(3)) g.declare(t);
+    expect(g.endpoints(null)).toBeNull();
+    for (const t of talker(4, '/other', 'bb')) g.declare(t);
+    g.snapshotDone();
+    expect(g.domainId()).toBeUndefined();
+    expect(g.endpoints(['/chatter'])).toBeNull();
+  });
+
+  it('reads only the domain in use, and leaves this client out', () => {
+    const { g } = graph(3);
+    const own = node(3, OWN_ZID, 'ros_mobile_bridge_aa000000');
+    for (const t of [
+      ...talker(3),
+      ...talker(4, '/chatter', 'bb'),
+      endpoint(own, 'subscriber', '/chatter'),
+    ])
+      g.declare(t);
+    g.snapshotDone();
+    expect(g.endpoints(null)).toEqual([
+      { topic: '/chatter', publishers: ['/talker'], subscribers: [] },
+    ]);
+  });
+});

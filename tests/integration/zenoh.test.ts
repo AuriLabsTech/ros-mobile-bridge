@@ -155,8 +155,9 @@ describe.runIf(RMW === 'rmw_zenoh_cpp')('ZenohClient graph against rmw_zenohd', 
   const clients: ZenohClient[] = [];
   const warnings: string[] = [];
 
-  function makeClient(): ZenohClient {
+  function makeClient(options?: { readTopicEndpoints?: boolean }): ZenohClient {
     const client = new ZenohClient({
+      ...options,
       logger: {
         log: () => {},
         warn: (...args: unknown[]) => warnings.push(args.map(String).join(' ')),
@@ -167,8 +168,10 @@ describe.runIf(RMW === 'rmw_zenoh_cpp')('ZenohClient graph against rmw_zenohd', 
     return client;
   }
 
-  async function connectedWithLists(): Promise<ZenohClient> {
-    const client = makeClient();
+  async function connectedWithLists(options?: {
+    readTopicEndpoints?: boolean;
+  }): Promise<ZenohClient> {
+    const client = makeClient(options);
     await client.connect(inject('zenohUrl')!);
     await waitFor(
       () => client.getDiscoveryState().topics.state === 'available',
@@ -239,4 +242,52 @@ describe.runIf(RMW === 'rmw_zenoh_cpp')('ZenohClient graph against rmw_zenohd', 
     expect(topics.some((t) => t.topic === '/chatter')).toBe(true);
     expect(warnings.filter((w) => /domain 3/.test(w))).toHaveLength(1);
   }, 30_000);
+
+  it('reports who publishes and who subscribes from the tokens (ADR 0025 decision 8)', async () => {
+    const client = await connectedWithLists({ readTopicEndpoints: true });
+    // Zenoh lists the bridges like any node, and a bridge's subscription from
+    // an earlier test file can outlive that test by a moment: wait for the
+    // answer to settle, then check it.
+    const ask = () =>
+      client.getTopicEndpoints([
+        '/endpoints/sensor_out',
+        '/endpoints/cmd_in',
+        '/endpoints/both',
+        '/endpoints/nowhere',
+      ]);
+    const expected = [
+      { topic: '/endpoints/sensor_out', publishers: ['/endpoints_sensor'], subscribers: [] },
+      { topic: '/endpoints/cmd_in', publishers: [], subscribers: ['/endpoints_listener'] },
+      {
+        topic: '/endpoints/both',
+        publishers: ['/endpoints_relay'],
+        subscribers: ['/endpoints_relay'],
+      },
+      { topic: '/endpoints/nowhere', publishers: [], subscribers: [] },
+    ];
+    let answer = await ask();
+    await waitFor(
+      async () => {
+        answer = await ask();
+        return JSON.stringify(answer) === JSON.stringify(expected);
+      },
+      10_000,
+      'the endpoint topics in the answer',
+    ).catch(() => {}); // the assertion below shows the difference
+    expect(answer).toEqual(expected);
+  }, 30_000);
+
+  it('drops a publisher from its topic when it stops, leaving the side empty', async () => {
+    const client = await connectedWithLists({ readTopicEndpoints: true });
+    const publishers = async () =>
+      (await client.getTopicEndpoints(['/zenoh_graph_side']))[0]?.publishers;
+    await startPublisher('/zenoh_graph_side', 'std_msgs/msg/String', '{data: x}', 2);
+    await waitFor(async () => ((await publishers())?.length ?? 0) > 0, 15_000, 'the publisher');
+    await stopPublisher('/zenoh_graph_side');
+    await waitFor(
+      async () => (await publishers())?.length === 0,
+      15_000,
+      'the publisher side empty',
+    );
+  }, 40_000);
 });

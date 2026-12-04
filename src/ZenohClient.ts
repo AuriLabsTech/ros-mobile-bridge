@@ -59,6 +59,7 @@ import { ReconnectCycle } from './ReconnectCycle';
 import { RosGraph } from './rmwZenoh/graph';
 import { nodeToken } from './rmwZenoh/keyexpr';
 import { safeLogger } from './safeLogger';
+import { distinctTopics, notKnown } from './topicEndpoints';
 import { withSource } from './topicSource';
 import { CLIENT_LEASE_MS, ZenohSession, type SessionEnd } from './zenoh/session';
 
@@ -110,6 +111,8 @@ function sessionEndError(cause: SessionEnd): Error {
 export class ZenohClient implements IProtocolClient {
   private readonly logger: ProtocolLogger;
   private readonly reconnect: ReconnectCycle;
+  /** `getTopicEndpoints` may answer from the graph (ADR 0025 decision 8). */
+  private readonly readTopicEndpoints: boolean;
 
   private ws: WebSocket | null = null;
   /** The session on the current link; a link's callbacks act only while theirs is current. */
@@ -179,6 +182,7 @@ export class ZenohClient implements IProtocolClient {
       maxDelayMs: options?.reconnect?.maxDelayMs,
     });
     this.logger = safeLogger(options?.logger);
+    this.readTopicEndpoints = options?.readTopicEndpoints ?? false;
   }
 
   get isConnected(): boolean {
@@ -612,13 +616,19 @@ export class ZenohClient implements IProtocolClient {
   }
 
   /**
-   * Planned (ADR 0025 decision 8): behind `readTopicEndpoints`, one
-   * `liveliness().get('@ros2_lv/**')` read; publishers from `MP` tokens,
-   * subscribers from `MS`, this client's own entities left out, and a failed
-   * read answers not known.
+   * ADR 0025 decision 8, answered from the standing graph interest rather
+   * than a read per call: the interest already holds every `MP` and `MS`
+   * token the router knows, so a second read would ask the router for the
+   * same tokens. No lookup runs, so there is nothing to queue. This client's
+   * own entities are never in the graph. Not known with `readTopicEndpoints`
+   * off, before the first full view, and while no domain is in use.
    */
-  async getTopicEndpoints(_topics?: readonly string[]): Promise<TopicEndpoints[]> {
-    throw NOT_IMPLEMENTED();
+  async getTopicEndpoints(topics?: readonly string[]): Promise<TopicEndpoints[]> {
+    if (this.status !== 'connected') throw new Error('Not connected');
+    const named = topics ? distinctTopics(topics) : null;
+    const answer = this.readTopicEndpoints ? this.graph.endpoints(named) : null;
+    // One entry per topic name: the topic list has one per name and type.
+    return answer ?? notKnown(named ?? distinctTopics(this.graph.topics().map((t) => t.topic)));
   }
 
   subscribe(

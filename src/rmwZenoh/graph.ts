@@ -16,7 +16,7 @@
  * warning. This client's own tokens never count.
  */
 
-import type { ServiceInfo, TopicInfo } from '../types';
+import type { ServiceInfo, TopicEndpoints, TopicInfo } from '../types';
 import { parseLivelinessToken, type GraphEntity } from './keyexpr';
 
 export interface RosGraphOptions {
@@ -119,6 +119,35 @@ export class RosGraph {
     return sorted(out, (s) => `${s.name}\0${s.type}`);
   }
 
+  /**
+   * Who publishes and who subscribes to each topic on the domain in use (ADR
+   * 0025 decision 8): publishers from `MP` tokens, subscribers from `MS`, each
+   * side the fully qualified names of its nodes (`/ns/node`), once each,
+   * sorted. With `named`, one entry per name in the order given; without, one
+   * per topic in the graph, sorted. `null` (not known) until the first full
+   * view is in and while no domain is in use: the client cannot tell which
+   * nodes are the robot's.
+   */
+  endpoints(named: readonly string[] | null): TopicEndpoints[] | null {
+    if (this.domainId() === undefined || !this.snapshotComplete) return null;
+    const publishers = new Map<string, Set<string>>();
+    const subscribers = new Map<string, Set<string>>();
+    for (const e of this.inDomain()) {
+      if (e.kind !== 'publisher' && e.kind !== 'subscriber') continue;
+      const side = e.kind === 'publisher' ? publishers : subscribers;
+      let nodes = side.get(e.name);
+      if (!nodes) side.set(e.name, (nodes = new Set()));
+      nodes.add(qualifiedNodeName(e.node.namespace, e.node.name));
+    }
+    const order = named ?? [...new Set([...publishers.keys(), ...subscribers.keys()])].sort();
+    const names = (nodes: Set<string> | undefined): string[] => [...(nodes ?? [])].sort();
+    return order.map((topic) => ({
+      topic,
+      publishers: names(publishers.get(topic)),
+      subscribers: names(subscribers.get(topic)),
+    }));
+  }
+
   /** Nothing until the first full view is in: a list from part of one would look complete. */
   private *inDomain(): Iterable<GraphEntity> {
     const domain = this.domainId();
@@ -151,6 +180,11 @@ export class RosGraph {
         `stays on domain ${inUse}.`,
     );
   }
+}
+
+/** `/ns/node`, or `/node` in the root namespace. */
+function qualifiedNodeName(namespace: string, name: string): string {
+  return namespace === '/' ? `/${name}` : `${namespace}/${name}`;
 }
 
 function list(domains: Set<number>): string {

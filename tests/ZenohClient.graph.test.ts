@@ -323,3 +323,54 @@ describe('the domain (ADR 0030 decision 13)', () => {
     expect((await client.getAvailableTopics()).map((t) => t.topic)).toEqual(['/chatter']);
   });
 });
+
+describe('topic endpoints (ADR 0025 decision 8)', () => {
+  const listener = (domain: number) =>
+    endpoint(node(domain, 'ee'), 'subscriber', '/chatter', 'std_msgs::msg::dds_::String_');
+
+  it('answers from the graph with readTopicEndpoints on', async () => {
+    const client = new ZenohClient({ readTopicEndpoints: true });
+    const router = await connected(client);
+    router.snapshot(chatter(3), listener(3), addTwoInts(3));
+    expect(await client.getTopicEndpoints()).toEqual([
+      { topic: '/chatter', publishers: ['/talker'], subscribers: ['/talker'] },
+    ]);
+    expect(await client.getTopicEndpoints(['/nowhere', '/chatter', '/nowhere'])).toEqual([
+      { topic: '/nowhere', publishers: [], subscribers: [] },
+      { topic: '/chatter', publishers: ['/talker'], subscribers: ['/talker'] },
+    ]);
+  });
+
+  it('answers not known for every topic with readTopicEndpoints off', async () => {
+    const client = new ZenohClient();
+    const router = await connected(client);
+    // The same topic under a second type: still one entry.
+    const typed = endpoint(node(3, 'ff'), 'publisher', '/chatter', 'std_msgs::msg::dds_::Bool_');
+    router.snapshot(chatter(3), listener(3), typed);
+    expect(await client.getTopicEndpoints()).toEqual([
+      { topic: '/chatter', publishers: null, subscribers: null },
+    ]);
+    expect(await client.getTopicEndpoints(['/x'])).toEqual([
+      { topic: '/x', publishers: null, subscribers: null },
+    ]);
+  });
+
+  it('answers not known before the first full view is in', async () => {
+    const client = new ZenohClient({ readTopicEndpoints: true });
+    const router = await connected(client);
+    router.declare(5, chatter(3));
+    expect(await client.getTopicEndpoints(['/chatter'])).toEqual([
+      { topic: '/chatter', publishers: null, subscribers: null },
+    ]);
+    expect(await client.getTopicEndpoints()).toEqual([]);
+  });
+
+  it('rejects with "Not connected" before connect and after a drop', async () => {
+    const client = new ZenohClient({ readTopicEndpoints: true });
+    await expect(client.getTopicEndpoints()).rejects.toThrow('Not connected');
+    const router = await connected(client);
+    router.snapshot(chatter(3));
+    router.ws.simulateClose(1006);
+    await expect(client.getTopicEndpoints(['/chatter'])).rejects.toThrow('Not connected');
+  });
+});
