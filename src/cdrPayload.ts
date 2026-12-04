@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Benjamín Arratia
+
 /**
  * The one place this library turns ROS 2 CDR payloads into messages and back.
  *

@@ -43,6 +43,16 @@ export interface LinkRelay {
    * client sends nothing more; the caller's test timeout bounds that.
    */
   injectUpstream(bytes: Uint8Array): Promise<void>;
+  /**
+   * Cuts the next `count` connections the relay accepts. `'accept'` closes the
+   * client's TCP connection as soon as it is accepted, before the WebSocket
+   * upgrade: the attempt fails without the socket ever opening. `'upgrade'`
+   * passes the bridge's upgrade response and nothing after it, then closes
+   * both ends: the socket opens and closes before the bridge's first frame,
+   * as when a bridge restarts mid-handshake. Connections after those are
+   * relayed as usual.
+   */
+  cutNext(count: number, at: 'accept' | 'upgrade'): void;
   /** Destroys every connection and stops listening. */
   close(): Promise<void>;
 }
@@ -64,9 +74,17 @@ export async function startLinkRelay(targetUrl: string): Promise<LinkRelay> {
   }
   const pairs = new Set<Pair>();
   let accepted = 0;
+  let cut: { count: number; at: 'accept' | 'upgrade' } = { count: 0, at: 'accept' };
 
   const server = net.createServer((client) => {
     accepted++;
+    const cutAt = cut.count > 0 ? cut.at : null;
+    if (cutAt !== null) cut = { ...cut, count: cut.count - 1 };
+    if (cutAt === 'accept') {
+      client.on('error', () => {});
+      client.destroy();
+      return;
+    }
     const upstream = net.connect(targetPort, target.hostname);
     const pair: Pair = { client, upstream, frozen: false, upstreamFrozen: false, inject: null };
     pairs.add(pair);
@@ -88,7 +106,17 @@ export async function startLinkRelay(targetUrl: string): Promise<LinkRelay> {
         upstream.write(inject.bytes, () => inject.done());
       }
     });
+    let head = '';
     upstream.on('data', (chunk) => {
+      if (cutAt === 'upgrade') {
+        // Pass the upgrade response up to its blank line, then close both ends.
+        if (client.writableEnded) return;
+        head += chunk.toString('latin1');
+        const endOfHead = head.indexOf('\r\n\r\n');
+        if (endOfHead === -1) return;
+        client.end(Buffer.from(head.slice(0, endOfHead + 4), 'latin1'), end);
+        return;
+      }
       if (!pair.frozen) client.write(chunk);
     });
   });
@@ -130,6 +158,9 @@ export async function startLinkRelay(targetUrl: string): Promise<LinkRelay> {
             }),
         ),
       ).then(() => undefined);
+    },
+    cutNext(count, at) {
+      cut = { count, at };
     },
     close() {
       drop();
