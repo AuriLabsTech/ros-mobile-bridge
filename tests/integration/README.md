@@ -42,7 +42,9 @@ fails when a distro in the lock is missing from either list.
 `npm run test:integration:matrix` runs the same combinations locally, one
 after another, and prints one result line for each. Each takes about two
 minutes once its image is built, so the whole matrix takes about 22 minutes:
-start it in the background.
+start it in the background. Stopping it (Ctrl-C, or SIGTERM to the script or
+its process group) stops the combination in progress and takes its fixture
+down; with `RMB_INTEGRATION_KEEP=1` that fixture stays up.
 
 To compare a commit and its parent in CI, re-run one, wait for it, then the
 other: two re-runs on `main` at once cancel each other (the workflow's
@@ -119,6 +121,10 @@ its strings hold no hostname, user name or local path.
   copied from a capture on a default robot (domain 0) has to change that
   segment. Do not move the fixture to domain 0: a
   non-zero domain is what shows a client builds its keys from the right one.
+- `ros2 topic echo <topic> <type>`, started while a publisher of another type
+  is already on the topic, printed nothing in the fixture, through either
+  bridge (Jazzy on Fast DDS, one run each; cause not known). An empty echo in
+  that setup does not show that the client sent nothing.
 - `helpers/fixture.ts`: compose control, in-container publishers, the ujson
   presence assert.
 - `helpers/readiness.ts`: protocol-level readiness. TCP-accept is not
@@ -132,7 +138,10 @@ its strings hold no hostname, user name or local path.
   test can drop one client's link while the bridge keeps running. `drop()` is
   a prompt TCP close (the client reads 1006); `freeze()` keeps the socket open
   and withholds the bridge's bytes for good, so a frozen link is only fit to
-  be dropped. Neither loses packets the way a weak radio does.
+  be dropped. Neither loses packets the way a weak radio does. `cutNext()`
+  fails the next connections on purpose: at accept, before the WebSocket
+  opens, or right after the bridge's upgrade response, so the socket opens
+  and closes before the bridge's first frame.
 - `globalSetup.ts`: boots the fixture once per run and injects the resolved
   URLs into the tests (`zenohUrl` only under Zenoh). It prints what the run
   tested: the Ubuntu release, the bridge packages and, under Zenoh, the
