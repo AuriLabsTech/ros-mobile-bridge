@@ -97,6 +97,25 @@ export class ControlOutbox<E> {
     }
   }
 
+  /**
+   * Send the pending entry for one destination now, ahead of its tick.
+   *
+   * For the moment before a destination is torn down (an unadvertise, a
+   * re-advertise under a new type: ADR 0039 decision 3). The teardown frame is
+   * written at once, so an entry left for the next tick would reach the wire
+   * after it, on a destination that no longer exists, and a stop published
+   * just before the teardown would be lost. Other destinations keep their
+   * tick. With the socket not open the entry is dropped unsent, as in
+   * {@link ControlOutbox.flush}.
+   */
+  sendNow(key: unknown): void {
+    const index = this.entries.findIndex((e) => this.options.keyOf(e) === key);
+    if (index < 0) return;
+    const [entry] = this.entries.splice(index, 1);
+    if (entry === undefined || !this.options.isOpen()) return;
+    this.options.send(entry);
+  }
+
   private scheduleFlush(): void {
     if (this.flushScheduled) return;
     this.flushScheduled = true;

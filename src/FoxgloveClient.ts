@@ -110,7 +110,7 @@ import {
   recordBytes,
   setTrackerToDeepest,
 } from './SubscriptionBandwidth';
-import { sameTypeName } from './schemaName';
+import { matchesSchema, sameTypeName } from './schemaName';
 import { rootDefinition, schemaToTemplate } from './schemaToTemplate';
 import { goalDefinition, toSchemaDefinition, withKind } from './schemaDefinition';
 import { jsonSchemaToTemplate } from './jsonSchemaToTemplate';
@@ -928,9 +928,10 @@ export class FoxgloveClient implements IProtocolClient {
   // Keyed by channelId for the same reason as the set above.
   private undecodableEncodingWarned = new Set<number>();
 
-  // Publish state — maps topic → client-advertised channelId.
+  // Publish state: topic → the client channel advertised for it and the type
+  // it was advertised under (ADR 0039: a new type gets a new channel).
   private nextClientChannelId = 1;
-  private advertisedTopics = new Map<string, number>();
+  private advertisedTopics = new Map<string, { channelId: number; schemaName: string }>();
 
   // Topics whose first publish is still held (see publish()), keyed by
   // client channel id. Later publishes on a held topic wait in `queued`, in
@@ -940,6 +941,8 @@ export class FoxgloveClient implements IProtocolClient {
     number,
     {
       timer: ReturnType<typeof setTimeout>;
+      /** The held first message itself. */
+      firstData: Record<string, unknown>;
       queued: Array<{ data: Record<string, unknown>; options: PublishOptions | undefined }>;
       released: Promise<void>;
       settle: () => void;
@@ -1734,23 +1737,9 @@ export class FoxgloveClient implements IProtocolClient {
     // not 150 ms old on arrival (ADR 0037, 2026-12-02 amendment).
     this.robotClock.check(data);
 
-    let clientChannelId = this.advertisedTopics.get(topic);
+    let clientChannelId = this.channelOrRetireOtherType(topic, schemaName);
     if (clientChannelId === undefined) {
-      clientChannelId = this.nextClientChannelId++;
-      this.advertisedTopics.set(topic, clientChannelId);
-
-      this.sendJson({
-        op: 'advertise',
-        channels: [
-          {
-            id: clientChannelId,
-            topic,
-            encoding: 'json',
-            schemaName,
-          },
-        ],
-      });
-      this.markTouched(`pub:${topic}`);
+      clientChannelId = this.advertiseChannel(topic, schemaName);
 
       // Delay first message so the bridge has time to create the ROS
       // publisher. Without this, the message arrives before the publisher
@@ -1795,33 +1784,40 @@ export class FoxgloveClient implements IProtocolClient {
     const released = new Promise<void>((resolve) => {
       settle = resolve;
     });
-    // A send that throws here has no caller to reach, so it is logged, and it
-    // must neither keep the publishes queued behind it from going out nor
-    // leave `released` unsettled, which would hang a waiting disconnect().
-    const sendLogged = (send: () => void): void => {
-      try {
-        send();
-      } catch (err) {
-        this.logger.error(
-          `[FoxgloveClient] A held publish on "${topic}" could not be sent: ` +
-            (err instanceof Error ? err.message : String(err)),
-        );
-      }
-    };
     const timer = setTimeout(() => {
       const held = this.heldTopics.get(channelId);
       if (!held) return;
       this.heldTopics.delete(channelId);
       try {
-        sendLogged(() => this.sendBinaryMessage(channelId, data));
+        this.sendHeldLogged(topic, () => this.sendBinaryMessage(channelId, data));
         for (const next of held.queued) {
-          sendLogged(() => this.publish(topic, schemaName, next.data, next.options));
+          this.sendHeldLogged(topic, () =>
+            this.publish(topic, schemaName, next.data, next.options),
+          );
         }
       } finally {
         settle();
       }
     }, FIRST_PUBLISH_HOLD_MS);
-    this.heldTopics.set(channelId, { timer, queued: [], released, settle });
+    this.heldTopics.set(channelId, { timer, firstData: data, queued: [], released, settle });
+  }
+
+  /**
+   * Run one send of a held publish. A send that throws here has no caller to
+   * reach (the hold's timer) or must not stop a teardown (unadvertise), so it
+   * is logged, and it neither keeps the publishes queued behind it from going
+   * out nor leaves the hold's `released` unsettled, which would hang a
+   * waiting disconnect().
+   */
+  private sendHeldLogged(topic: string, send: () => void): void {
+    try {
+      send();
+    } catch (err) {
+      this.logger.error(
+        `[FoxgloveClient] A held publish on "${topic}" could not be sent: ` +
+          (err instanceof Error ? err.message : String(err)),
+      );
+    }
   }
 
   /** Drop every hold unsent; the socket they were for is gone. */
@@ -1835,16 +1831,33 @@ export class FoxgloveClient implements IProtocolClient {
 
   ensureAdvertised(topic: string, schemaName: string): void {
     if (!this.ws || this.status !== 'connected') return;
-    if (this.advertisedTopics.has(topic)) return;
+    if (this.channelOrRetireOtherType(topic, schemaName) !== undefined) return;
+    this.advertiseChannel(topic, schemaName);
+  }
 
-    const clientChannelId = this.nextClientChannelId++;
-    this.advertisedTopics.set(topic, clientChannelId);
+  /**
+   * The channel advertised for `topic` under `schemaName`, or `undefined`.
+   * A channel advertised under another type is torn down here (ADR 0039):
+   * the bridge drops a message whose type is not its channel's, with no
+   * error, so the caller advertises a new channel for the new type.
+   */
+  private channelOrRetireOtherType(topic: string, schemaName: string): number | undefined {
+    const current = this.advertisedTopics.get(topic);
+    if (current === undefined) return undefined;
+    if (matchesSchema(current.schemaName, schemaName)) return current.channelId;
+    this.unadvertise(topic);
+    return undefined;
+  }
 
+  /** Advertise a new client channel for `topic` under `schemaName`. */
+  private advertiseChannel(topic: string, schemaName: string): number {
+    const channelId = this.nextClientChannelId++;
+    this.advertisedTopics.set(topic, { channelId, schemaName });
     this.sendJson({
       op: 'advertise',
       channels: [
         {
-          id: clientChannelId,
+          id: channelId,
           topic,
           encoding: 'json',
           schemaName,
@@ -1852,22 +1865,36 @@ export class FoxgloveClient implements IProtocolClient {
       ],
     });
     this.markTouched(`pub:${topic}`);
+    return channelId;
   }
 
   unadvertise(topic: string): void {
-    const clientChannelId = this.advertisedTopics.get(topic);
-    if (clientChannelId === undefined) return;
+    const advertised = this.advertisedTopics.get(topic);
+    if (advertised === undefined) return;
+    const clientChannelId = advertised.channelId;
 
     this.advertisedTopics.delete(topic);
     this.touchedAt.delete(`pub:${topic}`);
 
-    // A held first publish on a released channel has nowhere to go.
+    // What the app already published on this channel goes out before the
+    // teardown frame, which is written at once (ADR 0039 decision 3): a held
+    // first publish and whatever queued behind it, in order, then the
+    // channel's pending control publish. Sent after the teardown, a stop
+    // would land on a released channel and be lost.
     const held = this.heldTopics.get(clientChannelId);
     if (held) {
       clearTimeout(held.timer);
       this.heldTopics.delete(clientChannelId);
-      held.settle();
+      try {
+        this.sendHeldLogged(topic, () => this.sendBinaryMessage(clientChannelId, held.firstData));
+        for (const next of held.queued) {
+          this.sendHeldLogged(topic, () => this.sendBinaryMessage(clientChannelId, next.data));
+        }
+      } finally {
+        held.settle();
+      }
     }
+    this.sendHeldLogged(topic, () => this.controlOutbox.sendNow(clientChannelId));
 
     if (this.ws && this.status === 'connected') {
       this.sendJson({
@@ -4254,7 +4281,7 @@ export class FoxgloveClient implements IProtocolClient {
 
     if (this.ws) {
       if (this.ws.readyState === WebSocket.OPEN && this.advertisedTopics.size > 0) {
-        const channelIds = Array.from(this.advertisedTopics.values());
+        const channelIds = Array.from(this.advertisedTopics.values(), (a) => a.channelId);
         try {
           this.sendJson({ op: 'unadvertise', channelIds });
         } catch {

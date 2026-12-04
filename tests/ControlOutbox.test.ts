@@ -111,4 +111,40 @@ describe('ControlOutbox', () => {
       { topic: '/b', seq: 2 },
     ]);
   });
+
+  describe('sendNow (one destination, ahead of a teardown: ADR 0039 decision 3)', () => {
+    it("sends that destination's pending entry at once and leaves the others for their tick", () => {
+      vi.useFakeTimers();
+      const { box, sent } = outbox();
+      box.enqueue({ topic: '/a', seq: 1 });
+      box.enqueue({ topic: '/b', seq: 1 });
+      box.sendNow('/b');
+      expect(sent).toEqual([{ topic: '/b', seq: 1 }]);
+      expect(box.size).toBe(1);
+      vi.runOnlyPendingTimers();
+      expect(sent).toEqual([
+        { topic: '/b', seq: 1 },
+        { topic: '/a', seq: 1 },
+      ]);
+    });
+
+    it('does nothing when the destination has no pending entry', () => {
+      vi.useFakeTimers();
+      const { box, sent } = outbox();
+      box.enqueue({ topic: '/a', seq: 1 });
+      box.sendNow('/b');
+      expect(sent).toEqual([]);
+      expect(box.size).toBe(1);
+    });
+
+    it('with the socket not open, drops that entry unsent', () => {
+      vi.useFakeTimers();
+      const { box, sent, state } = outbox();
+      box.enqueue({ topic: '/a', seq: 1 });
+      state.open = false;
+      box.sendNow('/a');
+      expect(sent).toEqual([]);
+      expect(box.size).toBe(0);
+    });
+  });
 });

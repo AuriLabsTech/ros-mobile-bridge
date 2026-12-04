@@ -467,7 +467,8 @@ export class RosbridgeClient implements IProtocolClient {
     'every',
   );
 
-  private advertisedTopics = new Set<string>();
+  /** Topics this client advertised, each with the type it advertised (ADR 0039). */
+  private advertisedTopics = new Map<string, string>();
 
   // Control-priority outbox, flushed at the top of every incoming message.
   private readonly controlOutbox = new ControlOutbox<{
@@ -1263,14 +1264,7 @@ export class RosbridgeClient implements IProtocolClient {
       return;
     }
 
-    if (!this.advertisedTopics.has(topic)) {
-      this.send({
-        op: 'advertise',
-        topic,
-        type: schemaName,
-      });
-      this.advertisedTopics.add(topic);
-    }
+    this.advertiseAs(topic, schemaName);
 
     const payload = { op: 'publish' as const, topic, msg: this.robotClock.stamp(data) };
 
@@ -1286,20 +1280,44 @@ export class RosbridgeClient implements IProtocolClient {
 
   ensureAdvertised(topic: string, schemaName: string): void {
     if (!this.ws || this.status !== 'connected') return;
-    if (this.advertisedTopics.has(topic)) return;
+    this.advertiseAs(topic, schemaName);
+  }
+
+  /**
+   * Advertise `topic` under `schemaName` unless it already is (ADR 0039). A
+   * topic advertised under another type is torn down first. The server may
+   * still pick the type already on the ROS graph; the client sends what the
+   * consumer asked and does not mask that.
+   */
+  private advertiseAs(topic: string, schemaName: string): void {
+    const current = this.advertisedTopics.get(topic);
+    if (current !== undefined && matchesSchema(current, schemaName)) return;
+    if (current !== undefined) this.unadvertise(topic);
 
     this.send({
       op: 'advertise',
       topic,
       type: schemaName,
     });
-    this.advertisedTopics.add(topic);
+    this.advertisedTopics.set(topic, schemaName);
   }
 
   unadvertise(topic: string): void {
     if (!this.advertisedTopics.has(topic)) return;
 
     this.advertisedTopics.delete(topic);
+    // The app's last control publish on this topic (a stop, typically) is
+    // still waiting for its tick; sent after the teardown it would be lost.
+    // A send that throws must not stop the teardown below: the client has
+    // already forgotten the advertisement, and the server would keep it.
+    try {
+      this.controlOutbox.sendNow(topic);
+    } catch (err) {
+      this.logger.error(
+        `[RosbridgeClient] A pending publish on "${topic}" could not be sent before unadvertise: ` +
+          (err instanceof Error ? err.message : String(err)),
+      );
+    }
 
     if (this.ws && this.status === 'connected') {
       this.send({
@@ -2646,7 +2664,7 @@ export class RosbridgeClient implements IProtocolClient {
     this.pendingActionGoals.clear();
 
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      for (const topic of this.advertisedTopics) {
+      for (const topic of this.advertisedTopics.keys()) {
         try {
           this.send({ op: 'unadvertise', topic });
         } catch {

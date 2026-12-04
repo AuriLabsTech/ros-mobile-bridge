@@ -1714,6 +1714,15 @@ export interface IProtocolClient {
    * {@link IProtocolClient.ensureAdvertised} ahead of time where the first
    * message must go out at once.
    *
+   * A topic is advertised under the type of its latest `publish` or
+   * `ensureAdvertised`. A call with a different type tears the old
+   * advertisement down and advertises the new type, so a switch such as
+   * `Twist` to `TwistStamped` needs no reconnect. The topic's pending
+   * control-priority publish goes out under the old type first. On
+   * Foxglove WebSocket the first message in the new type is held again; on
+   * rosbridge the server may keep the type already on the ROS graph and
+   * refuse another, which it reports only in its own log.
+   *
    * Fire and forget: nothing confirms delivery. While the client is not
    * connected the call does nothing; the message is dropped, not queued for
    * later. `options.priority` decides how a publish is queued under load (see
@@ -1742,13 +1751,20 @@ export interface IProtocolClient {
    * paying the advertise-then-setTimeout delay. Safety-critical paths
    * (an E-Stop publish when the app goes to the background) need the first
    * publish on a rarely-used channel to land before the socket tears down.
-   * No-op if already advertised.
+   * No-op if already advertised under this type; a different type
+   * re-advertises the topic, as {@link IProtocolClient.publish} does.
    */
   ensureAdvertised(topic: string, schemaName: string): void;
 
   /**
    * Unadvertise a topic the client previously published to. Tells the
-   * bridge to tear down its ROS publisher.
+   * bridge to tear down its ROS publisher. A publish already made on the
+   * topic and still waiting to be sent (a control-priority publish, or a
+   * held first message on Foxglove WebSocket) is sent before the teardown,
+   * so a stop published just before this call is not sent to a topic
+   * already gone. On rosbridge a publisher torn down moments after it was
+   * created may not have reached the robot's subscribers yet, and what it
+   * sent is then lost on the server's side.
    */
   unadvertise(topic: string): void;
 

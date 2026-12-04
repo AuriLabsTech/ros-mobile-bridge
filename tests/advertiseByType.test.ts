@@ -1,0 +1,336 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Benjamín Arratia
+
+/**
+ * A topic is advertised under the type of its latest publish (ADR 0039).
+ *
+ * Before this fix both clients keyed their own advertisements by topic only, so
+ * a publish in a second type went out under the first advertisement. On
+ * Foxglove WebSocket the bridge dropped every such message with no error
+ * (measured on foxglove_bridge 3.6.3). A type change now tears the old
+ * advertisement down and advertises the new type.
+ *
+ * Second rule, same ADR: a control-priority publish waits in the outbox for
+ * the next tick, while a teardown writes its frame at once. Before this fix a
+ * stop published at `priority: 'control'` just before `unadvertise()` reached
+ * the wire after the teardown, on a released channel. The topic's pending
+ * control publish now goes out before any teardown of that topic.
+ */
+
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { FoxgloveClient } from '../src/FoxgloveClient';
+import { RosbridgeClient } from '../src/RosbridgeClient';
+import {
+  installMockWebSocket,
+  withFakeTimers,
+  type MockWebSocket,
+  type MockWebSocketHandle,
+} from './_helpers/mock-websocket';
+
+const TWIST = 'geometry_msgs/msg/Twist';
+const STAMPED = 'geometry_msgs/msg/TwistStamped';
+const HOLD_MS = 150;
+
+const twist = (x: number) => ({ linear: { x, y: 0, z: 0 }, angular: { x: 0, y: 0, z: 0 } });
+const stamped = (x: number) => ({ header: { frame_id: 'base' }, twist: twist(x) });
+
+describe('advertising by type (ADR 0039)', () => {
+  let ws: MockWebSocketHandle;
+  beforeEach(() => {
+    ws = installMockWebSocket();
+  });
+  afterEach(() => ws.restore());
+
+  describe('RosbridgeClient', () => {
+    async function connected(): Promise<{ client: RosbridgeClient; socket: MockWebSocket }> {
+      const client = new RosbridgeClient();
+      const p = client.connect('ws://localhost:9090');
+      const socket = ws.last();
+      socket.simulateOpen();
+      await p;
+      return { client, socket };
+    }
+
+    /** The frames sent for `topic`, as `op` or `op:type` or `op:x`. */
+    function frames(socket: MockWebSocket, topic = '/cmd_vel'): string[] {
+      return socket.sentJson
+        .filter((m) => m.topic === topic)
+        .map((m) => {
+          if (m.op === 'advertise') return `advertise:${m.type as string}`;
+          if (m.op === 'publish') {
+            const msg = m.msg as { linear?: { x: number }; twist?: { linear: { x: number } } };
+            return `publish:${msg.linear?.x ?? msg.twist?.linear.x}`;
+          }
+          return m.op as string;
+        });
+    }
+
+    it('re-advertises under the new type before publishing it', async () => {
+      await withFakeTimers(async () => {
+        const { client, socket } = await connected();
+        client.publish('/cmd_vel', TWIST, twist(1));
+        client.publish('/cmd_vel', STAMPED, stamped(2));
+        expect(frames(socket)).toEqual([
+          `advertise:${TWIST}`,
+          'publish:1',
+          'unadvertise',
+          `advertise:${STAMPED}`,
+          'publish:2',
+        ]);
+      });
+    });
+
+    it('sends no new advertise for the same type, with or without its interface kind', async () => {
+      await withFakeTimers(async () => {
+        const { client, socket } = await connected();
+        client.publish('/cmd_vel', TWIST, twist(1));
+        client.publish('/cmd_vel', 'geometry_msgs/Twist', twist(2));
+        client.ensureAdvertised('/cmd_vel', TWIST);
+        expect(frames(socket)).toEqual([`advertise:${TWIST}`, 'publish:1', 'publish:2']);
+      });
+    });
+
+    it('ensureAdvertised with a new type re-advertises too', async () => {
+      await withFakeTimers(async () => {
+        const { client, socket } = await connected();
+        client.ensureAdvertised('/cmd_vel', TWIST);
+        client.ensureAdvertised('/cmd_vel', STAMPED);
+        expect(frames(socket)).toEqual([
+          `advertise:${TWIST}`,
+          'unadvertise',
+          `advertise:${STAMPED}`,
+        ]);
+      });
+    });
+
+    it('a control-priority stop published before unadvertise() goes out first', async () => {
+      await withFakeTimers(async () => {
+        const { client, socket } = await connected();
+        client.publish('/cmd_vel', TWIST, twist(0.5));
+        client.publish('/cmd_vel', TWIST, twist(0), { priority: 'control' });
+        client.unadvertise('/cmd_vel');
+        await vi.advanceTimersByTimeAsync(50);
+        expect(frames(socket)).toEqual([
+          `advertise:${TWIST}`,
+          'publish:0.5',
+          'publish:0',
+          'unadvertise',
+        ]);
+      });
+    });
+
+    it('a control-priority stop in the old type goes out before the switch, not conflated into it', async () => {
+      await withFakeTimers(async () => {
+        const { client, socket } = await connected();
+        client.publish('/cmd_vel', TWIST, twist(0.5));
+        client.publish('/cmd_vel', TWIST, twist(0), { priority: 'control' });
+        client.publish('/cmd_vel', STAMPED, stamped(0.3), { priority: 'control' });
+        await vi.advanceTimersByTimeAsync(50);
+        expect(frames(socket)).toEqual([
+          `advertise:${TWIST}`,
+          'publish:0.5',
+          'publish:0',
+          'unadvertise',
+          `advertise:${STAMPED}`,
+          'publish:0.3',
+        ]);
+      });
+    });
+
+    it('a pending control publish that cannot be sent does not stop the teardown', async () => {
+      await withFakeTimers(async () => {
+        const { client, socket } = await connected();
+        client.publish('/cmd_vel', TWIST, twist(0.5));
+        // JSON cannot encode a BigInt: the send throws when the entry leaves.
+        client.publish('/cmd_vel', TWIST, { bad: 1n }, { priority: 'control' });
+        expect(() => client.publish('/cmd_vel', STAMPED, stamped(2))).not.toThrow();
+        expect(frames(socket)).toEqual([
+          `advertise:${TWIST}`,
+          'publish:0.5',
+          'unadvertise',
+          `advertise:${STAMPED}`,
+          'publish:2',
+        ]);
+      });
+    });
+
+    it("another topic's pending control publish keeps its tick", async () => {
+      await withFakeTimers(async () => {
+        const { client, socket } = await connected();
+        client.publish('/other', TWIST, twist(9), { priority: 'control' });
+        client.publish('/cmd_vel', TWIST, twist(0), { priority: 'control' });
+        client.unadvertise('/cmd_vel');
+        expect(frames(socket, '/other')).toEqual([`advertise:${TWIST}`]);
+        await vi.advanceTimersByTimeAsync(50);
+        expect(frames(socket, '/other')).toEqual([`advertise:${TWIST}`, 'publish:9']);
+      });
+    });
+  });
+
+  describe('FoxgloveClient', () => {
+    async function connected(): Promise<{ client: FoxgloveClient; socket: MockWebSocket }> {
+      const client = new FoxgloveClient();
+      const p = client.connect('ws://localhost:8765');
+      const socket = ws.last();
+      socket.simulateOpen('foxglove.websocket.v1');
+      socket.simulateMessage(
+        JSON.stringify({ op: 'serverInfo', name: 'm', capabilities: ['clientPublish'] }),
+      );
+      socket.simulateMessage(JSON.stringify({ op: 'advertise', channels: [] }));
+      await p;
+      return { client, socket };
+    }
+
+    /**
+     * Every frame after `from`, in order: `advertise:<id>:<type>`,
+     * `unadvertise:<id>`, or `data:<id>:<linear x>`.
+     */
+    function frames(socket: MockWebSocket, from = 0): string[] {
+      return socket.sentMessages.slice(from).flatMap((m) => {
+        if (typeof m === 'string') {
+          const j = JSON.parse(m) as {
+            op: string;
+            channels?: Array<{ id: number; schemaName: string }>;
+            channelIds?: number[];
+          };
+          if (j.op === 'advertise')
+            return (j.channels ?? []).map((c) => `advertise:${c.id}:${c.schemaName}`);
+          if (j.op === 'unadvertise') return (j.channelIds ?? []).map((id) => `unadvertise:${id}`);
+          return [];
+        }
+        const view = new DataView(m);
+        if (view.getUint8(0) !== 0x01) return [];
+        const id = view.getUint32(1, true);
+        const msg = JSON.parse(new TextDecoder().decode(new Uint8Array(m, 5))) as {
+          linear?: { x: number };
+          twist?: { linear: { x: number } };
+        };
+        return [`data:${id}:${msg.linear?.x ?? msg.twist?.linear.x}`];
+      });
+    }
+
+    it('re-advertises a new channel under the new type, and the new type goes out on it', async () => {
+      await withFakeTimers(async () => {
+        const { client, socket } = await connected();
+        const from = socket.sentMessages.length;
+        client.publish('/cmd_vel', TWIST, twist(1));
+        await vi.advanceTimersByTimeAsync(HOLD_MS + 10);
+        client.publish('/cmd_vel', STAMPED, stamped(2));
+        await vi.advanceTimersByTimeAsync(HOLD_MS + 10);
+        const seen = frames(socket, from);
+        const oldId = Number(seen[0]?.split(':')[1]);
+        const newId = Number(seen[3]?.split(':')[1]);
+        expect(newId).not.toBe(oldId);
+        expect(seen).toEqual([
+          `advertise:${oldId}:${TWIST}`,
+          `data:${oldId}:1`,
+          `unadvertise:${oldId}`,
+          `advertise:${newId}:${STAMPED}`,
+          `data:${newId}:2`,
+        ]);
+      });
+    });
+
+    it('sends no new advertise for the same type, with or without its interface kind', async () => {
+      await withFakeTimers(async () => {
+        const { client, socket } = await connected();
+        const from = socket.sentMessages.length;
+        client.publish('/cmd_vel', TWIST, twist(1));
+        await vi.advanceTimersByTimeAsync(HOLD_MS + 10);
+        client.publish('/cmd_vel', 'geometry_msgs/Twist', twist(2));
+        client.ensureAdvertised('/cmd_vel', TWIST);
+        const seen = frames(socket, from);
+        expect(seen.filter((f) => f.startsWith('advertise'))).toHaveLength(1);
+        expect(seen.filter((f) => f.startsWith('unadvertise'))).toHaveLength(0);
+        expect(seen.filter((f) => f.startsWith('data'))).toHaveLength(2);
+      });
+    });
+
+    it('ensureAdvertised with a new type re-advertises too', async () => {
+      await withFakeTimers(async () => {
+        const { client, socket } = await connected();
+        const from = socket.sentMessages.length;
+        client.ensureAdvertised('/cmd_vel', TWIST);
+        client.ensureAdvertised('/cmd_vel', STAMPED);
+        const seen = frames(socket, from);
+        const oldId = Number(seen[0]?.split(':')[1]);
+        expect(seen).toEqual([
+          `advertise:${oldId}:${TWIST}`,
+          `unadvertise:${oldId}`,
+          expect.stringMatching(new RegExp(`^advertise:\\d+:${STAMPED}$`)),
+        ]);
+      });
+    });
+
+    it('a control-priority stop published before unadvertise() goes out first, on its own channel', async () => {
+      await withFakeTimers(async () => {
+        const { client, socket } = await connected();
+        client.publish('/cmd_vel', TWIST, twist(0.5));
+        await vi.advanceTimersByTimeAsync(HOLD_MS + 10);
+        const from = socket.sentMessages.length;
+        client.publish('/cmd_vel', TWIST, twist(0), { priority: 'control' });
+        client.unadvertise('/cmd_vel');
+        await vi.advanceTimersByTimeAsync(50);
+        const seen = frames(socket, from);
+        const id = Number(seen[0]?.split(':')[1]);
+        expect(seen).toEqual([`data:${id}:0`, `unadvertise:${id}`]);
+      });
+    });
+
+    it('a control-priority stop in the old type goes out on the old channel before the switch', async () => {
+      await withFakeTimers(async () => {
+        const { client, socket } = await connected();
+        client.publish('/cmd_vel', TWIST, twist(0.5));
+        await vi.advanceTimersByTimeAsync(HOLD_MS + 10);
+        const from = socket.sentMessages.length;
+        client.publish('/cmd_vel', TWIST, twist(0), { priority: 'control' });
+        client.publish('/cmd_vel', STAMPED, stamped(0.3), { priority: 'control' });
+        await vi.advanceTimersByTimeAsync(HOLD_MS + 10);
+        const seen = frames(socket, from);
+        const oldId = Number(seen[0]?.split(':')[1]);
+        const newId = Number(seen[2]?.split(':')[1]);
+        expect(seen).toEqual([
+          `data:${oldId}:0`,
+          `unadvertise:${oldId}`,
+          `advertise:${newId}:${STAMPED}`,
+          `data:${newId}:0.3`,
+        ]);
+      });
+    });
+
+    it('a pending control publish that cannot be sent does not stop the teardown', async () => {
+      await withFakeTimers(async () => {
+        const { client, socket } = await connected();
+        client.publish('/cmd_vel', TWIST, twist(0.5));
+        await vi.advanceTimersByTimeAsync(HOLD_MS + 10);
+        const from = socket.sentMessages.length;
+        // JSON cannot encode a BigInt: the send throws when the entry leaves.
+        client.publish('/cmd_vel', TWIST, { bad: 1n }, { priority: 'control' });
+        expect(() => client.unadvertise('/cmd_vel')).not.toThrow();
+        expect(frames(socket, from)).toEqual([expect.stringMatching(/^unadvertise:\d+$/)]);
+      });
+    });
+
+    it('a switch inside the first-publish hold sends the held old-type messages before the teardown', async () => {
+      await withFakeTimers(async () => {
+        const { client, socket } = await connected();
+        const from = socket.sentMessages.length;
+        client.publish('/cmd_vel', TWIST, twist(1));
+        client.publish('/cmd_vel', TWIST, twist(0));
+        client.publish('/cmd_vel', STAMPED, stamped(2));
+        await vi.advanceTimersByTimeAsync(HOLD_MS + 10);
+        const seen = frames(socket, from);
+        const oldId = Number(seen[0]?.split(':')[1]);
+        const newId = Number(seen[4]?.split(':')[1]);
+        expect(seen).toEqual([
+          `advertise:${oldId}:${TWIST}`,
+          `data:${oldId}:1`,
+          `data:${oldId}:0`,
+          `unadvertise:${oldId}`,
+          `advertise:${newId}:${STAMPED}`,
+          `data:${newId}:2`,
+        ]);
+      });
+    });
+  });
+});
