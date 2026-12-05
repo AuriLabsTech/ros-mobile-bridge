@@ -60,7 +60,7 @@
     "build": "tsup",
     "check": "npm run lint && npm run format:check && npm run typecheck && npm run docs:check && npm test",
     "clean": "rimraf dist",
-    "lint": "eslint .",
+    "lint": "eslint . --max-warnings 8",
     "lint:fix": "eslint . --fix",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
