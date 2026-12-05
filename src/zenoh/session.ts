@@ -267,7 +267,13 @@ export class ZenohSession {
    */
   query(
     key: string,
-    opts: { payload?: Uint8Array; attachment?: Uint8Array; target: QueryTarget },
+    opts: {
+      payload?: Uint8Array;
+      attachment?: Uint8Array;
+      target: QueryTarget;
+      consolidation?: 'none';
+      parameters?: string;
+    },
     handlers: QueryHandlers,
   ): number {
     const rid = this.nextRid;

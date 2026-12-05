@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, inject, it } from 'vitest';
 import { ZenohClient } from '../../src/ZenohClient';
+import { parseLivelinessToken } from '../../src/rmwZenoh/keyexpr';
 import type { RosMessage } from '../../src/types';
+import type { Sample } from '../../src/zenoh/session';
 import {
   RMW,
   ROS_SETUP,
@@ -440,5 +442,217 @@ describe.runIf(RMW === 'rmw_zenoh_cpp')('ZenohClient subscribe against rmw_zenoh
     await waitFor(() => received.length >= 1, 15_000, 'delivery on the late topic');
     expect(client.getSubscriptionState('/zenoh_sub_late')).toBe('active');
     expect(received[0]!.data).toEqual({ data: 'late' });
+  }, 40_000);
+
+  /**
+   * ADR 0033 decision 3 through the client. The publishers send every 10 s,
+   * so a message seen within 4 s of the subscribe (or of the publisher's
+   * start) came from its history: the next live one is 10 s away.
+   */
+  it('delivers a transient local message published before the subscribe', async () => {
+    const client = await connected();
+    await startPublisher(
+      '/zenoh_sub_tl_before',
+      'std_msgs/msg/String',
+      '{data: kept}',
+      0.1,
+      '--qos-durability transient_local --qos-depth 1',
+    );
+    await waitFor(
+      async () =>
+        (await client.getAvailableTopics()).some((t) => t.topic === '/zenoh_sub_tl_before'),
+      15_000,
+      'the latched publisher in the graph',
+    );
+    // Let its one message go out before the subscription exists.
+    await new Promise((r) => setTimeout(r, 1_000));
+    const received: RosMessage[] = [];
+    client.subscribe('/zenoh_sub_tl_before', (m) => received.push(m), { disableAdaptive: true });
+    await waitFor(() => received.length >= 1, 4_000, 'the latched message from history');
+    expect(received[0]!.data).toEqual({ data: 'kept' });
+  }, 40_000);
+
+  /**
+   * Either path may deliver the first message here: the live PUT, or the
+   * reply to the query the publisher's token sets off. On Jazzy the query
+   * found the cache still empty: with repeat dropping switched off the test
+   * stayed green (12-05), so it pins delivery, not the dropping; the next
+   * test pins that. The query alone is pinned by the raw test below
+   * (`pub/<session id>/**` with a wrong-id red control).
+   */
+  // A keep-all publisher's token may carry a depth that is no count (0):
+  // the query's `_max` must still let its cache answer.
+  it('delivers a transient local keep-all message published before the subscribe', async () => {
+    const client = await connected();
+    await startPublisher(
+      '/zenoh_sub_tl_keepall',
+      'std_msgs/msg/String',
+      '{data: kept all}',
+      0.1,
+      '--qos-durability transient_local --qos-history keep_all',
+    );
+    await waitFor(
+      async () =>
+        (await client.getAvailableTopics()).some((t) => t.topic === '/zenoh_sub_tl_keepall'),
+      15_000,
+      'the keep-all publisher in the graph',
+    );
+    await new Promise((r) => setTimeout(r, 1_000));
+    const received: RosMessage[] = [];
+    client.subscribe('/zenoh_sub_tl_keepall', (m) => received.push(m), { disableAdaptive: true });
+    await waitFor(() => received.length >= 1, 4_000, 'the keep-all latched message from history');
+    expect(received[0]!.data).toEqual({ data: 'kept all' });
+  }, 40_000);
+
+  it('delivers the first message of a transient local publisher that starts after the subscribe, once', async () => {
+    const client = await connected();
+    const received: RosMessage[] = [];
+    client.subscribe('/zenoh_sub_tl_after', (m) => received.push(m), { disableAdaptive: true });
+    await startPublisher(
+      '/zenoh_sub_tl_after',
+      'std_msgs/msg/String',
+      '{data: first}',
+      0.1,
+      '--qos-durability transient_local --qos-depth 1',
+    );
+    await waitFor(() => received.length >= 1, 8_000, 'the first latched message');
+    expect(received[0]!.data).toEqual({ data: 'first' });
+    // The next live message is 10 s after the first; a second copy within 3 s is a repeat.
+    await new Promise((r) => setTimeout(r, 3_000));
+    expect(received).toHaveLength(1);
+  }, 40_000);
+
+  /**
+   * A topic that turns all transient local when its volatile publisher stops
+   * asks the latched publisher's cache, which holds a sample already
+   * delivered live: the reply repeats it, stamp and all, every time. Only the
+   * client's stamp check keeps it to one copy; a repeat shows as two
+   * messages with one receive time (the sample's stamp). The red control is
+   * the run with repeat dropping switched off.
+   */
+  it('a latched sample already delivered live is not delivered again by the history query', async () => {
+    const client = await connected();
+    await startPublisher(
+      '/zenoh_sub_tl_mixed',
+      'std_msgs/msg/String',
+      '{data: latched}',
+      0.2,
+      '--qos-durability transient_local --qos-depth 1',
+    );
+    await startPublisher(
+      '/zenoh_sub_tl_mixed',
+      'std_msgs/msg/String',
+      '{data: volatile}',
+      0.2,
+      '--qos-durability volatile',
+    );
+    const publishers = async () =>
+      (await client.getAvailableTopics()).find((t) => t.topic === '/zenoh_sub_tl_mixed');
+    await waitFor(async () => (await publishers()) !== undefined, 15_000, 'the mixed topic');
+    // Both publishers in the graph before the subscribe, so it starts volatile.
+    await new Promise((r) => setTimeout(r, 1_000));
+    const latched: RosMessage[] = [];
+    client.subscribe(
+      '/zenoh_sub_tl_mixed',
+      (m) => {
+        if ((m.data as { data: string }).data === 'latched') latched.push(m);
+      },
+      { disableAdaptive: true },
+    );
+    await waitFor(() => latched.length >= 1, 10_000, 'a latched sample delivered live');
+    await stopInBridge('durability volatile /zenoh_sub_tl_mixed ');
+    // The volatile publisher's token leaving sets off the query; its reply
+    // comes well inside 3 s on the fixture.
+    await new Promise((r) => setTimeout(r, 3_000));
+    const times = latched.map((m) => `${m.receiveTime.sec}.${m.receiveTime.nsec}`);
+    expect(new Set(times).size).toBe(times.length);
+  }, 40_000);
+
+  /**
+   * ADR 0033 decision 3, on a raw session: a transient local publisher's
+   * cache answers one query on `<topic key>/@adv/**` with `_anyke`, replying
+   * on the sample's own key; without `_anyke` the cache may not reply on that
+   * disjoint key, so the same query ends with no reply (the red control).
+   * The per-publisher form the client sends for a publisher that joins
+   * later, `<topic key>/@adv/pub/<its session id>/**`, reaches that cache
+   * and no other: a wrong session id gets nothing (its red control).
+   */
+  it('a transient local cache answers the @adv history query only with _anyke', async () => {
+    await startPublisher(
+      '/zenoh_sub_latched',
+      'std_msgs/msg/String',
+      '{data: latched}',
+      1,
+      '--qos-durability transient_local --qos-depth 1',
+    );
+    const live = await openLiveSession(inject('zenohUrl')!);
+    try {
+      const ask = (parameters: string, adv = '**') =>
+        new Promise<string[]>((resolve) => {
+          const keys: string[] = [];
+          live.session.query(
+            `17/zenoh_sub_latched/*/*/@adv/${adv}`,
+            { target: 'all', consolidation: 'none', parameters },
+            {
+              onReply: (key, sample) =>
+                keys.push(`${key} ${new TextDecoder().decode(sample.payload)}`),
+              onError: () => keys.push('error'),
+              onFinal: () => resolve(keys),
+              onSessionEnd: () => resolve(keys),
+            },
+          );
+        });
+      let replies: string[] = [];
+      await waitFor(
+        async () => (replies = await ask('_max=1;_anyke')).length > 0,
+        15_000,
+        'a history reply with _anyke',
+      );
+      expect(replies).toHaveLength(1);
+      expect(replies[0]).toMatch(
+        /^17\/zenoh_sub_latched\/std_msgs::msg::dds_::String_\/\S+ .*latched/,
+      );
+      expect(await ask('_max=1')).toEqual([]);
+
+      // The publisher's session id, from its MP token.
+      const interest = live.session.interest('@ros2_lv/17/**', 'current');
+      await waitFor(() => live.finals.includes(interest), 10_000, 'the liveliness view');
+      const zid = live.tokens
+        .map((t) => parseLivelinessToken(t.key))
+        .find((e) => e?.kind === 'publisher' && e.name === '/zenoh_sub_latched')?.node.zid;
+      expect(zid).toBeDefined();
+      expect(await ask('_max=1;_anyke', `pub/${zid}/**`)).toHaveLength(1);
+      expect(await ask('_max=1;_anyke', `pub/${'f'.repeat(32)}/**`)).toEqual([]);
+
+      // The client drops a history reply that repeats a live sample by its
+      // stamp: the cache's copy carries the live copy's stamp. The publisher
+      // sends every second, so a reply may already hold a newer sample than
+      // the last push; ask until one reply matches it.
+      const stampOf = (s: Sample) => (s.timestamp ? `${s.timestamp.time}` : 'none');
+      live.session.declareSubscriber('17/zenoh_sub_latched/*/*');
+      await waitFor(() => live.pushes.length > 0, 5_000, 'a live sample');
+      expect(stampOf(live.pushes[0]!.sample)).not.toBe('none');
+      await waitFor(
+        () =>
+          new Promise<boolean>((resolve) => {
+            const stamps: string[] = [];
+            live.session.query(
+              '17/zenoh_sub_latched/*/*/@adv/**',
+              { target: 'all', consolidation: 'none', parameters: '_max=1;_anyke' },
+              {
+                onReply: (_key, sample) => stamps.push(stampOf(sample)),
+                onError: () => resolve(false),
+                onFinal: () =>
+                  resolve(stamps.some((s) => live.pushes.some((p) => stampOf(p.sample) === s))),
+                onSessionEnd: () => resolve(false),
+              },
+            );
+          }),
+        10_000,
+        'a history reply stamped as its live copy',
+      );
+    } finally {
+      await live.shutdown();
+    }
   }, 40_000);
 });

@@ -25,7 +25,27 @@ import {
   type MockWebSocket,
   type MockWebSocketHandle,
 } from './_helpers/mock-websocket';
-import { dFinal, dToken, frame, initAck, openAck, scopedPut, uToken } from './zenoh/routerFrames';
+import {
+  dFinal,
+  dToken,
+  frame,
+  initAck,
+  openAck,
+  reply,
+  replyErr,
+  responseFinal,
+  scopedPut,
+  uToken,
+} from './zenoh/routerFrames';
+
+// The breaker trips only on sustained JS-thread lag, which has no injection
+// seam; drive it directly, as breaker.clients.test.ts does.
+const lag = vi.hoisted(() => ({ ms: 0 }));
+vi.mock('../src/EventLoopMonitor', () => ({
+  getMaxLagMs: () => lag.ms,
+  getSustainedLagMs: () => lag.ms,
+  setModeGetter: () => {},
+}));
 
 const URL = 'ws://robot.local:7448';
 const STRING_HASH = 'RIHS01_df668c740482bbd48fb39d76a70dfd4bd59db1288021743503259e948f6b1a18';
@@ -42,6 +62,7 @@ const STRING_CODEC = cdrPayloadCodec(parseRosMsgDef('string data', { ros2: true 
 let mock: MockWebSocketHandle;
 
 beforeEach(() => {
+  lag.ms = 0;
   vi.useFakeTimers();
   mock = installMockWebSocket();
 });
@@ -60,6 +81,7 @@ function endpoint(
   ddsType = STRING_DDS,
   hashSegment = STRING_HASH,
   zid?: string,
+  qos: Partial<typeof DEFAULT_QOS> = {},
 ): string {
   return endpointToken({
     node: node(zid),
@@ -68,9 +90,16 @@ function endpoint(
     name,
     ddsType,
     hashSegment,
-    qos: DEFAULT_QOS,
+    qos: { ...DEFAULT_QOS, ...qos },
   });
 }
+
+/** A transient local publisher of String on `/chatter`, from session `zid`. */
+const latched = (zid: string, depth: number): string =>
+  endpoint('publisher', '/chatter', STRING_DDS, STRING_HASH, zid, {
+    durability: 'transient-local',
+    depth,
+  });
 
 class Router {
   private sn = 0;
@@ -94,8 +123,23 @@ class Router {
     this.send(uToken(id));
   }
 
-  put(key: string, payload: Uint8Array): void {
-    this.send(scopedPut(0, key, payload));
+  put(key: string, payload: Uint8Array, stampNtp64?: bigint, clock?: number): void {
+    this.send(scopedPut(0, key, payload, stampNtp64, clock));
+  }
+
+  /** Answer query `rid` with an error reply, then end it. */
+  refuse(rid: number, key: string): void {
+    this.send(replyErr(rid, key, new TextEncoder().encode('denied')), responseFinal(rid));
+  }
+
+  /** Answer query `rid` with one sample per payload on `key`, then end it. */
+  answer(rid: number, key: string, ...payloads: Uint8Array[]): void {
+    this.send(...payloads.map((p) => reply(rid, key, p)), responseFinal(rid));
+  }
+
+  /** Answer query `rid` with one sample stamped `stampNtp64`, then end it. */
+  answerStamped(rid: number, key: string, payload: Uint8Array, stampNtp64: bigint): void {
+    this.send(reply(rid, key, payload, stampNtp64), responseFinal(rid));
   }
 
   private send(...messages: Uint8Array[]): void {
@@ -212,6 +256,185 @@ describe('subscribe: pending until the graph shows a publisher', () => {
     router.declare(9, endpoint('publisher', '/chatter', INT32_DDS, INT32_HASH, 'dd'));
     expect(c.getSubscriptionState('/chatter')).toBe('pending');
     expect(warnings.filter((w) => w.includes('std_msgs/msg/Int32'))).toHaveLength(2);
+  });
+});
+
+describe('transient local (ADR 0033 decision 3)', () => {
+  const HISTORY_KEY = `${DATA_KEY}/@adv/**`;
+
+  it('all publishers transient local: a transient local token and one history query, its replies delivered', async () => {
+    const { c } = client({ schemaTexts: SCHEMA_TEXTS });
+    const router = await connected(c);
+    router.snapshot(nodeToken(node()), latched('aa', 1), latched('bb', 3));
+    const got: RosMessage[] = [];
+    c.subscribe('/chatter', (m) => got.push(m), { disableAdaptive: true });
+
+    const sent = router.sentText();
+    // The QoS chunk: durability transient local (1), depth the sum (4).
+    expect(sent).toMatch(
+      /\/MS\/.*\/%chatter\/std_msgs::msg::dds_::String_\/RIHS01_[0-9a-f]+\/:1:,4:/,
+    );
+    expect(sent.split(HISTORY_KEY)).toHaveLength(2);
+    expect(sent).toContain('_max=4;_anyke');
+
+    router.answer(1, DATA_KEY, hello('old one'), hello('old two'));
+    expect(got.map((m) => m.data)).toEqual([{ data: 'old one' }, { data: 'old two' }]);
+  });
+
+  it('one volatile publisher among them: a volatile token and no history query', async () => {
+    const { c } = client({ schemaTexts: SCHEMA_TEXTS });
+    const router = await connected(c);
+    router.snapshot(
+      nodeToken(node()),
+      latched('aa', 1),
+      endpoint('publisher', '/chatter', STRING_DDS, STRING_HASH, 'bb'),
+    );
+    c.subscribe('/chatter', () => {});
+    expect(c.getSubscriptionState('/chatter')).toBe('active');
+    const sent = router.sentText();
+    expect(sent).not.toContain('@adv');
+    expect(sent).toMatch(/\/%chatter\/std_msgs::msg::dds_::String_\/RIHS01_[0-9a-f]+\/::,:/);
+  });
+
+  it('a transient local publisher that appears later gets its own query, on its session', async () => {
+    const { c } = client({ schemaTexts: SCHEMA_TEXTS });
+    const router = await connected(c);
+    router.snapshot(nodeToken(node()), latched('aa', 1));
+    const got: RosMessage[] = [];
+    c.subscribe('/chatter', (m) => got.push(m), { disableAdaptive: true });
+    router.declare(9, latched('bb', 2));
+
+    const sent = router.sentText();
+    expect(sent.split(HISTORY_KEY)).toHaveLength(2);
+    expect(sent).toContain(`${DATA_KEY}/@adv/pub/bb/**`);
+    expect(sent).toContain('_max=2;_anyke');
+
+    router.answer(2, DATA_KEY, hello('from bb'));
+    expect(got.map((m) => m.data)).toEqual([{ data: 'from bb' }]);
+  });
+
+  it('a history reply does not feed the link backlog: a latched sample may be hours old', async () => {
+    const { c } = client({ schemaTexts: SCHEMA_TEXTS });
+    const router = await connected(c);
+    router.snapshot(nodeToken(node()), latched('aa', 1));
+    const got: RosMessage[] = [];
+    c.subscribe('/chatter', (m) => got.push(m), { disableAdaptive: true });
+    const hourAgo = Math.floor(Date.now() / 1000) - 3600;
+    router.answerStamped(1, DATA_KEY, hello('old'), BigInt(hourAgo) << 32n);
+    // Delivered with its own stamp, but kept out of the link reading.
+    expect(got[0]?.receiveTime).toEqual({ sec: hourAgo, nsec: 0 });
+    expect(c.getLinkBacklogMs()).toBeNull();
+  });
+
+  // A cache keeps the sample as published, stamp included, so a reply that
+  // repeats a live sample carries the live sample's stamp.
+  it('a history reply that repeats a live sample is delivered once', async () => {
+    const { c } = client({ schemaTexts: SCHEMA_TEXTS });
+    const router = await connected(c);
+    router.snapshot(nodeToken(node()), latched('aa', 2));
+    const got: RosMessage[] = [];
+    c.subscribe('/chatter', (m) => got.push(m), { disableAdaptive: true });
+    const stamp = BigInt(Math.floor(Date.now() / 1000)) << 32n;
+    router.put(DATA_KEY, hello('map'), stamp);
+    router.answerStamped(1, DATA_KEY, hello('map'), stamp);
+    // Control: another stamp from the same clock is a message of its own.
+    router.put(DATA_KEY, hello('next'), stamp + (1n << 32n));
+    expect(got.map((m) => m.data)).toEqual([{ data: 'map' }, { data: 'next' }]);
+  });
+
+  it('a sample delivered while the topic was mixed is not delivered again when it turns latched', async () => {
+    const { c } = client({ schemaTexts: SCHEMA_TEXTS });
+    const router = await connected(c);
+    router.snapshot(
+      nodeToken(node()),
+      latched('aa', 1),
+      endpoint('publisher', '/chatter', STRING_DDS, STRING_HASH, 'bb'),
+    );
+    const got: RosMessage[] = [];
+    c.subscribe('/chatter', (m) => got.push(m), { disableAdaptive: true });
+    const stamp = BigInt(Math.floor(Date.now() / 1000)) << 32n;
+    router.put(DATA_KEY, hello('map'), stamp);
+    router.undeclare(102);
+    expect(router.sentText()).toContain(`${DATA_KEY}/@adv/**`);
+    router.answerStamped(1, DATA_KEY, hello('map'), stamp);
+    expect(got.map((m) => m.data)).toEqual([{ data: 'map' }]);
+  });
+
+  it('a fast publisher on another clock does not push a latched sample out of memory', async () => {
+    const { c } = client({ schemaTexts: SCHEMA_TEXTS });
+    const router = await connected(c);
+    router.snapshot(
+      nodeToken(node()),
+      latched('aa', 1),
+      endpoint('publisher', '/chatter', STRING_DDS, STRING_HASH, 'bb'),
+    );
+    const got: RosMessage[] = [];
+    c.subscribe('/chatter', (m) => got.push(m), { maxFrequency: 0, disableAdaptive: true });
+    const stamp = BigInt(Math.floor(Date.now() / 1000)) << 32n;
+    router.put(DATA_KEY, hello('map'), stamp);
+    for (let i = 1; i <= 1100; i++) router.put(DATA_KEY, hello('fast'), stamp + BigInt(i), 0xcd);
+    router.undeclare(102);
+    router.answerStamped(1, DATA_KEY, hello('map'), stamp);
+    expect(got.filter((m) => (m.data as { data: string }).data === 'map')).toHaveLength(1);
+  });
+
+  it('replies to the query of an ended subscription reach no later one', async () => {
+    const { c } = client({ schemaTexts: SCHEMA_TEXTS });
+    const router = await connected(c);
+    router.snapshot(nodeToken(node()), latched('aa', 1));
+    const off = c.subscribe('/chatter', () => {}, { disableAdaptive: true });
+    off();
+    const got: RosMessage[] = [];
+    c.subscribe('/chatter', (m) => got.push(m), { disableAdaptive: true });
+    router.answer(1, DATA_KEY, hello('for the first'));
+    router.answer(2, DATA_KEY, hello('for the second'));
+    expect(got.map((m) => m.data)).toEqual([{ data: 'for the second' }]);
+  });
+
+  it('each type hash among the publishers gets its own history query', async () => {
+    const otherHash = `RIHS01_${'a'.repeat(64)}`;
+    const { c } = client({ schemaTexts: SCHEMA_TEXTS });
+    const router = await connected(c);
+    router.snapshot(
+      nodeToken(node()),
+      latched('aa', 1),
+      endpoint('publisher', '/chatter', STRING_DDS, otherHash, 'bb', {
+        durability: 'transient-local',
+        depth: 1,
+      }),
+    );
+    c.subscribe('/chatter', () => {});
+    const sent = router.sentText();
+    expect(sent).toContain(`${DATA_KEY}/@adv/**`);
+    expect(sent).toContain(`${DOMAIN}/chatter/${STRING_DDS}/${otherHash}/@adv/**`);
+  });
+
+  it('a history query that fails says so once', async () => {
+    const { c, warnings } = client({ schemaTexts: SCHEMA_TEXTS });
+    const router = await connected(c);
+    router.snapshot(nodeToken(node()), latched('aa', 1));
+    c.subscribe('/chatter', () => {});
+    router.refuse(1, DATA_KEY);
+    expect(warnings.filter((w) => w.includes('/chatter') && w.includes('history'))).toHaveLength(1);
+  });
+
+  it('a breaker that re-opens the topic asks for its history again', async () => {
+    const { c } = client({ schemaTexts: SCHEMA_TEXTS });
+    const router = await connected(c);
+    router.snapshot(nodeToken(node()), latched('aa', 1));
+    c.subscribe('/chatter', () => {}, { disableAdaptive: true });
+    const heavy = new Uint8Array(600_000);
+    lag.ms = 300;
+    await vi.advanceTimersByTimeAsync(600);
+    for (let i = 0; i < 7; i++) {
+      router.put(DATA_KEY, heavy);
+      await vi.advanceTimersByTimeAsync(500);
+    }
+    lag.ms = 0;
+    expect(c.getBreakerState('/chatter')).toBe('tripped_auto');
+    await vi.advanceTimersByTimeAsync(31_000);
+    expect(c.getBreakerState('/chatter')).toBe('half_open');
+    expect(router.sentText().split(HISTORY_KEY)).toHaveLength(3);
   });
 });
 

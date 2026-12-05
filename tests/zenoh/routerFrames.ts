@@ -79,16 +79,30 @@ export function fragment(
   return w.raw(chunk).finish().slice();
 }
 
-/** PUSH of a PUT whose key is `scope` (a router key id) plus `suffix`, M set. */
-export function scopedPut(scope: number, suffix: string, payload: Uint8Array): Uint8Array {
-  return new ByteWriter(64)
+/**
+ * PUSH of a PUT whose key is `scope` (a router key id) plus `suffix`, M set;
+ * stamped with `stampNtp64` from clock `clock` (one byte, `ab` as `reply`
+ * stamps) when given.
+ */
+export function scopedPut(
+  scope: number,
+  suffix: string,
+  payload: Uint8Array,
+  stampNtp64?: bigint,
+  clock = 0xab,
+): Uint8Array {
+  const w = new ByteWriter(64)
     .u8(0x1d | 0x20 | 0x40)
     .vle(scope)
-    .str(suffix)
-    .u8(0x01)
-    .bytes(payload)
-    .finish()
-    .slice();
+    .str(suffix);
+  if (stampNtp64 === undefined) {
+    w.u8(0x01);
+  } else {
+    w.u8(0x01 | 0x20)
+      .vle64(stampNtp64)
+      .bytes(new Uint8Array([clock]));
+  }
+  return w.bytes(payload).finish().slice();
 }
 
 export function dKeyexpr(id: number, key: string): Uint8Array {
@@ -127,17 +141,27 @@ export function dFinal(interestId: number): Uint8Array {
     .slice();
 }
 
-export function reply(rid: number, key: string, payload: Uint8Array): Uint8Array {
-  return new ByteWriter(64)
+/** RESPONSE carrying a REPLY of a PUT; with `stampNtp64`, the PUT has a timestamp (T). */
+export function reply(
+  rid: number,
+  key: string,
+  payload: Uint8Array,
+  stampNtp64?: bigint,
+): Uint8Array {
+  const w = new ByteWriter(96)
     .u8(0x1b | 0x20)
     .vle(rid)
     .vle(0)
     .str(key)
-    .u8(0x04)
-    .u8(0x01)
-    .bytes(payload)
-    .finish()
-    .slice();
+    .u8(0x04);
+  if (stampNtp64 === undefined) {
+    w.u8(0x01);
+  } else {
+    w.u8(0x01 | 0x20)
+      .vle64(stampNtp64)
+      .bytes(new Uint8Array([0xab]));
+  }
+  return w.bytes(payload).finish().slice();
 }
 
 export function replyErr(rid: number, key: string, payload: Uint8Array): Uint8Array {

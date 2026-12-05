@@ -237,6 +237,19 @@ describe('PUT and QUERY, golden bytes Zenoh 1.x routers accept', () => {
       'bc0100' + '01' + k + '3402' + '03',
     );
   });
+
+  it('writes consolidation and parameters before the extensions (zenoh-codec query.rs)', () => {
+    // QUERY (P 0x40, C 0x20): consolidation None = 1, then the parameters as a
+    // length and UTF-8 bytes; then Attachment (Z).
+    const params = '_max=3;_anyke';
+    const paramsHex = hex(new TextEncoder().encode(params));
+    expect(
+      hex(encodeQuery(1, 'k', { target: 'all', consolidation: 'none', parameters: params })),
+    ).toBe('bc0100' + '01' + k + '3401' + '63' + '01' + '0d' + paramsHex);
+    expect(
+      hex(encodeQuery(1, 'k', { target: 'all', parameters: params, attachment: fromHex('dd') })),
+    ).toBe('bc0100' + '01' + k + '3401' + 'c3' + '0d' + paramsHex + '4501dd');
+  });
 });
 
 describe('RESPONSE and RESPONSE_FINAL', () => {

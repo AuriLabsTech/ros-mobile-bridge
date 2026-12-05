@@ -53,10 +53,12 @@ const FLAG_N = 0x20;
 const FLAG_M = 0x40;
 // DECLARE: I (0x20) an interest id follows.
 const FLAG_I = 0x20;
-// PUT, DEL: T (0x20) timestamp. PUT, ERR: E (0x40) encoding. REPLY: C (0x20) consolidation.
+// PUT, DEL: T (0x20) timestamp. PUT, ERR: E (0x40) encoding. REPLY, QUERY: C (0x20)
+// consolidation. QUERY: P (0x40) parameters.
 const FLAG_T = 0x20;
 const FLAG_E = 0x40;
 const FLAG_C = 0x20;
+const FLAG_P = 0x40;
 
 // Extension ids, from `zenoh-protocol/src/{network,zenoh}/*.rs`. The network
 // messages share QoS (1), Timestamp (2) and NodeId (3, mandatory).
@@ -554,28 +556,55 @@ export function encodePut(key: string, payload: Uint8Array, attachment?: Uint8Ar
  * the extension's own length bounds it (`ValueType` in
  * `zenoh-codec/src/zenoh/mod.rs`). With a length prefix the queryable cannot
  * deserialize the body, and only RESPONSE_FINAL comes back.
+ *
+ * `consolidation: 'none'` asks that every reply be kept, several on one key
+ * included; left out, the queryable's default (Auto) applies. `parameters`
+ * is the selector's part after `?`, such as `_max=3;_anyke`. Both precede
+ * the extensions (`zenoh-codec/src/zenoh/query.rs`).
  */
 export function encodeQuery(
   rid: number,
   key: string,
-  opts: { target: QueryTarget; payload?: Uint8Array; attachment?: Uint8Array },
+  opts: {
+    target: QueryTarget;
+    payload?: Uint8Array;
+    attachment?: Uint8Array;
+    consolidation?: 'none';
+    parameters?: string;
+  },
 ): Uint8Array {
-  const w = new ByteWriter((opts.payload?.length ?? 0) + key.length + 48)
+  const params = opts.parameters ? TEXT_ENCODER.encode(opts.parameters) : null;
+  const w = new ByteWriter((opts.payload?.length ?? 0) + (params?.length ?? 0) + key.length + 48)
     .u8(NET.REQUEST | FLAG_N | FLAG_Z)
     .vle(rid);
   writeKey(w, key);
   writeExtensions(w, [
     { id: EXT_REQUEST_TARGET, mandatory: true, enc: 'z64', value: QUERY_TARGET[opts.target] },
   ]);
-  const exts: Extension[] = [];
-  if (opts.payload !== undefined) {
-    const body = new ByteWriter(opts.payload.length + 1).vle(0).raw(opts.payload).finish();
-    exts.push({ id: EXT_QUERY_BODY, mandatory: false, enc: 'zbuf', value: body });
-  }
-  if (opts.attachment !== undefined) {
-    exts.push({ id: EXT_QUERY_ATTACHMENT, mandatory: false, enc: 'zbuf', value: opts.attachment });
-  }
-  w.u8(BODY.QUERY | (exts.length > 0 ? FLAG_Z : 0));
+  const exts = queryExtensions(opts.payload, opts.attachment);
+  const consolidate = opts.consolidation === 'none';
+  w.u8(
+    BODY.QUERY |
+      (consolidate ? FLAG_C : 0) |
+      (params ? FLAG_P : 0) |
+      (exts.length > 0 ? FLAG_Z : 0),
+  );
+  // ConsolidationMode on the wire: Auto 0, None 1, Monotonic 2, Latest 3.
+  if (consolidate) w.vle(1);
+  if (params) w.bytes(params);
   writeExtensions(w, exts);
   return w.finish();
+}
+
+/** A QUERY's QueryBody (payload, unprefixed) and Attachment extensions, where given. */
+function queryExtensions(payload?: Uint8Array, attachment?: Uint8Array): Extension[] {
+  const exts: Extension[] = [];
+  if (payload !== undefined) {
+    const body = new ByteWriter(payload.length + 1).vle(0).raw(payload).finish();
+    exts.push({ id: EXT_QUERY_BODY, mandatory: false, enc: 'zbuf', value: body });
+  }
+  if (attachment !== undefined) {
+    exts.push({ id: EXT_QUERY_ATTACHMENT, mandatory: false, enc: 'zbuf', value: attachment });
+  }
+  return exts;
 }

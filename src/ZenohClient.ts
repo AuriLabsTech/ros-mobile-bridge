@@ -65,10 +65,13 @@ import { ReconnectCycle } from './ReconnectCycle';
 import { RosGraph } from './rmwZenoh/graph';
 import {
   DEFAULT_QOS,
+  dataKey,
   endpointToken,
   nodeToken,
   parseDataKey,
   topicSubscriptionKeyExpr,
+  type EndpointQos,
+  type GraphEndpoint,
   type NodeInfo,
 } from './rmwZenoh/keyexpr';
 import { safeLogger } from './safeLogger';
@@ -77,7 +80,7 @@ import { buildEffectivePresets } from './SubscriptionBandwidth';
 import { TopicDelivery, type DeliveryLabel } from './TopicDelivery';
 import { distinctTopics, notKnown } from './topicEndpoints';
 import { withSource } from './topicSource';
-import { CLIENT_LEASE_MS, ZenohSession, type SessionEnd } from './zenoh/session';
+import { CLIENT_LEASE_MS, ZenohSession, type Sample, type SessionEnd } from './zenoh/session';
 
 /** Every liveliness token of every ROS domain: the domain is read from them (ADR 0030 decision 13). */
 const GRAPH_KEY = '@ros2_lv/**';
@@ -106,10 +109,63 @@ interface ZenohSubscription {
   /** The type every publisher agrees on; `null` while pending. */
   label: ZenohLabel | null;
   subscriberId: number | null;
-  token: { id: number; ddsType: string; hashSegment: string } | null;
+  /** The MS token and what it declared: type, hash and QoS chunk together. */
+  token: { id: number; declared: string } | null;
+  /** The tokens of the transient local publishers whose history was asked for. */
+  historyAsked: Set<string>;
+  /** Whether any publisher of the topic is transient local: its cache may replay a sample. */
+  anyLatched: boolean;
+  /**
+   * Per clock (a stamp's Zenoh id), the times of the latest samples
+   * delivered while `anyLatched`, oldest first, at most `SEEN_STAMPS` each:
+   * a history reply repeats a live sample with its stamp, and one already
+   * seen is not delivered again. Per clock, so a fast publisher in one
+   * process cannot push out what another delivered.
+   */
+  seenStamps: Map<string, Set<bigint>>;
   /** The disagreeing types a warning already named, sorted and joined. */
   warnedTypes: string | null;
   warnedRaw: boolean;
+}
+
+/**
+ * How many delivered stamps a subscription remembers per clock. A history
+ * reply older than that many later samples from its own process can come a
+ * second time.
+ */
+const SEEN_STAMPS = 1024;
+
+/** How many clocks (publishing processes) a subscription remembers stamps for. */
+const SEEN_CLOCKS = 64;
+
+/** The publishers' history depths added up: what the bridges ask for (ADR 0033). */
+function sumDepths(publishers: readonly GraphEndpoint[]): number {
+  return publishers.reduce((total, p) => total + p.qos.depth, 0);
+}
+
+/**
+ * Whether `sample` was already delivered on `sub`, remembering it if not.
+ * Only while a publisher is transient local, even beside volatile ones (the
+ * topic may turn all transient local and ask for history later), and only
+ * for a stamped sample: a stamp (clock id and time) names one sample, and a
+ * cache's reply keeps it.
+ */
+function seenBefore(sub: ZenohSubscription, sample: Sample): boolean {
+  if (!sample.timestamp || !sub.anyLatched) return false;
+  const clock = hex(sample.timestamp.zid);
+  let times = sub.seenStamps.get(clock);
+  if (!times) {
+    times = new Set();
+    sub.seenStamps.set(clock, times);
+    // Processes that came and went leave clocks behind; keep the newest.
+    if (sub.seenStamps.size > SEEN_CLOCKS) {
+      sub.seenStamps.delete(sub.seenStamps.keys().next().value!);
+    }
+  }
+  if (times.has(sample.timestamp.time)) return true;
+  times.add(sample.timestamp.time);
+  if (times.size > SEEN_STAMPS) times.delete(times.values().next().value!);
+  return false;
 }
 
 /** Unix nanoseconds from a Zenoh NTP64 time: seconds in the upper 32 bits, a binary fraction below. */
@@ -524,24 +580,7 @@ export class ZenohClient implements IProtocolClient {
           else this.handleDrop();
         },
         admitPush: (key) => this.subscriptionFor(key) !== null,
-        onPush: (key, sample) => {
-          if (this.session !== session || sample.kind !== 'put') return;
-          const sub = this.subscriptionFor(key);
-          if (!sub?.label) return;
-          const now = Date.now();
-          // The sample's stamp, when the router put one, is the robot side's
-          // clock, as the bridge's stamp is on Foxglove; else this device's.
-          const stamp = sample.timestamp ? ntp64ToNs(sample.timestamp.time) : null;
-          sub.delivery.receive(
-            sample.payload,
-            sub.label,
-            sample.payload.byteLength,
-            stamp ? stamp.sec : Math.floor(now / 1000),
-            stamp ? stamp.nsec : (now % 1000) * 1_000_000,
-            now,
-            stamp ? stamp.ns : null,
-          );
-        },
+        onPush: (key, sample) => this.deliverSample(session, key, sample, null),
         onToken: (ev) => {
           if (this.session !== session || this.graphInterest === null) return;
           // A token of the current phase carries the interest's id; one that
@@ -618,8 +657,10 @@ export class ZenohClient implements IProtocolClient {
    * Bring one subscription in line with the graph: active once its
    * publishers agree on one type, pending with one warning while they
    * disagree, pending while there are none. The first time it turns active
-   * its Zenoh subscriber and MS token are declared; a later change of type
-   * or type hash redeclares the token with the new one.
+   * its Zenoh subscriber and MS token are declared; a later change of type,
+   * type hash or QoS redeclares the token. ADR 0033 decision 3: when every
+   * publisher is transient local, the token says so and their history is
+   * asked for.
    */
   private refreshSubscription(sub: ZenohSubscription, session: ZenohSession, domain: number): void {
     const publishers = this.graph.publishers(sub.topic);
@@ -643,25 +684,86 @@ export class ZenohClient implements IProtocolClient {
     if (sub.subscriberId === null && !sub.delivery.paused) {
       sub.subscriberId = session.declareSubscriber(topicSubscriptionKeyExpr(domain, sub.topic));
     }
-    if (
-      sub.token?.ddsType !== publisher.ddsType ||
-      sub.token.hashSegment !== publisher.hashSegment
-    ) {
-      if (sub.token) session.undeclare(sub.token.id);
-      // ADR 0033 decision 3 for a volatile topic. A transient local one
-      // (its token and the history query) comes with the next slice.
-      const id = session.declareToken(
-        endpointToken({
-          node: this.ownNode(domain),
-          entityId: String(this.nextEntityId++),
-          kind: 'subscriber',
-          name: sub.topic,
-          ddsType: publisher.ddsType,
-          hashSegment: publisher.hashSegment,
-          qos: DEFAULT_QOS,
-        }),
+    const transientLocal = publishers.every((p) => p.qos.durability === 'transient-local');
+    sub.anyLatched = publishers.some((p) => p.qos.durability === 'transient-local');
+    const qos: EndpointQos = transientLocal
+      ? { ...DEFAULT_QOS, durability: 'transient-local', depth: sumDepths(publishers) }
+      : DEFAULT_QOS;
+    this.declareSubscriberToken(sub, session, domain, publisher, qos);
+    // Not while the breaker holds the subscriber undeclared: nothing would read the replies.
+    if (transientLocal && sub.subscriberId !== null) {
+      this.askHistory(sub, session, domain, publishers);
+    }
+  }
+
+  /** Declare the MS token for `publisher`'s type with `qos`, replacing one that differs. */
+  private declareSubscriberToken(
+    sub: ZenohSubscription,
+    session: ZenohSession,
+    domain: number,
+    publisher: GraphEndpoint,
+    qos: EndpointQos,
+  ): void {
+    const declared = `${publisher.ddsType}/${publisher.hashSegment}/${JSON.stringify(qos)}`;
+    if (sub.token?.declared === declared) return;
+    if (sub.token) session.undeclare(sub.token.id);
+    const id = session.declareToken(
+      endpointToken({
+        node: this.ownNode(domain),
+        entityId: String(this.nextEntityId++),
+        kind: 'subscriber',
+        name: sub.topic,
+        ddsType: publisher.ddsType,
+        hashSegment: publisher.hashSegment,
+        qos,
+      }),
+    );
+    sub.token = { id, declared };
+  }
+
+  /**
+   * Ask the transient local publishers not yet asked for their history
+   * (ADR 0033 decision 3, the query `AdvancedSubscriber` sends; research note
+   * 2026-10-27, 3c). The first time, one query per data key (type hash) on
+   * `<data key>/@adv/**` with `_max` the sum of their depths; a publisher
+   * that appears later, a query on its own session's cache. `_anyke` because
+   * a cache replies on the sample's own key, which the query's key does not
+   * cover; no consolidation, because those replies share that one key.
+   * Replies reach only this subscription, and repeats of samples already
+   * delivered are dropped by their stamp (`deliverSample`).
+   */
+  private askHistory(
+    sub: ZenohSubscription,
+    session: ZenohSession,
+    domain: number,
+    publishers: GraphEndpoint[],
+  ): void {
+    const fresh = publishers.filter((p) => !sub.historyAsked.has(p.token));
+    if (fresh.length === 0) return;
+    const first = sub.historyAsked.size === 0;
+    for (const p of fresh) sub.historyAsked.add(p.token);
+    const base = (p: GraphEndpoint) =>
+      `${dataKey(domain, sub.topic, p.ddsType, p.hashSegment)}/@adv`;
+    const asks = new Map<string, number>();
+    for (const p of fresh) {
+      const key = first ? `${base(p)}/**` : `${base(p)}/pub/${p.node.zid}/**`;
+      asks.set(key, (asks.get(key) ?? 0) + p.qos.depth);
+    }
+    for (const [key, max] of asks) {
+      session.query(
+        key,
+        { target: 'all', consolidation: 'none', parameters: `_max=${max};_anyke` },
+        {
+          onReply: (replyKey, sample) => this.deliverSample(session, replyKey, sample, sub),
+          onError: (payload) =>
+            this.logger.warn(
+              `[ZenohClient] ${sub.topic}: a history query failed ` +
+                `(${new TextDecoder().decode(payload)}); a latched message may be missing.`,
+            ),
+          onFinal: () => {},
+          onSessionEnd: () => {},
+        },
       );
-      sub.token = { id, ddsType: publisher.ddsType, hashSegment: publisher.hashSegment };
     }
   }
 
@@ -680,6 +782,40 @@ export class ZenohClient implements IProtocolClient {
       this.labels.set(rosType, label);
     }
     return label;
+  }
+
+  /**
+   * Hand one sample to its subscription: a live PUT, or a reply to a history
+   * query `asker` sent, which reaches no other subscription. A history sample
+   * keeps its stamp for `receiveTime` but stays out of the link reading: a
+   * latched message may be hours old. While history is asked for, a stamped
+   * sample already delivered is dropped: a cache's reply repeats it.
+   */
+  private deliverSample(
+    session: ZenohSession,
+    key: string,
+    sample: Sample,
+    asker: ZenohSubscription | null,
+  ): void {
+    if (this.session !== session || sample.kind !== 'put') return;
+    const sub = this.subscriptionFor(key);
+    if (!sub?.label || (asker && sub !== asker)) return;
+    if (seenBefore(sub, sample)) return;
+    const now = Date.now();
+    // The sample's stamp, when the router put one, is the robot side's
+    // clock, as the bridge's stamp is on Foxglove; else this device's.
+    const stamp = sample.timestamp
+      ? ntp64ToNs(sample.timestamp.time)
+      : { sec: Math.floor(now / 1000), nsec: (now % 1000) * 1_000_000, ns: null };
+    sub.delivery.receive(
+      sample.payload,
+      sub.label,
+      sample.payload.byteLength,
+      stamp.sec,
+      stamp.nsec,
+      now,
+      asker ? null : stamp.ns,
+    );
   }
 
   /**
@@ -948,6 +1084,9 @@ export class ZenohClient implements IProtocolClient {
       label: null,
       subscriberId: null,
       token: null,
+      historyAsked: new Set(),
+      anyLatched: false,
+      seenStamps: new Map(),
       warnedTypes: null,
       warnedRaw: false,
       delivery: new TopicDelivery<Uint8Array, ZenohLabel>({
@@ -998,6 +1137,9 @@ export class ZenohClient implements IProtocolClient {
     if (current && state === 'tripped_auto' && sub.subscriberId !== null) {
       session.undeclare(sub.subscriberId);
       sub.subscriberId = null;
+      // A latched message published while tripped is asked for again on half
+      // open; the seen stamps keep what was delivered from coming twice.
+      sub.historyAsked.clear();
       this.log(`[breaker] ${sub.topic} → tripped_auto (sustained overload)`);
     } else if (current && state === 'half_open') {
       sub.delivery.restartLink();
