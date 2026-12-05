@@ -336,3 +336,41 @@ describe('RosGraph: publishers of one topic (the subscribe path)', () => {
     expect(g.publishers('/chatter')).toEqual([]);
   });
 });
+
+describe('RosGraph: naming form and type hashes (the publish path)', () => {
+  const humble = (n: NodeInfo, topic: string, entityId: string): string =>
+    endpointToken({
+      node: n,
+      entityId,
+      kind: 'subscriber',
+      name: topic,
+      ddsType: 'std_msgs::msg::dds_::String_',
+      hashSegment: 'TypeHashNotSupported',
+      qos: DEFAULT_QOS,
+    });
+
+  it('reads the naming form from the endpoints on the domain in use only', () => {
+    const { g } = graph(3);
+    expect(g.namingForm()).toBe('unknown');
+    for (const t of [...talker(3), humble(node(4, 'bb'), '/old', '2')]) g.declare(t);
+    g.snapshotDone();
+    expect(g.namingForm()).toBe('rihs01');
+    g.declare(humble(node(3), '/old', '3'));
+    expect(g.namingForm()).toBe('mixed');
+  });
+
+  it("gives the hashes the robot's endpoints carry for a type, on any topic", () => {
+    const { g } = graph(3);
+    const n = node(3);
+    for (const t of [
+      nodeToken(n),
+      endpoint(n, 'subscriber', '/elsewhere'),
+      endpoint(n, 'publisher', '/count', 'std_msgs::msg::dds_::Int32_', '2'),
+      humble(n, '/old', '3'),
+    ])
+      g.declare(t);
+    g.snapshotDone();
+    expect([...g.typeHashes('std_msgs::msg::dds_::String_')]).toEqual([STRING_HASH]);
+    expect([...g.typeHashes('std_msgs::msg::dds_::Float64_')]).toEqual([]);
+  });
+});

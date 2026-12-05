@@ -17,7 +17,13 @@
  */
 
 import type { ServiceInfo, TopicEndpoints, TopicInfo } from '../types';
-import { parseLivelinessToken, type GraphEndpoint, type GraphEntity } from './keyexpr';
+import {
+  detectNamingForm,
+  parseLivelinessToken,
+  type GraphEndpoint,
+  type GraphEntity,
+  type HashForm,
+} from './keyexpr';
 
 export interface RosGraphOptions {
   /** The domain to use; `undefined` detects it. */
@@ -153,6 +159,29 @@ export class RosGraph {
     const out: GraphEndpoint[] = [];
     for (const e of this.inDomain()) {
       if (e.kind === 'publisher' && e.name === topic) out.push(e);
+    }
+    return out;
+  }
+
+  /**
+   * Which naming form the robot's endpoints on the domain in use take (ADR
+   * 0030 decision 5): Humble's `'unsupported'`, `'rihs01'` for Jazzy and
+   * later, `'mixed'`, or `'unknown'` with no endpoint to read.
+   */
+  namingForm(): HashForm | 'mixed' | 'unknown' {
+    return detectNamingForm(this.inDomain());
+  }
+
+  /**
+   * The type hashes the robot's endpoints on the domain in use carry for
+   * `ddsType`, on any topic: a hash belongs to the type, not to the topic.
+   */
+  typeHashes(ddsType: string): Set<string> {
+    const out = new Set<string>();
+    for (const e of this.inDomain()) {
+      if (e.kind !== 'node' && e.ddsType === ddsType && e.hashForm === 'rihs01') {
+        out.add(e.hashSegment);
+      }
     }
     return out;
   }

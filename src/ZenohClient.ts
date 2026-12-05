@@ -7,8 +7,9 @@
  * The session lifecycle works: connect, the lease, disconnect and the
  * automatic reconnect. So do the topic and service lists, from the robot's
  * liveliness tokens, and subscribing, decoded from a supplied schema text or
- * the bundled standard definitions, or delivered raw. The methods of the later stages
- * (publish, service calls, schemas) still throw `Not implemented; v0.2.0`.
+ * the bundled standard definitions, or delivered raw, and publishing, encoded
+ * from the same definitions. The methods of the later stages (service calls,
+ * parameters, schemas, actions) still throw `Not implemented; v0.2.0`.
  * The class stays unexported from `src/index.ts` until actions work on it.
  *
  * `ProtocolManager.connect` throws a clear "Zenoh support is planned for
@@ -23,6 +24,7 @@
  * decodes CDR for ROS 2 message payloads.
  */
 
+import type { MessageDefinition } from '@foxglove/message-definition';
 import type {
   ActionGoalHandle,
   BucketDef,
@@ -56,25 +58,31 @@ import type {
 } from './types';
 import { abandonSocket } from './abandonSocket';
 import { cdrPayloadCodec, fieldlessCdrPayloadCodec, type CdrPayloadCodec } from './cdrPayload';
+import { ControlOutbox } from './ControlOutbox';
 import { DiscoveryStateHolder } from './discoveryState';
 import { connectAbortReason, validateBackgroundIntervalMs } from './errors';
 import { setModeGetter } from './EventLoopMonitor';
 import { KeyedListenerSets, ListenerSet } from './listeners';
 import { randomBytes } from './randomBytes';
 import { ReconnectCycle } from './ReconnectCycle';
+import { encodeAttachment } from './rmwZenoh/attachment';
 import { RosGraph } from './rmwZenoh/graph';
 import {
   DEFAULT_QOS,
+  TYPE_HASH_NOT_SUPPORTED,
   dataKey,
+  ddsTypeName,
   endpointToken,
   hashForm,
   nodeToken,
   parseDataKey,
+  rosTypeName,
   topicSubscriptionKeyExpr,
   type EndpointQos,
   type GraphEndpoint,
   type NodeInfo,
 } from './rmwZenoh/keyexpr';
+import { EstimatedClock } from './robotTime';
 import { safeLogger } from './safeLogger';
 import { SchemaSources, type LocalDefinitions } from './schemaSources';
 import { buildEffectivePresets } from './SubscriptionBandwidth';
@@ -136,6 +144,26 @@ interface ZenohSubscription {
 }
 
 /**
+ * One topic this client publishes (stage 4). Its MP token is declared once
+ * the graph tells how to name the type (domain, naming form, type hash);
+ * until then, and while that cannot be settled, a publish is dropped with
+ * one warning per reason.
+ */
+interface ZenohPublisher {
+  readonly topic: string;
+  /** The type as the app named it. */
+  readonly schemaName: string;
+  /** Where a PUT goes, its codec and the token declared for it; `null` until settled. */
+  route: { key: string; codec: CdrPayloadCodec; tokenId: number } | null;
+  /** The last sequence number sent: the first PUT carries 1. */
+  sequence: bigint;
+  /** Names this publisher in each attachment, as a ROS publisher's GID does. */
+  readonly gid: Uint8Array;
+  /** The reason a warning last named, so each is told once. */
+  warned: string | null;
+}
+
+/**
  * How many delivered stamps a subscription remembers per clock. A history
  * reply older than that many later samples from its own process can come a
  * second time.
@@ -154,6 +182,26 @@ function typeAsPublished(p: GraphEndpoint): string {
   return hashForm(p.hashSegment) === 'unsupported'
     ? `${p.rosType} (Humble)`
     : `${p.rosType} (type hash ${p.hashSegment.slice('RIHS01_'.length, 'RIHS01_'.length + 8)})`;
+}
+
+/** How a type is named on the robot, for a publisher. */
+interface PublishNaming {
+  domain: number;
+  ddsType: string;
+  rosType: string;
+  form: 'rihs01' | 'unsupported';
+}
+
+/** Why a publisher cannot be settled: `reason` keys its one warning. */
+interface PublishRefusal {
+  reason: string;
+  why: string;
+}
+
+/** `pkg/msg/Name` for a message type named in two or three parts, else `null`. */
+function threePartMessageType(schemaName: string): string | null {
+  const dds = ddsTypeName(schemaName, 'msg');
+  return dds === null ? null : rosTypeName(dds);
 }
 
 /** The publishers' history depths added up: what the bridges ask for (ADR 0033). */
@@ -304,8 +352,26 @@ export class ZenohClient implements IProtocolClient {
   /** The lists as last handed to their listeners, to tell a change. */
   private lastTopicsKey = '[]';
   private lastServicesKey = '[]';
-  /** Topics this client advertises: none until the publish path (stage 4). */
-  private readonly advertisedTopics = new Set<string>();
+  /** Topics this client publishes on the current link; they end with it, as on the other clients. */
+  private readonly publishers = new Map<string, ZenohPublisher>();
+  /**
+   * Robot time (ADR 0037). Not fed yet: the attachment's source time feeds
+   * it in a later slice, so until then `ROBOT_NOW` throws, as robot time is
+   * unknown.
+   */
+  private readonly robotClock = new EstimatedClock();
+  /**
+   * Control-priority publishes (ADR 0018): sent at the top of the next tick,
+   * a newer one on a topic replacing a waiting one.
+   */
+  private readonly controlOutbox = new ControlOutbox<{
+    pub: ZenohPublisher;
+    data: Record<string, unknown>;
+  }>({
+    keyOf: (e) => e.pub,
+    isOpen: () => this.session !== null && this.status === 'connected',
+    send: (e) => this.sendPublish(e.pub, e.data, 'log'),
+  });
 
   private readonly schemaSources: SchemaSources;
   private readonly getThrottleMode: () => ThrottleMode;
@@ -371,9 +437,7 @@ export class ZenohClient implements IProtocolClient {
   }
 
   getRobotTimeStatus(): RobotTimeStatus {
-    // ADR 0037: the client will feed an EstimatedClock from each sample's
-    // attachment source_timestamp, and from /clock under sim time.
-    return { source: 'unknown', simTime: null, sampleAgeMs: null };
+    return this.robotClock.status();
   }
 
   // ADR 0034: both lists come from the one liveliness interest the router
@@ -453,9 +517,10 @@ export class ZenohClient implements IProtocolClient {
     // No cycle runs after a disconnect(), so reconnectAttempt reads 0.
     this.reconnect.end();
 
-    // Stage 1 order (ADR 0030, ADR 0018): a Zenoh CLOSE, then the socket's
-    // close with 1000. The outbox drain and the fence ahead of the CLOSE come
-    // with the publish path, which is what they protect.
+    // ADR 0018 and 0030: the control outbox drains, then a Zenoh CLOSE, then
+    // the socket's close with 1000. The fence between the drain and the
+    // CLOSE (ADR 0026) is not built yet.
+    this.controlOutbox.flush('all');
     const session = this.session;
     const ws = this.ws;
     this.session = null;
@@ -525,6 +590,10 @@ export class ZenohClient implements IProtocolClient {
         ws.onmessage = (event: MessageEvent) => {
           const session = this.session;
           if (!session || !(event.data instanceof ArrayBuffer)) return;
+          // Control publishes that waited while the thread was busy go out
+          // before this batch is parsed (ADR 0018), as on Foxglove.
+          if (this.controlOutbox.size > 0) this.controlOutbox.flush();
+          if (this.session !== session) return;
           try {
             session.receive(new Uint8Array(event.data));
           } catch (err) {
@@ -654,9 +723,29 @@ export class ZenohClient implements IProtocolClient {
     // Before the listeners: a listener that reads a subscription's state
     // after a publisher appeared finds it active.
     for (const sub of this.subscriptions.values()) this.refreshSubscription(sub, session, domain);
+    // A topic advertised before the graph was read declares its token now;
+    // one whose type hash the robot no longer carries is set up again.
+    for (const pub of this.publishers.values()) {
+      if (pub.route !== null && this.hashStillValid(pub.route.key)) continue;
+      if (pub.route !== null) session.undeclare(pub.route.tokenId);
+      pub.route = null;
+      this.routeFor(pub, session, 'quiet');
+    }
     this.discovery.set({ topics: { state: 'available' }, services: { state: 'available' } });
     if (this.session !== session) return;
     this.announceLists();
+  }
+
+  /**
+   * Whether a publisher's data key still names a type hash the robot can
+   * read: with no robot endpoint of the type, the computed hash stands; once
+   * one appears, its hash must be among theirs, as in `publishDefinition`.
+   */
+  private hashStillValid(key: string): boolean {
+    const data = parseDataKey(key);
+    if (!data || data.hashForm !== 'rihs01') return true;
+    const robot = this.graph.typeHashes(data.ddsType);
+    return robot.size === 0 || robot.has(data.hashSegment);
   }
 
   /** This client's node on `domain`: one per session, named for it. */
@@ -902,14 +991,16 @@ export class ZenohClient implements IProtocolClient {
 
   /** Tell each list's listeners its current contents, if they changed since last told. */
   private announceLists(): void {
-    const topics = this.graph.topics();
-    const topicsKey = JSON.stringify(topics);
+    // Keyed on the robot's list alone: the listeners report its changes, and
+    // the app's own topics ride along (TopicInfo.source).
+    const topics = this.topicList();
+    const topicsKey = JSON.stringify(this.graph.topics());
     const services = this.graph.services();
     const servicesKey = JSON.stringify(services);
     const session = this.session;
     if (topicsKey !== this.lastTopicsKey) {
       this.lastTopicsKey = topicsKey;
-      this.topicsListeners.emit(withSource(topics, this.advertisedTopics));
+      this.topicsListeners.emit(topics);
       if (this.session !== session) return;
     }
     if (servicesKey !== this.lastServicesKey) {
@@ -999,6 +1090,9 @@ export class ZenohClient implements IProtocolClient {
     for (const sub of this.subscriptions.values()) sub.delivery.dispose();
     this.subscriptions.clear();
     this.labels.clear();
+    // Publishers end with the link too, as on Foxglove and rosbridge; their
+    // tokens died with the session.
+    this.publishers.clear();
     this.nextEntityId = 1;
     // The graph's tokens go in setStatus, with the lists' state, once the
     // status has left 'connected': a listener that connect()s here would be
@@ -1098,7 +1192,31 @@ export class ZenohClient implements IProtocolClient {
   }
 
   async getAvailableTopics(): Promise<TopicInfo[]> {
-    return withSource(this.graph.topics(), this.advertisedTopics);
+    return this.topicList();
+  }
+
+  /**
+   * The robot's topics and this client's own (ADR 0029). The graph leaves
+   * this client's tokens out, so its own topics come from its publishers,
+   * marked `'app'`, as is a robot topic it also publishes on.
+   */
+  private topicList(): TopicInfo[] {
+    const topics = this.graph.topics();
+    const listed = new Set(topics.map((t) => `${t.topic}\0${t.schemaName}`));
+    // Only publishers declared on the robot: one that could not be set up
+    // publishes nothing.
+    const declared = new Set<string>();
+    for (const pub of this.publishers.values()) {
+      if (pub.route === null) continue;
+      declared.add(pub.topic);
+      const rosType = threePartMessageType(pub.schemaName) ?? pub.schemaName;
+      if (listed.has(`${pub.topic}\0${rosType}`)) continue;
+      topics.push({ topic: pub.topic, schemaName: rosType, encoding: 'cdr' });
+    }
+    topics.sort((a, b) =>
+      a.topic < b.topic ? -1 : a.topic > b.topic ? 1 : a.schemaName < b.schemaName ? -1 : 1,
+    );
+    return withSource(topics, declared);
   }
 
   /**
@@ -1241,21 +1359,253 @@ export class ZenohClient implements IProtocolClient {
     return sub.token !== null && sub.label !== null ? 'active' : 'pending';
   }
 
+  /**
+   * Stage 4. A PUT of the message's CDR on the topic's data key, with the
+   * rmw attachment, reliable. No first-publish hold as on Foxglove: the
+   * router hands a PUT to the subscribers already declared, with no
+   * publisher to create on the robot first.
+   */
   publish(
-    _topic: string,
-    _schemaName: string,
-    _data: Record<string, unknown>,
-    _options?: PublishOptions,
+    topic: string,
+    schemaName: string,
+    data: Record<string, unknown>,
+    options?: PublishOptions,
   ): void {
-    throw NOT_IMPLEMENTED();
+    if (!this.session || this.status !== 'connected') return;
+    // Throws before anything is queued; the stamp is filled at the send.
+    this.robotClock.check(data);
+    const pub = this.advertise(topic, schemaName);
+    if (options?.priority === 'control') {
+      this.controlOutbox.enqueue({ pub, data });
+      return;
+    }
+    this.sendPublish(pub, data, 'throw');
   }
 
-  ensureAdvertised(_topic: string, _schemaName: string): void {
-    throw NOT_IMPLEMENTED();
+  ensureAdvertised(topic: string, schemaName: string): void {
+    if (!this.session || this.status !== 'connected') return;
+    this.advertise(topic, schemaName);
   }
 
-  unadvertise(_topic: string): void {
-    throw NOT_IMPLEMENTED();
+  unadvertise(topic: string): void {
+    const pub = this.publishers.get(topic);
+    if (!pub) return;
+    // A control publish still waiting for this publisher is withdrawn with
+    // it: `sendPublish` sends only for the publisher that queued it.
+    this.publishers.delete(topic);
+    if (pub.route) this.session?.undeclare(pub.route.tokenId);
+  }
+
+  /**
+   * Register `topic` as this client's, and declare its token if the graph
+   * allows. Another type on a topic already advertised replaces its
+   * publisher, as rosbridge re-advertises. No list listener is told: they
+   * report the robot's list (`TopicInfo.source`).
+   */
+  private advertise(topic: string, schemaName: string): ZenohPublisher {
+    const existing = this.publishers.get(topic);
+    if (existing) {
+      const named = (s: string) => threePartMessageType(s) ?? s;
+      if (named(existing.schemaName) === named(schemaName)) return existing;
+      this.unadvertise(topic);
+    }
+    const pub: ZenohPublisher = {
+      topic,
+      schemaName,
+      route: null,
+      sequence: 0n,
+      gid: randomBytes(16),
+      warned: null,
+    };
+    this.publishers.set(topic, pub);
+    this.routeFor(pub, this.session!, 'quiet');
+    return pub;
+  }
+
+  /**
+   * PUT `data` on `topic`, its `ROBOT_NOW` filled now. A message the codec
+   * cannot encode throws to a `publish()` caller (`'throw'`); from the
+   * outbox's tick there is no caller, so it is logged (`'log'`).
+   */
+  private sendPublish(
+    pub: ZenohPublisher,
+    data: Record<string, unknown>,
+    onError: 'throw' | 'log',
+  ): void {
+    const { topic } = pub;
+    const session = this.session;
+    // A publisher unadvertised or replaced since the publish sends nothing.
+    if (this.publishers.get(topic) !== pub || !session) return;
+    const route = pub.route ?? this.routeFor(pub, session, 'warn');
+    if (!route) return;
+    const stamped = this.robotClock.stamp(data);
+    if (stamped === null) {
+      this.logger.warn(
+        `[ZenohClient] A publish holding ROBOT_NOW on "${topic}" was dropped: ` +
+          'robot time became unknown before it was sent.',
+      );
+      return;
+    }
+    let payload: Uint8Array;
+    try {
+      payload = route.codec.encode(stamped);
+    } catch (err) {
+      if (onError === 'throw') throw err;
+      this.logger.error(
+        `[ZenohClient] A control-priority publish on "${topic}" could not be encoded: ` +
+          (err instanceof Error ? err.message : String(err)),
+      );
+      return;
+    }
+    pub.sequence += 1n;
+    session.put(route.key, payload, {
+      attachment: encodeAttachment({
+        sequence: pub.sequence,
+        sourceTimeNs: BigInt(Date.now()) * 1_000_000n,
+        gid: pub.gid,
+      }),
+    });
+  }
+
+  /**
+   * Settle where `pub`'s PUTs go, declaring its MP token, or return `null`
+   * with one warning per reason. Before the graph is read the publisher
+   * waits, and says so only when a publish is dropped for it (`'warn'`).
+   *
+   * The type hash (stage 4): Humble's keys carry none. On Jazzy and later,
+   * the hash the robot's endpoints already carry for the type, which the
+   * definition must match, so the bytes are the layout the robot reads;
+   * with none in the graph, the hash computed from the definition.
+   */
+  private routeFor(
+    pub: ZenohPublisher,
+    session: ZenohSession,
+    quietBeforeGraph: 'quiet' | 'warn',
+  ): ZenohPublisher['route'] {
+    const naming = this.publishNaming(pub.schemaName);
+    const settled = 'reason' in naming ? naming : this.publishDefinition(naming);
+    if ('reason' in settled) {
+      if (settled.reason !== 'not read' || quietBeforeGraph === 'warn') {
+        this.publishWarning(pub, settled.reason, settled.why);
+      }
+      return null;
+    }
+    const { domain, ddsType, hashSegment, defs } = settled;
+    let key: string;
+    let token: string;
+    try {
+      key = dataKey(domain, pub.topic, ddsType, hashSegment);
+      token = endpointToken({
+        node: this.ownNode(domain),
+        entityId: String(this.nextEntityId),
+        kind: 'publisher',
+        name: pub.topic,
+        ddsType,
+        hashSegment,
+        qos: DEFAULT_QOS,
+      });
+    } catch (err) {
+      this.publishWarning(pub, 'topic', err instanceof Error ? err.message : String(err));
+      return null;
+    }
+    this.nextEntityId++;
+    const codec =
+      (defs[0]?.definitions.length ?? 0) === 0 ? fieldlessCdrPayloadCodec() : cdrPayloadCodec(defs);
+    pub.route = { key, codec, tokenId: session.declareToken(token) };
+    pub.warned = null;
+    return pub.route;
+  }
+
+  /** How the graph names `schemaName` on this robot: domain, DDS type and naming form. */
+  private publishNaming(schemaName: string): PublishNaming | PublishRefusal {
+    const domain = this.graph.domainId();
+    if (!this.graphViewComplete) {
+      return {
+        reason: 'not read',
+        why: "the robot's ROS graph is not read yet, so the domain and the type's naming are not known",
+      };
+    }
+    if (domain === undefined) {
+      return {
+        reason: 'no domain',
+        why:
+          'no ROS domain is in use: the router shows no nodes, or nodes on several domains ' +
+          '(the warning about domains names them)',
+      };
+    }
+    const ddsType = ddsTypeName(schemaName, 'msg');
+    const rosType = ddsType && rosTypeName(ddsType);
+    if (!ddsType || !rosType) {
+      return { reason: 'name', why: `"${schemaName}" is not a message type name` };
+    }
+    const form = this.graph.namingForm();
+    if (form === 'mixed') {
+      return {
+        reason: form,
+        why:
+          "the robot's endpoints mix Humble's naming and a later distribution's, so the " +
+          'type cannot be named for both',
+      };
+    }
+    if (form === 'unknown') {
+      return {
+        reason: form,
+        why:
+          'no endpoint on the robot shows whether it runs Humble or a later distribution, ' +
+          "so the type's naming is not known",
+      };
+    }
+    return { domain, ddsType, rosType, form };
+  }
+
+  /**
+   * The definition to encode with and the hash segment to publish under: on
+   * Jazzy and later one the robot's endpoints carry for the type, which the
+   * definition must match, else the one computed from it.
+   */
+  private publishDefinition(
+    naming: PublishNaming,
+  ): (PublishNaming & { hashSegment: string; defs: MessageDefinition[] }) | PublishRefusal {
+    const { ddsType, rosType, form } = naming;
+    const robotHashes = form === 'rihs01' ? this.graph.typeHashes(ddsType) : new Set<string>();
+    let unmatched: string | null = null;
+    const accept =
+      robotHashes.size === 0
+        ? undefined
+        : (found: LocalDefinitions): boolean => {
+            const hash = found.typeHash?.() ?? null;
+            if (hash !== null && robotHashes.has(hash)) return true;
+            unmatched ??= hash ?? 'one that could not be computed';
+            return false;
+          };
+    const variant = form === 'unsupported' ? 'humble' : 'current';
+    const local = this.schemaSources.local(rosType, variant, accept);
+    if (!local && unmatched === null) {
+      return {
+        reason: 'no definition',
+        why: `no definition of ${rosType} is known; supply it in schemaTexts`,
+      };
+    }
+    if (!local) {
+      return {
+        reason: 'hash',
+        why:
+          `the robot's type hash for ${rosType} is ${[...robotHashes].sort().join(', ')}, ` +
+          `and the definition this client holds has ${unmatched}`,
+      };
+    }
+    const hashSegment = form === 'unsupported' ? TYPE_HASH_NOT_SUPPORTED : local.typeHash?.();
+    if (!hashSegment) {
+      return { reason: 'no hash', why: `the type hash of ${rosType} could not be computed` };
+    }
+    return { ...naming, hashSegment, defs: local.defs };
+  }
+
+  /** Warn that publishes on `pub` are dropped, once per `reason`. */
+  private publishWarning(pub: ZenohPublisher, reason: string, why: string): void {
+    if (pub.warned === reason) return;
+    pub.warned = reason;
+    this.logger.warn(`[ZenohClient] Publishes on "${pub.topic}" are dropped: ${why}.`);
   }
 
   getBreakerState(topic: string): CircuitBreakerState {

@@ -702,3 +702,81 @@ describe.runIf(RMW === 'rmw_zenoh_cpp')('ZenohClient subscribe against rmw_zenoh
     }
   }, 40_000);
 });
+
+describe.runIf(RMW === 'rmw_zenoh_cpp')('ZenohClient publish against rmw_zenohd', () => {
+  const clients: ZenohClient[] = [];
+
+  afterEach(async () => {
+    for (const client of clients.splice(0)) await client.disconnect();
+  });
+
+  async function connected(): Promise<ZenohClient> {
+    const client = new ZenohClient({ latencyProbeMs: 0 });
+    clients.push(client);
+    await client.connect(inject('zenohUrl')!);
+    await waitFor(
+      () => client.getDiscoveryState().topics.state === 'available',
+      10_000,
+      'the topic list',
+    );
+    return client;
+  }
+
+  /**
+   * Publish `message` every 300 ms until `ros2 topic echo --once` on the
+   * robot prints one, and return what it printed: `''` when it printed
+   * nothing in 25 s. The robot's subscriber matches the data key's type
+   * hash, so a wrong hash prints nothing.
+   */
+  async function echoedOnRobot(
+    client: ZenohClient,
+    topic: string,
+    type: string,
+    message: Record<string, unknown>,
+  ): Promise<string> {
+    let done = false;
+    const printed = execInBridge(
+      `${ROS_SETUP} && timeout 25 ros2 topic echo --once --no-daemon ${topic} ${type}`,
+      30_000,
+    )
+      // `timeout` ends the echo with an error when nothing arrived.
+      .catch(() => '')
+      .finally(() => {
+        done = true;
+      });
+    while (!done) {
+      client.publish(topic, type, message);
+      await new Promise((r) => setTimeout(r, 300));
+    }
+    return printed;
+  }
+
+  // A nested standard type from the bundle: Twist reaches Vector3, so its
+  // type hash is computed over both, and the robot's echo matches it.
+  it('the robot receives a bundled type the client publishes', async () => {
+    const client = await connected();
+    const printed = await echoedOnRobot(client, '/zenoh_pub_twist', 'geometry_msgs/msg/Twist', {
+      linear: { x: 0.5, y: 0, z: 0 },
+      angular: { x: 0, y: 0, z: -0.25 },
+    });
+    expect(printed).toMatch(/linear:\s*\n\s*x: 0\.5/);
+    expect(printed).toMatch(/angular:[\s\S]*z: -0\.25/);
+  }, 40_000);
+
+  it('the robot sees the client as the publisher of its topic', async () => {
+    const client = await connected();
+    client.ensureAdvertised('/zenoh_pub_info', 'std_msgs/msg/String');
+    let info = '';
+    await waitFor(
+      async () => {
+        info = await execInBridge(`${ROS_SETUP} && ros2 topic info -v --no-daemon /zenoh_pub_info`);
+        return /Publisher count: 1/.test(info);
+      },
+      20_000,
+      'the client as publisher in ros2 topic info',
+      1_000,
+    );
+    expect(info).toMatch(/Node name: ros_mobile_bridge_[0-9a-f]{8}/);
+    expect(info).toContain('std_msgs/msg/String');
+  }, 30_000);
+});
