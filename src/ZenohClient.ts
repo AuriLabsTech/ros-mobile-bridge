@@ -65,7 +65,7 @@ import { setModeGetter } from './EventLoopMonitor';
 import { KeyedListenerSets, ListenerSet } from './listeners';
 import { randomBytes } from './randomBytes';
 import { ReconnectCycle } from './ReconnectCycle';
-import { encodeAttachment } from './rmwZenoh/attachment';
+import { encodeAttachment, readAttachment } from './rmwZenoh/attachment';
 import { RosGraph } from './rmwZenoh/graph';
 import {
   DEFAULT_QOS,
@@ -82,7 +82,7 @@ import {
   type GraphEndpoint,
   type NodeInfo,
 } from './rmwZenoh/keyexpr';
-import { EstimatedClock } from './robotTime';
+import { ZenohRobotClock } from './rmwZenoh/robotClock';
 import { safeLogger } from './safeLogger';
 import { SchemaSources, type LocalDefinitions } from './schemaSources';
 import { buildEffectivePresets } from './SubscriptionBandwidth';
@@ -93,6 +93,8 @@ import { CLIENT_LEASE_MS, ZenohSession, type Sample, type SessionEnd } from './z
 
 /** Every liveliness token of every ROS domain: the domain is read from them (ADR 0030 decision 13). */
 const GRAPH_KEY = '@ros2_lv/**';
+/** The type of `/clock`, whose samples feed sim time (ADR 0037 decision 4). */
+const CLOCK_TYPE = 'rosgraph_msgs/msg/Clock';
 
 /** Lowercase hex of `bytes`, the form a token carries a Zenoh session id in. */
 function hex(bytes: Uint8Array): string {
@@ -354,12 +356,11 @@ export class ZenohClient implements IProtocolClient {
   private lastServicesKey = '[]';
   /** Topics this client publishes on the current link; they end with it, as on the other clients. */
   private readonly publishers = new Map<string, ZenohPublisher>();
-  /**
-   * Robot time (ADR 0037). Not fed yet: the attachment's source time feeds
-   * it in a later slice, so until then `ROBOT_NOW` throws, as robot time is
-   * unknown.
-   */
-  private readonly robotClock = new EstimatedClock();
+  /** Robot time (ADR 0037): wall time from attachments, sim time from `/clock`, chosen per topic by the graph. */
+  private readonly robotClock = new ZenohRobotClock(
+    (topic) => this.graph.clockMode(topic),
+    (message) => this.logger.warn(`[ZenohClient] ${message}`),
+  );
   /**
    * Control-priority publishes (ADR 0018): sent at the top of the next tick,
    * a newer one on a topic replacing a waiting one.
@@ -436,6 +437,23 @@ export class ZenohClient implements IProtocolClient {
     return 'unknown';
   }
 
+  /**
+   * Robot time on Zenoh comes from the publish time rmw_zenoh attaches to
+   * every live sample on the topics this client subscribes to, whichever
+   * machine published it. Subscribe to a topic the robot itself publishes:
+   * a laptop or another phone publishing on a subscribed topic adds its own
+   * clock. Clocks more than about a second apart leave robot time unknown,
+   * so `ROBOT_NOW` refuses; clocks closer than that can put the estimate
+   * ahead of the robot by the gap.
+   *
+   * Under simulated time, robot time comes from `/clock` samples only, so
+   * subscribe to `/clock`. A topic is on simulated time when the nodes
+   * subscribing to it also subscribe to `/clock`, as ROS nodes with
+   * `use_sim_time` do; with no subscriber, when any robot node does. This
+   * getter reports the robot as a whole: `simTime` is `true` when any of its
+   * nodes runs on simulated time. A topic whose subscribers disagree cannot
+   * take `ROBOT_NOW`.
+   */
   getRobotTimeStatus(): RobotTimeStatus {
     return this.robotClock.status();
   }
@@ -957,6 +975,7 @@ export class ZenohClient implements IProtocolClient {
     const sub = this.subscriptionFor(key);
     if (!sub?.label || (asker && sub !== asker)) return;
     if (seenBefore(sub, sample)) return;
+    if (!asker) this.observeRobotTime(sub.label.schemaName, sample);
     const now = Date.now();
     // The sample's stamp, when the router put one, is the robot side's
     // clock, as the bridge's stamp is on Foxglove; else this device's.
@@ -972,6 +991,21 @@ export class ZenohClient implements IProtocolClient {
       now,
       asker ? null : stamp.ns,
     );
+  }
+
+  /**
+   * Feed robot time from a live sample's rmw attachment (ADR 0037 decision
+   * 4): the publisher's clock when it published, which no router rewrites,
+   * unlike the sample's own timestamp. History replies stay out: a latched
+   * sample may be hours old, and would read as the robot's clock stepping
+   * back. A paused subscription's samples are dropped before they are read
+   * (`admitPush`), so they feed nothing. A sample of `/clock`'s own type
+   * also feeds sim time; another type on that name would be misread.
+   */
+  private observeRobotTime(schemaName: string, sample: Sample): void {
+    const attachment = sample.attachment && readAttachment(sample.attachment);
+    if (attachment) this.robotClock.observeSourceTime(Number(attachment.sourceTimeNs));
+    if (schemaName === CLOCK_TYPE) this.robotClock.observeClockSample(sample.payload);
   }
 
   /**
@@ -1094,6 +1128,9 @@ export class ZenohClient implements IProtocolClient {
     // tokens died with the session.
     this.publishers.clear();
     this.nextEntityId = 1;
+    // Unknown at once on a drop: a restarted robot may be about to step its
+    // clock (ADR 0037, staleness amendment item 2).
+    this.robotClock.reset();
     // The graph's tokens go in setStatus, with the lists' state, once the
     // status has left 'connected': a listener that connect()s here would be
     // told the dying link is up, and a status listener reads lists and state
@@ -1345,6 +1382,8 @@ export class ZenohClient implements IProtocolClient {
     if (sub.delivery.callbackCount > 0) return;
     sub.delivery.dispose();
     this.subscriptions.delete(sub.topic);
+    // The simulation runs on without the feed: a held tick would only age.
+    if (sub.label?.schemaName === CLOCK_TYPE) this.robotClock.forgetSimTime();
     const session = this.session;
     if (!session) return;
     if (sub.subscriberId !== null) session.undeclare(sub.subscriberId);
@@ -1373,7 +1412,7 @@ export class ZenohClient implements IProtocolClient {
   ): void {
     if (!this.session || this.status !== 'connected') return;
     // Throws before anything is queued; the stamp is filled at the send.
-    this.robotClock.check(data);
+    this.robotClock.check(topic, data);
     const pub = this.advertise(topic, schemaName);
     if (options?.priority === 'control') {
       this.controlOutbox.enqueue({ pub, data });
@@ -1438,7 +1477,7 @@ export class ZenohClient implements IProtocolClient {
     if (this.publishers.get(topic) !== pub || !session) return;
     const route = pub.route ?? this.routeFor(pub, session, 'warn');
     if (!route) return;
-    const stamped = this.robotClock.stamp(data);
+    const stamped = this.robotClock.stamp(topic, data);
     if (stamped === null) {
       this.logger.warn(
         `[ZenohClient] A publish holding ROBOT_NOW on "${topic}" was dropped: ` +

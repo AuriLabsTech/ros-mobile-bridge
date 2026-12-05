@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, inject, it } from 'vitest';
 import { ZenohClient } from '../../src/ZenohClient';
+import { RobotTimeUnknownError } from '../../src/errors';
+import { ROBOT_NOW } from '../../src/robotTime';
 import { parseLivelinessToken } from '../../src/rmwZenoh/keyexpr';
 import type { RosMessage } from '../../src/types';
 import type { Sample } from '../../src/zenoh/session';
@@ -779,4 +781,86 @@ describe.runIf(RMW === 'rmw_zenoh_cpp')('ZenohClient publish against rmw_zenohd'
     expect(info).toMatch(/Node name: ros_mobile_bridge_[0-9a-f]{8}/);
     expect(info).toContain('std_msgs/msg/String');
   }, 30_000);
+
+  // ADR 0037 decision 4: robot time from the source time in the rmw
+  // attachment of each live sample, here the fixture's /chatter. The robot's
+  // echo prints the stamp, which must be its own clock, to the second.
+  it('stamps ROBOT_NOW with robot time learned from the samples it receives', async () => {
+    const client = await connected();
+    // The robot container shares this machine's clock, so the stamp alone
+    // cannot tell the estimate from the device's clock: with no sample yet,
+    // there is no estimate, and the publish must refuse.
+    expect(() =>
+      client.publish('/zenoh_pub_stamped', 'std_msgs/msg/Header', {
+        stamp: ROBOT_NOW,
+        frame_id: 'base_link',
+      }),
+    ).toThrow(RobotTimeUnknownError);
+    client.subscribe('/chatter', () => {}, { disableAdaptive: true });
+    await waitFor(
+      () => client.getRobotTimeStatus().source === 'estimate',
+      15_000,
+      'robot time from /chatter',
+    );
+    const printed = await echoedOnRobot(client, '/zenoh_pub_stamped', 'std_msgs/msg/Header', {
+      stamp: ROBOT_NOW,
+      frame_id: 'base_link',
+    });
+    const robotSec = Number((await execInBridge('date +%s')).trim());
+    const sec = Number(/sec: (\d+)/.exec(printed)?.[1]);
+    expect(printed).toContain('frame_id: base_link');
+    expect(Math.abs(sec - robotSec)).toBeLessThanOrEqual(3);
+  }, 60_000);
+
+  // ADR 0037 decision 4 under sim time: a node with use_sim_time subscribes
+  // to /clock itself, so the graph marks its topic as sim time, and the
+  // stamp comes from the /clock samples the client subscribes to.
+  it('stamps ROBOT_NOW from /clock for a node on sim time', async () => {
+    const listener =
+      `python3 -c "import rclpy; from rclpy.node import Node; from rclpy.parameter import Parameter; ` +
+      `from std_msgs.msg import Header; rclpy.init(); ` +
+      `n = Node('zenoh_sim_listener', parameter_overrides=[Parameter('use_sim_time', value=True)]); ` +
+      `n.create_subscription(Header, '/zenoh_sim_cmd', ` +
+      `lambda m: open('/tmp/zenoh_sim_stamp', 'w').write(str(m.stamp.sec)), 10); rclpy.spin(n)"`;
+    try {
+      await execInBridge('rm -f /tmp/zenoh_sim_stamp');
+      await startInBridge(listener);
+      await startInBridge(
+        `ros2 topic pub -r 10 /clock rosgraph_msgs/msg/Clock "{clock: {sec: 4242}}"`,
+      );
+      const client = await connected();
+      client.subscribe('/clock', () => {}, { disableAdaptive: true });
+      await waitFor(
+        () => {
+          const s = client.getRobotTimeStatus();
+          return s.simTime === true && s.source === 'estimate';
+        },
+        20_000,
+        'sim time from /clock',
+      );
+      let stamp = '';
+      await waitFor(
+        async () => {
+          try {
+            client.publish('/zenoh_sim_cmd', 'std_msgs/msg/Header', {
+              stamp: ROBOT_NOW,
+              frame_id: 'base_link',
+            });
+          } catch (err) {
+            // Retried until the deadline: the assertion below says which clock won.
+            if (!(err instanceof RobotTimeUnknownError)) throw err;
+          }
+          stamp = await execInBridge('cat /tmp/zenoh_sim_stamp 2>/dev/null || true');
+          return stamp.trim() !== '';
+        },
+        20_000,
+        'the sim-time node receiving a stamped Header',
+        300,
+      );
+      expect(stamp.trim()).toBe('4242');
+    } finally {
+      await stopInBridge('python3 -c import rclpy');
+      await stopInBridge('ros2 topic pub -r 10 /clock');
+    }
+  }, 60_000);
 });

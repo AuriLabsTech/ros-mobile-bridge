@@ -80,9 +80,26 @@ export function fragment(
 }
 
 /**
+ * A PUT body: header (T when stamped, Z when it has an attachment), the
+ * timestamp, the attachment extension (id 3, zbuf: `0x43`), the payload.
+ */
+function putBody(
+  w: ByteWriter,
+  payload: Uint8Array,
+  stampNtp64: bigint | undefined,
+  clock: number,
+  attachment: Uint8Array | undefined,
+): Uint8Array {
+  w.u8(0x01 | (stampNtp64 === undefined ? 0 : 0x20) | (attachment === undefined ? 0 : 0x80));
+  if (stampNtp64 !== undefined) w.vle64(stampNtp64).bytes(new Uint8Array([clock]));
+  if (attachment !== undefined) w.u8(0x43).bytes(attachment);
+  return w.bytes(payload).finish().slice();
+}
+
+/**
  * PUSH of a PUT whose key is `scope` (a router key id) plus `suffix`, M set;
  * stamped with `stampNtp64` from clock `clock` (one byte, `ab` as `reply`
- * stamps) when given.
+ * stamps) when given, carrying `attachment` when given.
  */
 export function scopedPut(
   scope: number,
@@ -90,19 +107,13 @@ export function scopedPut(
   payload: Uint8Array,
   stampNtp64?: bigint,
   clock = 0xab,
+  attachment?: Uint8Array,
 ): Uint8Array {
   const w = new ByteWriter(64)
     .u8(0x1d | 0x20 | 0x40)
     .vle(scope)
     .str(suffix);
-  if (stampNtp64 === undefined) {
-    w.u8(0x01);
-  } else {
-    w.u8(0x01 | 0x20)
-      .vle64(stampNtp64)
-      .bytes(new Uint8Array([clock]));
-  }
-  return w.bytes(payload).finish().slice();
+  return putBody(w, payload, stampNtp64, clock, attachment);
 }
 
 export function dKeyexpr(id: number, key: string): Uint8Array {
@@ -141,12 +152,16 @@ export function dFinal(interestId: number): Uint8Array {
     .slice();
 }
 
-/** RESPONSE carrying a REPLY of a PUT; with `stampNtp64`, the PUT has a timestamp (T). */
+/**
+ * RESPONSE carrying a REPLY of a PUT; with `stampNtp64`, the PUT has a
+ * timestamp (T); with `attachment`, an attachment.
+ */
 export function reply(
   rid: number,
   key: string,
   payload: Uint8Array,
   stampNtp64?: bigint,
+  attachment?: Uint8Array,
 ): Uint8Array {
   const w = new ByteWriter(96)
     .u8(0x1b | 0x20)
@@ -154,14 +169,7 @@ export function reply(
     .vle(0)
     .str(key)
     .u8(0x04);
-  if (stampNtp64 === undefined) {
-    w.u8(0x01);
-  } else {
-    w.u8(0x01 | 0x20)
-      .vle64(stampNtp64)
-      .bytes(new Uint8Array([0xab]));
-  }
-  return w.bytes(payload).finish().slice();
+  return putBody(w, payload, stampNtp64, 0xab, attachment);
 }
 
 export function replyErr(rid: number, key: string, payload: Uint8Array): Uint8Array {

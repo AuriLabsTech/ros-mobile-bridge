@@ -16,7 +16,8 @@ import { ZenohClient } from '../src/ZenohClient';
 import { cdrPayloadCodec } from '../src/cdrPayload';
 import { RobotTimeUnknownError } from '../src/errors';
 import { ROBOT_NOW } from '../src/robotTime';
-import { readAttachment } from '../src/rmwZenoh/attachment';
+import { encodeAttachment, readAttachment } from '../src/rmwZenoh/attachment';
+import { typeHash } from '../src/rmwZenoh/typeHash';
 import {
   DEFAULT_QOS,
   TYPE_HASH_NOT_SUPPORTED,
@@ -35,7 +36,16 @@ import {
   type MockWebSocket,
   type MockWebSocketHandle,
 } from './_helpers/mock-websocket';
-import { dFinal, dToken, frame, initAck, openAck } from './zenoh/routerFrames';
+import {
+  dFinal,
+  dToken,
+  frame,
+  initAck,
+  openAck,
+  reply,
+  responseFinal,
+  scopedPut,
+} from './zenoh/routerFrames';
 
 const URL = 'ws://robot.local:7448';
 const STRING_HASH = 'RIHS01_df668c740482bbd48fb39d76a70dfd4bd59db1288021743503259e948f6b1a18';
@@ -152,6 +162,16 @@ class Router {
   /** A token that appears after the first full view. */
   declare(id: number, token: string): void {
     this.send(dToken(id, token));
+  }
+
+  /** A live PUT on `key` from the robot, with `attachment` when given. */
+  put(key: string, payload: Uint8Array, attachment?: Uint8Array): void {
+    this.send(scopedPut(0, key, payload, undefined, undefined, attachment));
+  }
+
+  /** Answer query `rid` with one sample on `key`, then end it. */
+  answer(rid: number, key: string, payload: Uint8Array, attachment?: Uint8Array): void {
+    this.send(reply(rid, key, payload, undefined, attachment), responseFinal(rid));
   }
 
   private send(...messages: Uint8Array[]): void {
@@ -525,5 +545,278 @@ describe('publish: robot time', () => {
       c.publish('/stamped', 'std_msgs/msg/Header', { stamp: ROBOT_NOW, frame_id: 'base_link' }),
     ).toThrow(RobotTimeUnknownError);
     expect(puts(router.ws)).toEqual([]);
+  });
+
+  // ADR 0037 decision 4: the attachment's source time is the publisher's
+  // clock, which no router rewrites.
+  const HEADER_CODEC = cdrPayloadCodec(
+    parseRosMsgDef(
+      'builtin_interfaces/Time stamp\nstring frame_id\n' +
+        '================================================================================\n' +
+        'MSG: builtin_interfaces/Time\nint32 sec\nuint32 nanosec',
+      { ros2: true },
+    ),
+  );
+  const CHATTER_KEY = `${DOMAIN}/chatter/${STRING_DDS}/${STRING_HASH}`;
+  /** Robot time is this far ahead of this device's monotonic clock. */
+  const ROBOT_OFFSET_MS = 1_800_000_000_000;
+  const robotNowNs = (): bigint =>
+    BigInt(Math.round((performance.now() + ROBOT_OFFSET_MS) * 1_000_000));
+  /** An rmw attachment whose publisher stamped it `delayMs` before now, robot time. */
+  const sentAgo = (delayMs: number, sequence = 1n): Uint8Array =>
+    encodeAttachment({
+      sequence,
+      sourceTimeNs: robotNowNs() - BigInt(delayMs * 1_000_000),
+      gid: new Uint8Array(16).fill(7),
+    });
+  const stampMs = (payload: Uint8Array): number => {
+    const decoded = HEADER_CODEC.decode(payload);
+    if (!decoded.ok) throw new Error('not a Header');
+    const s = (decoded.message as { stamp: { sec: number; nanosec: number } }).stamp;
+    return s.sec * 1000 + s.nanosec / 1_000_000;
+  };
+  const latchedChatter = endpointToken({
+    node: node(),
+    entityId: '1',
+    kind: 'publisher',
+    name: '/chatter',
+    ddsType: STRING_DDS,
+    hashSegment: STRING_HASH,
+    qos: { ...DEFAULT_QOS, durability: 'transient-local', depth: 1 },
+  });
+
+  it("stamps ROBOT_NOW from the source time in the samples' rmw attachments", async () => {
+    const { c } = client();
+    const router = await connected(
+      c,
+      ...JAZZY,
+      endpoint('publisher', '/chatter', STRING_DDS, STRING_HASH),
+    );
+    c.subscribe('/chatter', () => {});
+    // Two samples a second apart, each 20 ms on the way.
+    router.put(CHATTER_KEY, STRING_CODEC.encode({ data: 'a' }), sentAgo(20));
+    await vi.advanceTimersByTimeAsync(1_000);
+    router.put(CHATTER_KEY, STRING_CODEC.encode({ data: 'b' }), sentAgo(20, 2n));
+    expect(c.getRobotTimeStatus().source).toBe('estimate');
+
+    const calledAtMs = Number(robotNowNs()) / 1e6;
+    c.publish('/stamped', 'std_msgs/msg/Header', { stamp: ROBOT_NOW, frame_id: 'base_link' });
+    const [sent] = puts(router.ws);
+    // The estimate trails robot time by the 20 ms delay.
+    expect(stampMs(sent!.payload)).toBeCloseTo(calledAtMs - 20, 0);
+  });
+
+  it('a sample with no rmw attachment says nothing about robot time', async () => {
+    const { c } = client();
+    const router = await connected(
+      c,
+      ...JAZZY,
+      endpoint('publisher', '/chatter', STRING_DDS, STRING_HASH),
+    );
+    c.subscribe('/chatter', () => {});
+    router.put(CHATTER_KEY, STRING_CODEC.encode({ data: 'a' }));
+    await vi.advanceTimersByTimeAsync(1_000);
+    router.put(CHATTER_KEY, STRING_CODEC.encode({ data: 'b' }));
+    expect(c.getRobotTimeStatus().source).toBe('unknown');
+  });
+
+  it('a history reply does not feed robot time: a latched sample may be hours old', async () => {
+    const { c } = client();
+    const router = await connected(c, ...JAZZY, latchedChatter);
+    const got: unknown[] = [];
+    c.subscribe('/chatter', (m) => got.push(m.data), { disableAdaptive: true });
+    router.put(CHATTER_KEY, STRING_CODEC.encode({ data: 'a' }), sentAgo(20));
+    await vi.advanceTimersByTimeAsync(1_000);
+    router.put(CHATTER_KEY, STRING_CODEC.encode({ data: 'b' }), sentAgo(20, 2n));
+    expect(c.getRobotTimeStatus().source).toBe('estimate');
+    // Fed to the clock, an hour-old stamp would read as a backward step and
+    // turn robot time unknown.
+    router.answer(1, CHATTER_KEY, STRING_CODEC.encode({ data: 'old' }), sentAgo(3_600_000));
+    // The reply reached the subscription, so the guard, not a filter, kept it out.
+    expect(got).toContainEqual({ data: 'old' });
+    expect(c.getRobotTimeStatus().source).toBe('estimate');
+  });
+
+  it('forgets robot time on disconnect', async () => {
+    const { c } = client();
+    const router = await connected(
+      c,
+      ...JAZZY,
+      endpoint('publisher', '/chatter', STRING_DDS, STRING_HASH),
+    );
+    c.subscribe('/chatter', () => {});
+    router.put(CHATTER_KEY, STRING_CODEC.encode({ data: 'a' }), sentAgo(20));
+    await vi.advanceTimersByTimeAsync(1_000);
+    router.put(CHATTER_KEY, STRING_CODEC.encode({ data: 'b' }), sentAgo(20, 2n));
+    expect(c.getRobotTimeStatus().source).toBe('estimate');
+    await c.disconnect();
+    expect(c.getRobotTimeStatus()).toEqual({ source: 'unknown', simTime: null, sampleAgeMs: null });
+  });
+});
+
+// ADR 0037 decision 4: under sim time, /clock is the only source. A node on
+// sim time subscribes to /clock itself (research 2026-12-06, probed on
+// Jazzy and Humble), so the graph says which clock a topic's listeners use.
+describe('publish: robot time under sim time', () => {
+  const CLOCK_DDS = 'rosgraph_msgs::msg::dds_::Clock_';
+  const CLOCK_KEY = `${DOMAIN}/clock/${CLOCK_DDS}/${OTHER_HASH}`;
+  const HEADER_DDS = 'std_msgs::msg::dds_::Header_';
+  const HEADER_HASH = typeHash(
+    'std_msgs/msg/Header',
+    'builtin_interfaces/Time stamp\nstring frame_id',
+    new Map(),
+  )!;
+  const CHATTER_KEY = `${DOMAIN}/chatter/${STRING_DDS}/${STRING_HASH}`;
+  const HEADER_CODEC = cdrPayloadCodec(
+    parseRosMsgDef(
+      'builtin_interfaces/Time stamp\nstring frame_id\n' +
+        '================================================================================\n' +
+        'MSG: builtin_interfaces/Time\nint32 sec\nuint32 nanosec',
+      { ros2: true },
+    ),
+  );
+
+  /** A node on the robot subscribing to `topic`, and to /clock when `sim`. */
+  function listener(zid: string, name: string, topic: string, sim: boolean): string[] {
+    const n: NodeInfo = { ...node(), zid, name };
+    const sub = (t: string, dds: string, hash: string, id: string) =>
+      endpointToken({
+        node: n,
+        entityId: id,
+        kind: 'subscriber',
+        name: t,
+        ddsType: dds,
+        hashSegment: hash,
+        qos: { ...DEFAULT_QOS },
+      });
+    const out = [nodeToken(n), sub(topic, HEADER_DDS, HEADER_HASH, '1')];
+    if (sim) out.push(sub('/clock', CLOCK_DDS, OTHER_HASH, '2'));
+    return out;
+  }
+  /** The simulator's /clock publisher. */
+  const clockPublisher = endpoint('publisher', '/clock', CLOCK_DDS, OTHER_HASH);
+
+  /** A rosgraph_msgs/msg/Clock sample, CDR little endian. */
+  function clockSample(sec: number, nanosec: number): Uint8Array {
+    const bytes = new Uint8Array(12);
+    bytes[1] = 0x01;
+    const view = new DataView(bytes.buffer);
+    view.setInt32(4, sec, true);
+    view.setUint32(8, nanosec, true);
+    return bytes;
+  }
+
+  const stampOf = (payload: Uint8Array): { sec: number; nanosec: number } => {
+    const decoded = HEADER_CODEC.decode(payload);
+    if (!decoded.ok) throw new Error('not a Header');
+    return (decoded.message as { stamp: { sec: number; nanosec: number } }).stamp;
+  };
+
+  const wallAttachment = (seq: bigint): Uint8Array =>
+    encodeAttachment({
+      sequence: seq,
+      sourceTimeNs: BigInt(Date.now()) * 1_000_000n,
+      gid: new Uint8Array(16).fill(7),
+    });
+
+  it('stamps ROBOT_NOW from /clock when the topic listens on sim time, and reports simTime', async () => {
+    const { c } = client();
+    const router = await connected(c, clockPublisher, ...listener('aa', 'servo', '/cmd', true));
+    c.subscribe('/clock', () => {});
+    router.put(CLOCK_KEY, clockSample(120, 500_000_000));
+    expect(c.getRobotTimeStatus()).toMatchObject({ source: 'estimate', simTime: true });
+    c.publish('/cmd', 'std_msgs/msg/Header', { stamp: ROBOT_NOW, frame_id: 'base_link' });
+    expect(stampOf(puts(router.ws)[0]!.payload)).toEqual({ sec: 120, nanosec: 500_000_000 });
+  });
+
+  it('never stamps a sim-time topic from the wall time in sample attachments', async () => {
+    const { c } = client();
+    const router = await connected(
+      c,
+      clockPublisher,
+      endpoint('publisher', '/chatter', STRING_DDS, STRING_HASH),
+      ...listener('aa', 'servo', '/cmd', true),
+    );
+    c.subscribe('/chatter', () => {});
+    router.put(CHATTER_KEY, STRING_CODEC.encode({ data: 'a' }), wallAttachment(1n));
+    await vi.advanceTimersByTimeAsync(1_000);
+    router.put(CHATTER_KEY, STRING_CODEC.encode({ data: 'b' }), wallAttachment(2n));
+    expect(c.getRobotTimeStatus()).toEqual({ source: 'unknown', simTime: true, sampleAgeMs: null });
+    expect(() =>
+      c.publish('/cmd', 'std_msgs/msg/Header', { stamp: ROBOT_NOW, frame_id: 'base_link' }),
+    ).toThrow(RobotTimeUnknownError);
+    expect(puts(router.ws)).toEqual([]);
+  });
+
+  it("refuses ROBOT_NOW, with one warning, when the topic's listeners disagree on the clock", async () => {
+    const { c, warnings } = client();
+    const router = await connected(
+      c,
+      clockPublisher,
+      ...listener('aa', 'servo', '/cmd', true),
+      ...listener('bb', 'logger', '/cmd', false),
+    );
+    c.subscribe('/clock', () => {});
+    router.put(CLOCK_KEY, clockSample(120, 0));
+    const msg = { stamp: ROBOT_NOW, frame_id: 'base_link' };
+    expect(() => c.publish('/cmd', 'std_msgs/msg/Header', msg)).toThrow(RobotTimeUnknownError);
+    expect(() => c.publish('/cmd', 'std_msgs/msg/Header', msg)).toThrow(RobotTimeUnknownError);
+    expect(puts(router.ws)).toEqual([]);
+    const named = warnings.filter((w) => w.includes('/cmd') && w.includes('/clock'));
+    expect(named).toHaveLength(1);
+  });
+
+  it('stamps a wall-time topic from the attachments though another node runs on sim time', async () => {
+    const { c } = client();
+    const router = await connected(
+      c,
+      clockPublisher,
+      endpoint('publisher', '/chatter', STRING_DDS, STRING_HASH),
+      ...listener('aa', 'servo', '/cmd', false),
+      ...listener('bb', 'sim', '/other', true),
+    );
+    c.subscribe('/chatter', () => {});
+    router.put(CHATTER_KEY, STRING_CODEC.encode({ data: 'a' }), wallAttachment(1n));
+    await vi.advanceTimersByTimeAsync(1_000);
+    router.put(CHATTER_KEY, STRING_CODEC.encode({ data: 'b' }), wallAttachment(2n));
+    c.publish('/cmd', 'std_msgs/msg/Header', { stamp: ROBOT_NOW, frame_id: 'base_link' });
+    const { sec } = stampOf(puts(router.ws)[0]!.payload);
+    expect(Math.abs(sec - Date.now() / 1000)).toBeLessThan(2);
+  });
+
+  it('forgets the /clock time on disconnect', async () => {
+    const { c } = client();
+    const router = await connected(c, clockPublisher, ...listener('aa', 'servo', '/cmd', true));
+    c.subscribe('/clock', () => {});
+    router.put(CLOCK_KEY, clockSample(120, 0));
+    await c.disconnect();
+    expect(c.getRobotTimeStatus()).toEqual({ source: 'unknown', simTime: null, sampleAgeMs: null });
+  });
+
+  it('forgets the /clock time when the /clock subscription ends: the simulation runs on without it', async () => {
+    const { c } = client();
+    const router = await connected(c, clockPublisher, ...listener('aa', 'servo', '/cmd', true));
+    const off = c.subscribe('/clock', () => {});
+    router.put(CLOCK_KEY, clockSample(120, 0));
+    expect(c.getRobotTimeStatus().source).toBe('estimate');
+    off();
+    expect(c.getRobotTimeStatus()).toEqual({ source: 'unknown', simTime: true, sampleAgeMs: null });
+    expect(() =>
+      c.publish('/cmd', 'std_msgs/msg/Header', { stamp: ROBOT_NOW, frame_id: 'base_link' }),
+    ).toThrow(RobotTimeUnknownError);
+  });
+
+  it('reads sim time only from a /clock of type rosgraph_msgs/msg/Clock', async () => {
+    const { c } = client();
+    const FLOAT64_DDS = 'std_msgs::msg::dds_::Float64_';
+    const router = await connected(
+      c,
+      endpoint('publisher', '/clock', FLOAT64_DDS, OTHER_HASH),
+      ...listener('aa', 'servo', '/cmd', true),
+    );
+    c.subscribe('/clock', () => {});
+    // Twelve bytes of CDR, read as a Clock would give 120 s.
+    router.put(`${DOMAIN}/clock/${FLOAT64_DDS}/${OTHER_HASH}`, clockSample(120, 0));
+    expect(c.getRobotTimeStatus()).toEqual({ source: 'unknown', simTime: true, sampleAgeMs: null });
   });
 });
