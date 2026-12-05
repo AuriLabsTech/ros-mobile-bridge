@@ -10,7 +10,9 @@
  * 1. the schema text the robot sends, which the client reads itself, since
  *    each transport carries it its own way;
  * 2. a supplied schema text (`ProtocolClientOptions.schemaTexts`);
- * 3. the bundle (`builtinSchemas.ts`);
+ * 3. the bundle: the parameter and action service types (`builtinSchemas.ts`)
+ *    on every transport, and on Zenoh the 14 standard packages
+ *    (`standardDefinitions.ts`);
  * 4. on Zenoh only, the publishing node's `~/get_type_description`;
  * 5. otherwise undecoded delivery with one warning.
  *
@@ -23,9 +25,30 @@ import type { MessageDefinition } from '@foxglove/message-definition';
 import { parse as parseRosMsgDef } from '@foxglove/rosmsg';
 import { getBundledServiceSchema } from './builtinSchemas';
 import { stripInterfaceKind } from './schemaName';
+import { HUMBLE_VARIANTS, STANDARD_DEFINITIONS } from './standardDefinitions';
 
 /** Where {@link SchemaSources.local} found a definition. */
 export type LocalSource = 'supplied' | 'bundled';
+
+/**
+ * Which texts of the 14 standard packages a lookup may use: `'humble'` for
+ * a type a Humble robot publishes, `'current'` for Jazzy and later. Only the
+ * Zenoh client passes one (ADR 0030 amendment 7.1: there the naming form
+ * picks the variant, and the type hash in the key can check the text). The
+ * hash check is not built yet: until it is, a Jazzy or later robot whose
+ * standard type differs from the Jazzy text is decoded with the Jazzy one.
+ */
+export type StandardVariant = 'current' | 'humble';
+
+/** The standard texts of one variant, resolved on demand. */
+interface StandardSet {
+  units: Map<string, Unit>;
+  /** The standard blocks with the supplied ones over them. */
+  withSupplied: Map<string, Block>;
+  parsed: Map<string, LocalDefinitions | null>;
+  /** Supplied types read again with this variant's blocks. */
+  parsedSupplied: Map<string, LocalDefinitions | Missing>;
+}
 
 /** A definition the library holds itself, under its 3-part schema name. */
 export interface LocalDefinitions {
@@ -66,6 +89,8 @@ interface Qualified {
 interface Missing {
   missing: string;
   kind: Kind;
+  /** The type itself, to read again once more types are known. */
+  unit: Unit;
 }
 
 const SEP = '\n' + '='.repeat(80) + '\n';
@@ -105,14 +130,18 @@ const UUID: Block = {
 /**
  * The library-held sources for one client: supplied schema texts, parsed
  * and checked when the client is built, then the bundle. Keeps what it
- * found, per name as asked, so a name parses once; a bundle miss is not
- * kept, since a lookup that finds nothing costs a pattern test and a
- * table read.
+ * found, per name as asked, so a name parses once. A miss in the service
+ * table is not kept, since it costs a pattern test and a table read; the
+ * standard texts of a variant are read in whole at their first lookup, and
+ * every name asked of them is kept, found or not.
  */
 export class SchemaSources {
   private readonly parsed = new Map<string, LocalDefinitions>();
   private readonly supplied = new Map<string, LocalDefinitions | Missing>();
   private readonly warned = new Set<string>();
+  private readonly standard = new Map<StandardVariant, StandardSet>();
+  /** The supplied types others may refer to. */
+  private suppliedBlocks = new Map<string, Block>();
 
   /**
    * @param schemaTexts the app's `schemaTexts` option.
@@ -126,40 +155,91 @@ export class SchemaSources {
   ) {
     if (!schemaTexts) return;
     const units = Object.entries(schemaTexts).flatMap(([key, text]) => unitsOf(key, text));
-    const blocks = new Map<string, Block>([[UUID.name, UUID]]);
+    this.suppliedBlocks = blocksOf(units);
     for (const unit of units) {
-      if (unit.kind !== 'msg' && !/_(Goal|Result|Feedback)$/.test(unit.name)) continue;
-      const name = stripInterfaceKind(unit.name);
-      const clash = blocks.get(name);
-      if (clash && clash.key !== UUID.key) {
-        throw new TypeError(
-          `schemaTexts: "${clash.key}" and "${unit.key}" both define "${name}"; ` +
-            `ROS names it the same way for both, so supply only one.`,
-        );
-      }
-      blocks.set(name, { key: unit.key, name, ...qualify(unit.body, unit.pkg) });
+      this.supplied.set(unit.name, parseUnit(unit, this.suppliedBlocks, 'supplied'));
     }
-    for (const unit of units) this.supplied.set(unit.name, parseUnit(unit, blocks));
   }
 
   /**
    * The definition of `schemaName` from a supplied schema text, then the
    * bundle, or `null`. Takes a 2-part or 3-part name; a 2-part name matches
-   * a supplied type of any kind when exactly one has that name. The bundle
-   * holds service sides only (`<Service>_Request`, `<Service>_Response`),
-   * so a 3-part name whose kind is not `srv` never matches it.
+   * a supplied type of any kind when exactly one has that name. Without
+   * `standard`, the bundle holds service sides only (`<Service>_Request`,
+   * `<Service>_Response`), so a 3-part name whose kind is not `srv` never
+   * matches it.
+   *
+   * With `standard`, the bundle also holds the 14 standard packages, under
+   * their 3-part names, in the texts of that variant.
    */
-  local(schemaName: string): LocalDefinitions | null {
-    const fromSupplied = this.fromSupplied(schemaName);
+  local(schemaName: string, standard?: StandardVariant): LocalDefinitions | null {
+    const fromSupplied = this.fromSupplied(schemaName, standard);
     if (fromSupplied) return fromSupplied;
     const kept = this.parsed.get(schemaName);
     if (kept) return kept;
     const found = bundledServiceSide(schemaName);
-    if (found) this.parsed.set(schemaName, found);
+    if (found) {
+      this.parsed.set(schemaName, found);
+      return found;
+    }
+    return standard ? this.fromStandard(schemaName, standard) : null;
+  }
+
+  private standardSet(variant: StandardVariant): StandardSet {
+    let set = this.standard.get(variant);
+    if (!set) {
+      const texts =
+        variant === 'humble'
+          ? { ...STANDARD_DEFINITIONS, ...HUMBLE_VARIANTS }
+          : STANDARD_DEFINITIONS;
+      // The texts are the library's own, checked by its tests: no line check.
+      const units = Object.entries(texts).flatMap(([key, text]) => unitsOf(key, text, false));
+      set = {
+        units: new Map(units.map((u) => [u.name, u])),
+        // A supplied type names the type it means; the app's own text wins.
+        withSupplied: new Map([...blocksOf(units), ...this.suppliedBlocks]),
+        parsed: new Map(),
+        parsedSupplied: new Map(),
+      };
+      this.standard.set(variant, set);
+    }
+    return set;
+  }
+
+  private fromStandard(schemaName: string, variant: StandardVariant): LocalDefinitions | null {
+    const set = this.standardSet(variant);
+    if (set.parsed.has(schemaName)) return set.parsed.get(schemaName)!;
+    const unit = set.units.get(schemaName);
+    // Nested types follow the same order: a supplied text wins there too.
+    const entry = unit ? parseUnit(unit, set.withSupplied, 'bundled') : null;
+    const found = entry && 'defs' in entry ? entry : null;
+    set.parsed.set(schemaName, found);
     return found;
   }
 
-  private fromSupplied(schemaName: string): LocalDefinitions | null {
+  /**
+   * A supplied type that refers to a type no supplied text defines, read
+   * again with the standard texts of `variant` filling the gap (ADR 0030
+   * amendment 7.1: the search for a nested type goes on down the order).
+   */
+  private suppliedWithStandard(
+    entry: Missing,
+    variant: StandardVariant,
+  ): LocalDefinitions | Missing {
+    const set = this.standardSet(variant);
+    let found = set.parsedSupplied.get(entry.unit.name);
+    if (!found) {
+      try {
+        found = parseUnit(entry.unit, set.withSupplied, 'supplied');
+      } catch {
+        found = entry;
+      }
+      set.parsedSupplied.set(entry.unit.name, found);
+    }
+    return found;
+  }
+
+  private fromSupplied(schemaName: string, standard?: StandardVariant): LocalDefinitions | null {
     let name = schemaName;
     if (schemaName.split('/').length === 2) {
       // A service side asked for in two parts is never a message type.
@@ -170,8 +250,10 @@ export class SchemaSources {
       if (matches.length !== 1) return null;
       name = matches[0]!;
     }
-    const entry = this.supplied.get(name);
-    if (!entry) return null;
+    const stored = this.supplied.get(name);
+    if (!stored) return null;
+    const entry =
+      standard && !('defs' in stored) ? this.suppliedWithStandard(stored, standard) : stored;
     if ('defs' in entry) return entry;
     if (!this.warned.has(name)) {
       this.warned.add(name);
@@ -190,7 +272,7 @@ export class SchemaSources {
  * are made `\n` first: a file saved on Windows ends its lines with `\r\n`,
  * and every line rule below reads `\n` only.
  */
-function unitsOf(key: string, raw: string): Unit[] {
+function unitsOf(key: string, raw: string, check = true): Unit[] {
   const kind = KEY.exec(key)?.[1] as Kind | undefined;
   if (!kind) {
     throw new TypeError(
@@ -199,7 +281,7 @@ function unitsOf(key: string, raw: string): Unit[] {
     );
   }
   const text = raw.replace(/\r\n/g, '\n');
-  checkLines(key, text);
+  if (check) checkLines(key, text);
   const parts = splitOnDividers(text);
   const pkg = key.split('/')[0]!;
   if (kind === 'msg') {
@@ -242,6 +324,27 @@ function unitsOf(key: string, raw: string): Unit[] {
     unit('_GetResult_Response', `int8 status\n${short}_Result result`),
     unit('_FeedbackMessage', `unique_identifier_msgs/UUID goal_id\n${short}_Feedback feedback`),
   ];
+}
+
+/**
+ * The types other types may refer to, under the 2-part names `MSG:` blocks
+ * use: messages and action parts. Two files defining one such name throw.
+ */
+function blocksOf(units: readonly Unit[]): Map<string, Block> {
+  const blocks = new Map<string, Block>([[UUID.name, UUID]]);
+  for (const unit of units) {
+    if (unit.kind !== 'msg' && !/_(Goal|Result|Feedback)$/.test(unit.name)) continue;
+    const name = stripInterfaceKind(unit.name);
+    const clash = blocks.get(name);
+    if (clash && clash.key !== UUID.key) {
+      throw new TypeError(
+        `schemaTexts: "${clash.key}" and "${unit.key}" both define "${name}"; ` +
+          `ROS names it the same way for both, so supply only one.`,
+      );
+    }
+    blocks.set(name, { key: unit.key, name, ...qualify(unit.body, unit.pkg) });
+  }
+  return blocks;
 }
 
 function splitOnDividers(text: string): string[] {
@@ -315,14 +418,18 @@ function qualify(body: string, pkg: string): Qualified {
  * Parses one supplied type with the blocks it reaches and no others, so a
  * type it does not need cannot break it.
  */
-function parseUnit(unit: Unit, blocks: ReadonlyMap<string, Block>): LocalDefinitions | Missing {
+function parseUnit(
+  unit: Unit,
+  blocks: ReadonlyMap<string, Block>,
+  source: LocalSource,
+): LocalDefinitions | Missing {
   const own = qualify(unit.body, unit.pkg);
   const reached = new Map<string, Block>();
   const queue = [...own.refs];
   for (let ref = queue.shift(); ref; ref = queue.shift()) {
     if (reached.has(ref.name)) continue;
     const block = blocks.get(ref.name);
-    if (!block) return { missing: ref.written, kind: unit.kind };
+    if (!block) return { missing: ref.written, kind: unit.kind, unit };
     reached.set(ref.name, block);
     queue.push(...block.refs);
   }
@@ -334,7 +441,7 @@ function parseUnit(unit: Unit, blocks: ReadonlyMap<string, Block>): LocalDefinit
       defs: parseRosMsgDef(text, { ros2: true }),
       name: unit.name,
       kind: unit.kind,
-      source: 'supplied',
+      source,
     };
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);

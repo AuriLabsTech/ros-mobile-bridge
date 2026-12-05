@@ -6,8 +6,8 @@
  *
  * The session lifecycle works: connect, the lease, disconnect and the
  * automatic reconnect. So do the topic and service lists, from the robot's
- * liveliness tokens, and subscribing to a volatile topic, decoded from a
- * supplied schema text or delivered raw. The methods of the later stages
+ * liveliness tokens, and subscribing, decoded from a supplied schema text or
+ * the bundled standard definitions, or delivered raw. The methods of the later stages
  * (publish, service calls, schemas) still throw `Not implemented; v0.2.0`.
  * The class stays unexported from `src/index.ts` until actions work on it.
  *
@@ -67,6 +67,7 @@ import {
   DEFAULT_QOS,
   dataKey,
   endpointToken,
+  hashForm,
   nodeToken,
   parseDataKey,
   topicSubscriptionKeyExpr,
@@ -75,7 +76,7 @@ import {
   type NodeInfo,
 } from './rmwZenoh/keyexpr';
 import { safeLogger } from './safeLogger';
-import { SchemaSources } from './schemaSources';
+import { SchemaSources, type StandardVariant } from './schemaSources';
 import { buildEffectivePresets } from './SubscriptionBandwidth';
 import { TopicDelivery, type DeliveryLabel } from './TopicDelivery';
 import { distinctTopics, notKnown } from './topicEndpoints';
@@ -95,6 +96,8 @@ const NOT_IMPLEMENTED = (): Error => new Error('Not implemented; v0.2.0');
 /** A type's labels and its codec; `null` when no definition is known (raw delivery). */
 interface ZenohLabel extends DeliveryLabel {
   readonly codec: CdrPayloadCodec | null;
+  /** The standard texts the codec was looked up in. */
+  readonly standard: StandardVariant;
 }
 
 /**
@@ -137,6 +140,11 @@ const SEEN_STAMPS = 1024;
 
 /** How many clocks (publishing processes) a subscription remembers stamps for. */
 const SEEN_CLOCKS = 64;
+
+/** A publisher's type, marked when its key is Humble's, which carries no hash. */
+function typeAsPublished(p: GraphEndpoint): string {
+  return hashForm(p.hashSegment) === 'unsupported' ? `${p.rosType} (Humble)` : p.rosType;
+}
 
 /** The publishers' history depths added up: what the bridges ask for (ADR 0033). */
 function sumDepths(publishers: readonly GraphEndpoint[]): number {
@@ -664,7 +672,10 @@ export class ZenohClient implements IProtocolClient {
    */
   private refreshSubscription(sub: ZenohSubscription, session: ZenohSession, domain: number): void {
     const publishers = this.graph.publishers(sub.topic);
-    const types = [...new Set(publishers.map((p) => p.rosType))].sort();
+    // A Humble publisher's layout of a type can differ from a later one's,
+    // so the two forms of one type count as two types (ADR 0030 decision 5:
+    // mixed naming forms are not guessed at).
+    const types = [...new Set(publishers.map(typeAsPublished))].sort();
     if (types.length !== 1) {
       sub.label = null;
       const key = types.join(', ');
@@ -680,7 +691,7 @@ export class ZenohClient implements IProtocolClient {
     // Settled: a disagreement that comes back is news again.
     sub.warnedTypes = null;
     const publisher = publishers[0]!;
-    if (sub.label?.schemaName !== publisher.rosType) sub.label = this.labelFor(publisher.rosType);
+    this.settleLabel(sub, publisher);
     if (sub.subscriberId === null && !sub.delivery.paused) {
       sub.subscriberId = session.declareSubscriber(topicSubscriptionKeyExpr(domain, sub.topic));
     }
@@ -767,19 +778,35 @@ export class ZenohClient implements IProtocolClient {
     }
   }
 
-  /** The label and codec for `rosType`, from a supplied schema text or the bundle. */
-  private labelFor(rosType: string): ZenohLabel {
-    let label = this.labels.get(rosType);
+  /**
+   * Give `sub` the label for `publisher`'s type. Humble's keys carry no
+   * hash, and its publishers send Humble's layout of the standard types.
+   */
+  private settleLabel(sub: ZenohSubscription, publisher: GraphEndpoint): void {
+    const standard: StandardVariant =
+      hashForm(publisher.hashSegment) === 'unsupported' ? 'humble' : 'current';
+    if (sub.label?.schemaName !== publisher.rosType || sub.label.standard !== standard) {
+      sub.label = this.labelFor(publisher.rosType, standard);
+    }
+  }
+
+  /**
+   * The label and codec for `rosType`, from a supplied schema text or the
+   * bundle, the standard packages in the `standard` texts included.
+   */
+  private labelFor(rosType: string, standard: StandardVariant): ZenohLabel {
+    const cacheKey = `${standard} ${rosType}`;
+    let label = this.labels.get(cacheKey);
     if (!label) {
-      const local = this.schemaSources.local(rosType);
+      const local = this.schemaSources.local(rosType, standard);
       const defs = local?.defs;
       const codec = !defs
         ? null
         : (defs[0]?.definitions.length ?? 0) === 0
           ? fieldlessCdrPayloadCodec()
           : cdrPayloadCodec(defs);
-      label = { schemaName: rosType, encoding: 'cdr', codec };
-      this.labels.set(rosType, label);
+      label = { schemaName: rosType, encoding: 'cdr', codec, standard };
+      this.labels.set(cacheKey, label);
     }
     return label;
   }
@@ -828,7 +855,10 @@ export class ZenohClient implements IProtocolClient {
     if (!data || data.domainId !== this.graph.domainId()) return null;
     const sub = this.subscriptions.get(data.name);
     if (!sub?.label || sub.label.schemaName !== data.rosType || sub.delivery.paused) return null;
-    return sub;
+    // A sample in the other naming form may carry the other layout: the
+    // label's codec would misread it.
+    const humble = hashForm(data.hashSegment) === 'unsupported';
+    return humble === (sub.label.standard === 'humble') ? sub : null;
   }
 
   /** Tell each list's listeners its current contents, if they changed since last told. */

@@ -5,7 +5,8 @@
  * ZenohClient stage 3, first slice: subscribe on a topic, pending until a
  * publisher of one type shows in the graph (ADR 0004), then the subscriber
  * and its MS token are declared and each PUT is delivered through the shared
- * TopicDelivery, decoded from a supplied schema text or delivered raw.
+ * TopicDelivery, decoded from a supplied schema text or the bundled standard
+ * definitions, or delivered raw.
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -467,15 +468,127 @@ describe('subscribe: delivery', () => {
   it('delivers raw bytes with one warning when no definition is known', async () => {
     const { c, warnings } = client();
     const router = await connected(c);
-    router.snapshot(nodeToken(node()), endpoint('publisher', '/chatter'));
+    const dds = 'my_robot::msg::dds_::Dock_';
+    router.snapshot(nodeToken(node()), endpoint('publisher', '/dock', dds, STRING_HASH));
     const got: RosMessage[] = [];
     // The adaptive cap starts at 5 Hz; two frames in a row need it off.
-    c.subscribe('/chatter', (m) => got.push(m), { disableAdaptive: true });
-    router.put(DATA_KEY, hello('a'));
-    router.put(DATA_KEY, hello('b'));
+    c.subscribe('/dock', (m) => got.push(m), { disableAdaptive: true });
+    router.put(`${DOMAIN}/dock/${dds}/${STRING_HASH}`, hello('a'));
+    router.put(`${DOMAIN}/dock/${dds}/${STRING_HASH}`, hello('b'));
     expect(got).toHaveLength(2);
     expect(got[0]!.data).toBeInstanceOf(Uint8Array);
-    expect(warnings.filter((w) => w.includes('/chatter'))).toHaveLength(1);
+    expect(warnings.filter((w) => w.includes('/dock'))).toHaveLength(1);
+  });
+
+  it('decodes a standard type with no schema text, from the bundled definitions', async () => {
+    const { c, warnings } = client();
+    const router = await connected(c);
+    router.snapshot(nodeToken(node()), endpoint('publisher', '/chatter'));
+    const got: RosMessage[] = [];
+    c.subscribe('/chatter', (m) => got.push(m));
+    router.put(DATA_KEY, hello('hi'));
+    expect(got[0]?.data).toEqual({ data: 'hi' });
+    expect(warnings.filter((w) => w.includes('/chatter'))).toHaveLength(0);
+  });
+
+  it('decodes a Humble publisher with the Humble text of a type that changed', async () => {
+    const RANGE_DDS = 'sensor_msgs::msg::dds_::Range_';
+    const HUMBLE_RANGE = parseRosMsgDef(
+      [
+        'std_msgs/Header header',
+        'uint8 radiation_type',
+        'float32 field_of_view',
+        'float32 min_range',
+        'float32 max_range',
+        'float32 range',
+        '================================================================================',
+        'MSG: std_msgs/Header',
+        'builtin_interfaces/Time stamp',
+        'string frame_id',
+      ].join('\n'),
+      { ros2: true },
+    );
+    const range = {
+      header: { stamp: { sec: 1, nanosec: 2 }, frame_id: 'sonar' },
+      radiation_type: 0,
+      field_of_view: 0.5,
+      min_range: 0.25,
+      max_range: 4,
+      range: 1.5,
+    };
+    const { c } = client();
+    const router = await connected(c);
+    router.snapshot(
+      nodeToken(node()),
+      endpoint('publisher', '/sonar', RANGE_DDS, 'TypeHashNotSupported'),
+    );
+    const got: RosMessage[] = [];
+    c.subscribe('/sonar', (m) => got.push(m));
+    router.put(
+      `${DOMAIN}/sonar/${RANGE_DDS}/TypeHashNotSupported`,
+      cdrPayloadCodec(HUMBLE_RANGE).encode(range),
+    );
+    // Read with the Jazzy text, the payload ends before `variance` and the
+    // decode fails; the Humble text reads it whole.
+    expect(got[0]?.data).toEqual(range);
+  });
+
+  it('waits, with one warning, when Humble and later publishers share a topic', async () => {
+    // Their layouts of one type can differ, and a sample's codec would be a guess.
+    const RANGE_DDS = 'sensor_msgs::msg::dds_::Range_';
+    const { c, warnings } = client();
+    const router = await connected(c);
+    router.snapshot(
+      nodeToken(node()),
+      endpoint('publisher', '/sonar', RANGE_DDS, `RIHS01_${'b'.repeat(64)}`),
+      endpoint('publisher', '/sonar', RANGE_DDS, 'TypeHashNotSupported', 'dd'),
+    );
+    c.subscribe('/sonar', () => {});
+    expect(c.getSubscriptionState('/sonar')).toBe('pending');
+    const named = warnings.filter((w) => w.includes('/sonar'));
+    expect(named).toHaveLength(1);
+    expect(named[0]).toContain('Humble');
+  });
+
+  it('drops a sample whose key has the other naming form from its settled publishers', async () => {
+    // A later publisher's PUT can come before its token; its layout may differ.
+    const RANGE_DDS = 'sensor_msgs::msg::dds_::Range_';
+    const { c } = client();
+    const router = await connected(c);
+    router.snapshot(
+      nodeToken(node()),
+      endpoint('publisher', '/sonar', RANGE_DDS, 'TypeHashNotSupported'),
+    );
+    const got: RosMessage[] = [];
+    c.subscribe('/sonar', (m) => got.push(m));
+    router.put(`${DOMAIN}/sonar/${RANGE_DDS}/RIHS01_${'b'.repeat(64)}`, new Uint8Array(48));
+    expect(got).toHaveLength(0);
+  });
+
+  it('decodes a supplied type that embeds a standard one with the bundled definition', async () => {
+    const DOCK_DDS = 'my_robot::msg::dds_::Dock_';
+    const DOCK = parseRosMsgDef(
+      [
+        'std_msgs/Header header',
+        'float64 x',
+        '================================================================================',
+        'MSG: std_msgs/Header',
+        'builtin_interfaces/Time stamp',
+        'string frame_id',
+      ].join('\n'),
+      { ros2: true },
+    );
+    const dock = { header: { stamp: { sec: 3, nanosec: 4 }, frame_id: 'base' }, x: 1.25 };
+    const { c, warnings } = client({
+      schemaTexts: { 'my_robot/msg/Dock': 'std_msgs/Header header\nfloat64 x' },
+    });
+    const router = await connected(c);
+    router.snapshot(nodeToken(node()), endpoint('publisher', '/dock', DOCK_DDS, STRING_HASH));
+    const got: RosMessage[] = [];
+    c.subscribe('/dock', (m) => got.push(m));
+    router.put(`${DOMAIN}/dock/${DOCK_DDS}/${STRING_HASH}`, cdrPayloadCodec(DOCK).encode(dock));
+    expect(got[0]?.data).toEqual(dock);
+    expect(warnings.filter((w) => w.includes('std_msgs/Header'))).toHaveLength(0);
   });
 
   it('delivers nothing on another topic, nor a PUT of another type on this one', async () => {
