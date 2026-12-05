@@ -76,7 +76,7 @@ import {
   type NodeInfo,
 } from './rmwZenoh/keyexpr';
 import { safeLogger } from './safeLogger';
-import { SchemaSources, type StandardVariant } from './schemaSources';
+import { SchemaSources, type LocalDefinitions } from './schemaSources';
 import { buildEffectivePresets } from './SubscriptionBandwidth';
 import { TopicDelivery, type DeliveryLabel } from './TopicDelivery';
 import { distinctTopics, notKnown } from './topicEndpoints';
@@ -96,8 +96,12 @@ const NOT_IMPLEMENTED = (): Error => new Error('Not implemented; v0.2.0');
 /** A type's labels and its codec; `null` when no definition is known (raw delivery). */
 interface ZenohLabel extends DeliveryLabel {
   readonly codec: CdrPayloadCodec | null;
-  /** The standard texts the codec was looked up in. */
-  readonly standard: StandardVariant;
+  /**
+   * The type hash segment of the publishers' keys: a type hash, or Humble's
+   * `TypeHashNotSupported`. The codec was checked against it, so a sample
+   * under another segment may need another codec.
+   */
+  readonly hashSegment: string;
 }
 
 /**
@@ -141,9 +145,15 @@ const SEEN_STAMPS = 1024;
 /** How many clocks (publishing processes) a subscription remembers stamps for. */
 const SEEN_CLOCKS = 64;
 
-/** A publisher's type, marked when its key is Humble's, which carries no hash. */
+/**
+ * A publisher's type as its key names it: marked Humble, whose keys carry no
+ * hash, or with the start of its type hash, so two definitions of one type
+ * name count as two types. One codec reads one definition.
+ */
 function typeAsPublished(p: GraphEndpoint): string {
-  return hashForm(p.hashSegment) === 'unsupported' ? `${p.rosType} (Humble)` : p.rosType;
+  return hashForm(p.hashSegment) === 'unsupported'
+    ? `${p.rosType} (Humble)`
+    : `${p.rosType} (type hash ${p.hashSegment.slice('RIHS01_'.length, 'RIHS01_'.length + 8)})`;
 }
 
 /** The publishers' history depths added up: what the bridges ask for (ADR 0033). */
@@ -682,7 +692,8 @@ export class ZenohClient implements IProtocolClient {
       if (types.length > 1 && sub.warnedTypes !== key) {
         sub.warnedTypes = key;
         this.logger.warn(
-          `[ZenohClient] ${sub.topic} has publishers of different types (${key}); ` +
+          `[ZenohClient] ${sub.topic} has publishers of different types or type ` +
+            `definitions (${key}); ` +
             'the subscription waits until they agree.',
         );
       }
@@ -778,37 +789,66 @@ export class ZenohClient implements IProtocolClient {
     }
   }
 
-  /**
-   * Give `sub` the label for `publisher`'s type. Humble's keys carry no
-   * hash, and its publishers send Humble's layout of the standard types.
-   */
+  /** Give `sub` the label for `publisher`'s type and type hash. */
   private settleLabel(sub: ZenohSubscription, publisher: GraphEndpoint): void {
-    const standard: StandardVariant =
-      hashForm(publisher.hashSegment) === 'unsupported' ? 'humble' : 'current';
-    if (sub.label?.schemaName !== publisher.rosType || sub.label.standard !== standard) {
-      sub.label = this.labelFor(publisher.rosType, standard);
+    const { rosType, hashSegment } = publisher;
+    if (sub.label?.schemaName !== rosType || sub.label.hashSegment !== hashSegment) {
+      sub.label = this.labelFor(rosType, hashSegment);
     }
   }
 
   /**
-   * The label and codec for `rosType`, from a supplied schema text or the
-   * bundle, the standard packages in the `standard` texts included.
+   * The label and codec for `rosType` under `hashSegment`, from a supplied
+   * schema text or the bundle. Humble's keys carry no hash, and its
+   * publishers send Humble's layout of the standard types. On Jazzy and
+   * later a definition is used only if its type hash is the key's; one
+   * that is not warns, once per connection and type hash (the label cache
+   * is cleared on each drop), and gives way to the next (ADR 0030
+   * decision 7).
+   * The robot's `~/get_type_description` is not asked yet, so after the
+   * bundle comes raw delivery.
    */
-  private labelFor(rosType: string, standard: StandardVariant): ZenohLabel {
-    const cacheKey = `${standard} ${rosType}`;
+  private labelFor(rosType: string, hashSegment: string): ZenohLabel {
+    const cacheKey = `${rosType} ${hashSegment}`;
     let label = this.labels.get(cacheKey);
     if (!label) {
-      const local = this.schemaSources.local(rosType, standard);
+      const form = hashForm(hashSegment);
+      const local = this.schemaSources.local(
+        rosType,
+        form === 'unsupported' ? 'humble' : 'current',
+        form === 'rihs01' ? (found) => this.hashMatches(found, hashSegment) : undefined,
+      );
       const defs = local?.defs;
       const codec = !defs
         ? null
         : (defs[0]?.definitions.length ?? 0) === 0
           ? fieldlessCdrPayloadCodec()
           : cdrPayloadCodec(defs);
-      label = { schemaName: rosType, encoding: 'cdr', codec, standard };
+      label = { schemaName: rosType, encoding: 'cdr', codec, hashSegment };
       this.labels.set(cacheKey, label);
     }
     return label;
+  }
+
+  /**
+   * Whether `found`'s type hash is `hashSegment`, warning when not. Only
+   * messages and an action's message parts carry one; anything else found
+   * here is not checked.
+   */
+  private hashMatches(found: LocalDefinitions, hashSegment: string): boolean {
+    const hash = found.typeHash?.();
+    if (hash === undefined || hash === hashSegment) return true;
+    const what =
+      found.source === 'supplied' ? 'the supplied schema text' : "the library's bundled definition";
+    this.logger.warn(
+      hash === null
+        ? `[ZenohClient] Could not compute the type hash of ${what} of ${found.name} to ` +
+            `check it against the robot's (${hashSegment}). Not using it.`
+        : `[ZenohClient] ${what[0]!.toUpperCase()}${what.slice(1)} of ${found.name} does not ` +
+            `match the robot's: its type hash is ${hash}, the robot's is ${hashSegment}. ` +
+            'Not using it.',
+    );
+    return false;
   }
 
   /**
@@ -855,10 +895,9 @@ export class ZenohClient implements IProtocolClient {
     if (!data || data.domainId !== this.graph.domainId()) return null;
     const sub = this.subscriptions.get(data.name);
     if (!sub?.label || sub.label.schemaName !== data.rosType || sub.delivery.paused) return null;
-    // A sample in the other naming form may carry the other layout: the
-    // label's codec would misread it.
-    const humble = hashForm(data.hashSegment) === 'unsupported';
-    return humble === (sub.label.standard === 'humble') ? sub : null;
+    // A sample under another type hash, or in the other naming form, may
+    // carry another layout: the label's codec would misread it.
+    return data.hashSegment === sub.label.hashSegment ? sub : null;
   }
 
   /** Tell each list's listeners its current contents, if they changed since last told. */

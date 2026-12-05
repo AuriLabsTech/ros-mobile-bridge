@@ -433,6 +433,37 @@ describe.runIf(RMW === 'rmw_zenoh_cpp')('ZenohClient subscribe against rmw_zenoh
     });
   }, 30_000);
 
+  // ADR 0030 decision 7: with no schema text supplied, a standard type
+  // decodes from the bundle, which on Jazzy and later is used only once
+  // its type hash is the one in the robot's key. Twist reaches Vector3.
+  it("decodes a standard type from the bundle, its type hash the robot's", async () => {
+    const warnings: string[] = [];
+    const client = new ZenohClient({
+      latencyProbeMs: 0,
+      logger: {
+        log: () => {},
+        warn: (...args: unknown[]) => warnings.push(args.map(String).join(' ')),
+        error: () => {},
+      },
+    });
+    clients.push(client);
+    await client.connect(inject('zenohUrl')!);
+    const received: RosMessage[] = [];
+    client.subscribe('/zenoh_sub_bundled', (m) => received.push(m), { disableAdaptive: true });
+    await startPublisher(
+      '/zenoh_sub_bundled',
+      'geometry_msgs/msg/Twist',
+      '{linear: {x: 1.5}, angular: {z: -0.25}}',
+      5,
+    );
+    await waitFor(() => received.length >= 1, 15_000, 'delivery on the bundled topic');
+    expect(received[0]!.data).toEqual({
+      linear: { x: 1.5, y: 0, z: 0 },
+      angular: { x: 0, y: 0, z: -0.25 },
+    });
+    expect(warnings.filter((w) => w.includes('type hash'))).toEqual([]);
+  }, 40_000);
+
   it('turns a subscription made before the publisher active when it starts', async () => {
     const client = await connected();
     const received: RosMessage[] = [];

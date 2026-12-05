@@ -24,6 +24,7 @@
 import type { MessageDefinition } from '@foxglove/message-definition';
 import { parse as parseRosMsgDef } from '@foxglove/rosmsg';
 import { getBundledServiceSchema } from './builtinSchemas';
+import { type ReachedText, typeHash } from './rmwZenoh/typeHash';
 import { stripInterfaceKind } from './schemaName';
 import { HUMBLE_VARIANTS, STANDARD_DEFINITIONS } from './standardDefinitions';
 
@@ -34,9 +35,8 @@ export type LocalSource = 'supplied' | 'bundled';
  * Which texts of the 14 standard packages a lookup may use: `'humble'` for
  * a type a Humble robot publishes, `'current'` for Jazzy and later. Only the
  * Zenoh client passes one (ADR 0030 amendment 7.1: there the naming form
- * picks the variant, and the type hash in the key can check the text). The
- * hash check is not built yet: until it is, a Jazzy or later robot whose
- * standard type differs from the Jazzy text is decoded with the Jazzy one.
+ * picks the variant, and the type hash in the key checks the text, through
+ * `local`'s `accept`).
  */
 export type StandardVariant = 'current' | 'humble';
 
@@ -59,6 +59,12 @@ export interface LocalDefinitions {
   /** The kind of the file the definition came from. */
   kind: 'msg' | 'srv' | 'action';
   source: LocalSource;
+  /**
+   * For a message or an action's message part: its REP-2011 type hash,
+   * computed at the first call from the texts the definition was read from
+   * (`rmwZenoh/typeHash.ts`).
+   */
+  typeHash?: () => string | null;
 }
 
 type Kind = LocalDefinitions['kind'];
@@ -97,6 +103,14 @@ const SEP = '\n' + '='.repeat(80) + '\n';
 const SERVICE_SIDE = /^(.+)_(Request|Response)$/;
 const KEY = /^[^/\s]+\/(msg|srv|action)\/[^/\s]+$/;
 const DIVIDER = /^\s*---\s*$/;
+/**
+ * The types a topic can carry, which a type hash names: messages, and an
+ * action's message parts. A service side is hashed with its service, not
+ * on its own. The client checks an action part's hash like a message's,
+ * by the same rules; no action part's hash has yet been compared with one
+ * a robot put in a key (unverified).
+ */
+const HASHED = /^[^/]+\/(msg\/.+|action\/.+_(Goal|Result|Feedback|FeedbackMessage))$/;
 const MISSING_TYPE = /^Expected 1 top level type definition for '([^']+)' but found 0$/;
 const FIELD = /^(\s*)([^\s#]+)(.*)$/;
 const PRIMITIVES = new Set([
@@ -171,18 +185,22 @@ export class SchemaSources {
    *
    * With `standard`, the bundle also holds the 14 standard packages, under
    * their 3-part names, in the texts of that variant.
+   *
+   * `accept` may refuse a definition found; the search then goes on down
+   * the order (ADR 0030 decision 7: on Zenoh, a definition whose type hash
+   * is not the key's).
    */
-  local(schemaName: string, standard?: StandardVariant): LocalDefinitions | null {
+  local(
+    schemaName: string,
+    standard?: StandardVariant,
+    accept: (found: LocalDefinitions) => boolean = () => true,
+  ): LocalDefinitions | null {
     const fromSupplied = this.fromSupplied(schemaName, standard);
-    if (fromSupplied) return fromSupplied;
-    const kept = this.parsed.get(schemaName);
-    if (kept) return kept;
-    const found = bundledServiceSide(schemaName);
-    if (found) {
-      this.parsed.set(schemaName, found);
-      return found;
-    }
-    return standard ? this.fromStandard(schemaName, standard) : null;
+    if (fromSupplied && accept(fromSupplied)) return fromSupplied;
+    let found = this.parsed.get(schemaName) ?? bundledServiceSide(schemaName);
+    if (found) this.parsed.set(schemaName, found);
+    else if (standard) found = this.fromStandard(schemaName, standard);
+    return found && accept(found) ? found : null;
   }
 
   private standardSet(variant: StandardVariant): StandardSet {
@@ -442,11 +460,33 @@ function parseUnit(
       name: unit.name,
       kind: unit.kind,
       source,
+      ...(HASHED.test(unit.name) && { typeHash: hashOnce(unit, own.body, reached) }),
     };
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     throw new TypeError(`schemaTexts: "${unit.key}": ${message}`);
   }
+}
+
+/** The type hash of a message read from these texts, computed at the first call. */
+function hashOnce(
+  unit: Unit,
+  body: string,
+  reached: ReadonlyMap<string, Block>,
+): () => string | null {
+  let hash: string | null | undefined;
+  return () => {
+    if (hash === undefined) {
+      const refs = new Map(
+        [...reached].map(([name, block]): [string, ReachedText] => [
+          name,
+          { body: block.body, kind: KEY.exec(block.key)?.[1] === 'action' ? 'action' : 'msg' },
+        ]),
+      );
+      hash = typeHash(unit.name, body, refs);
+    }
+    return hash;
+  };
 }
 
 function bundledServiceSide(schemaName: string): LocalDefinitions | null {

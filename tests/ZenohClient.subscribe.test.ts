@@ -13,6 +13,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { parse as parseRosMsgDef } from '@foxglove/rosmsg';
 import { ZenohClient } from '../src/ZenohClient';
 import { cdrPayloadCodec } from '../src/cdrPayload';
+import { typeHash } from '../src/rmwZenoh/typeHash';
 import {
   DEFAULT_QOS,
   endpointToken,
@@ -392,9 +393,11 @@ describe('transient local (ADR 0033 decision 3)', () => {
     expect(got.map((m) => m.data)).toEqual([{ data: 'for the second' }]);
   });
 
-  it('each type hash among the publishers gets its own history query', async () => {
+  it('waits, with one warning, when publishers of one type disagree on its type hash', async () => {
+    // Two definitions of one type name: one codec would misread the other's
+    // samples, and following either would drop the other's in silence.
     const otherHash = `RIHS01_${'a'.repeat(64)}`;
-    const { c } = client({ schemaTexts: SCHEMA_TEXTS });
+    const { c, warnings } = client({ schemaTexts: SCHEMA_TEXTS });
     const router = await connected(c);
     router.snapshot(
       nodeToken(node()),
@@ -405,9 +408,12 @@ describe('transient local (ADR 0033 decision 3)', () => {
       }),
     );
     c.subscribe('/chatter', () => {});
-    const sent = router.sentText();
-    expect(sent).toContain(`${DATA_KEY}/@adv/**`);
-    expect(sent).toContain(`${DOMAIN}/chatter/${STRING_DDS}/${otherHash}/@adv/**`);
+    expect(c.getSubscriptionState('/chatter')).toBe('pending');
+    const named = warnings.filter((w) => w.includes('/chatter'));
+    expect(named).toHaveLength(1);
+    expect(named[0]).toContain(STRING_HASH.slice(7, 15));
+    expect(named[0]).toContain('a'.repeat(8));
+    expect(router.sentText()).not.toContain('@adv');
   });
 
   it('a history query that fails says so once', async () => {
@@ -582,13 +588,67 @@ describe('subscribe: delivery', () => {
     const { c, warnings } = client({
       schemaTexts: { 'my_robot/msg/Dock': 'std_msgs/Header header\nfloat64 x' },
     });
+    const dockHash = typeHash(
+      'my_robot/msg/Dock',
+      'std_msgs/Header header\nfloat64 x',
+      new Map([
+        [
+          'std_msgs/Header',
+          { body: 'builtin_interfaces/Time stamp\nstring frame_id', kind: 'msg' as const },
+        ],
+      ]),
+    )!;
     const router = await connected(c);
-    router.snapshot(nodeToken(node()), endpoint('publisher', '/dock', DOCK_DDS, STRING_HASH));
+    router.snapshot(nodeToken(node()), endpoint('publisher', '/dock', DOCK_DDS, dockHash));
     const got: RosMessage[] = [];
     c.subscribe('/dock', (m) => got.push(m));
-    router.put(`${DOMAIN}/dock/${DOCK_DDS}/${STRING_HASH}`, cdrPayloadCodec(DOCK).encode(dock));
+    router.put(`${DOMAIN}/dock/${DOCK_DDS}/${dockHash}`, cdrPayloadCodec(DOCK).encode(dock));
     expect(got[0]?.data).toEqual(dock);
     expect(warnings.filter((w) => w.includes('std_msgs/Header'))).toHaveLength(0);
+  });
+
+  it("a supplied text whose type hash is not the key's warns once and gives way to the bundle", async () => {
+    // Same layout, another field name: only the hash tells them apart.
+    const { c, warnings } = client({ schemaTexts: { 'std_msgs/msg/String': 'string text' } });
+    const router = await connected(c);
+    router.snapshot(nodeToken(node()), endpoint('publisher', '/chatter'));
+    const got: RosMessage[] = [];
+    c.subscribe('/chatter', (m) => got.push(m), { disableAdaptive: true });
+    router.put(DATA_KEY, hello('hi'));
+    router.put(DATA_KEY, hello('again'));
+    expect(got.map((m) => m.data)).toEqual([{ data: 'hi' }, { data: 'again' }]);
+    const named = warnings.filter((w) => w.includes('type hash'));
+    expect(named).toHaveLength(1);
+    expect(named[0]).toContain('supplied');
+    expect(named[0]).toContain(STRING_HASH);
+  });
+
+  it("a bundled definition whose type hash is not the key's warns and delivers raw bytes", async () => {
+    // A robot whose std_msgs/String is not the Jazzy one.
+    const otherHash = `RIHS01_${'a'.repeat(64)}`;
+    const { c, warnings } = client();
+    const router = await connected(c);
+    router.snapshot(nodeToken(node()), endpoint('publisher', '/chatter', STRING_DDS, otherHash));
+    const got: RosMessage[] = [];
+    c.subscribe('/chatter', (m) => got.push(m));
+    router.put(`${DOMAIN}/chatter/${STRING_DDS}/${otherHash}`, hello('hi'));
+    expect(got[0]?.data).toBeInstanceOf(Uint8Array);
+    const named = warnings.filter((w) => w.includes('type hash'));
+    expect(named).toHaveLength(1);
+    expect(named[0]).toContain(otherHash);
+  });
+
+  it("drops a sample whose type hash is not its settled publisher's", async () => {
+    // A later publisher's PUT can come before its token; its definition may differ.
+    const { c } = client();
+    const router = await connected(c);
+    router.snapshot(nodeToken(node()), endpoint('publisher', '/chatter'));
+    const got: RosMessage[] = [];
+    c.subscribe('/chatter', (m) => got.push(m));
+    router.put(`${DOMAIN}/chatter/${STRING_DDS}/RIHS01_${'a'.repeat(64)}`, hello('hi'));
+    expect(got).toHaveLength(0);
+    router.put(DATA_KEY, hello('hi'));
+    expect(got).toHaveLength(1);
   });
 
   it('delivers nothing on another topic, nor a PUT of another type on this one', async () => {
