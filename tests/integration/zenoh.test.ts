@@ -433,6 +433,21 @@ describe.runIf(RMW === 'rmw_zenoh_cpp')('ZenohClient subscribe against rmw_zenoh
     });
   }, 30_000);
 
+  // ADR 0028: the link backlog reads from each sample's HLC stamp, put on
+  // the robot side (by the publisher's session or the router). With no
+  // stamp the reading stays null, so a number here shows this distro's
+  // robot stamps what reaches a client.
+  it('reads the link backlog from the stamps on the robot samples', async () => {
+    const client = await connected();
+    const received: RosMessage[] = [];
+    client.subscribe('/chatter', (m) => received.push(m), { disableAdaptive: true });
+    expect(client.getLinkBacklogMs()).toBeNull();
+    await waitFor(() => received.length >= 5, 15_000, 'delivery on /chatter');
+    const backlog = client.getLinkBacklogMs();
+    expect(backlog).not.toBeNull();
+    expect(backlog).toBeGreaterThanOrEqual(0);
+  }, 30_000);
+
   // ADR 0030 decision 7: with no schema text supplied, a standard type
   // decodes from the bundle, which on Jazzy and later is used only once
   // its type hash is the one in the robot's key. Twist reaches Vector3.
