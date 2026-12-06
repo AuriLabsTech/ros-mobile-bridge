@@ -45,6 +45,7 @@ import {
   reply,
   responseFinal,
   scopedPut,
+  uToken,
 } from './zenoh/routerFrames';
 
 const URL = 'ws://robot.local:7448';
@@ -164,6 +165,11 @@ class Router {
     this.send(dToken(id, token));
   }
 
+  /** Token `id` leaves the graph; a snapshot's tokens are 100, 101, ... in order. */
+  undeclare(id: number): void {
+    this.send(uToken(id));
+  }
+
   /** A live PUT on `key` from the robot, with `attachment` when given. */
   put(key: string, payload: Uint8Array, attachment?: Uint8Array): void {
     this.send(scopedPut(0, key, payload, undefined, undefined, attachment));
@@ -186,18 +192,19 @@ class Router {
 }
 
 function client(options: ProtocolClientOptions = {}) {
+  const logs: string[] = [];
   const warnings: string[] = [];
   const errors: string[] = [];
   const c = new ZenohClient({
     latencyProbeMs: 0,
     ...options,
     logger: {
-      log: () => {},
+      log: (...args: unknown[]) => logs.push(args.map(String).join(' ')),
       warn: (...args: unknown[]) => warnings.push(args.map(String).join(' ')),
       error: (...args: unknown[]) => errors.push(args.map(String).join(' ')),
     },
   });
-  return { c, warnings, errors };
+  return { c, logs, warnings, errors };
 }
 
 async function connected(c: ZenohClient, ...graph: string[]): Promise<Router> {
@@ -748,25 +755,23 @@ describe('publish: robot time under sim time', () => {
     expect(puts(router.ws)).toEqual([]);
   });
 
-  it("refuses ROBOT_NOW, with one warning, when the topic's listeners disagree on the clock", async () => {
-    const { c, warnings } = client();
+  // Robot-wide (Benja, 2026-12-06): a stray wall-time node, such as an echo
+  // on the topic or a second phone, neither flips nor blocks a topic.
+  it("stamps from /clock when one of the topic's listeners runs on wall time", async () => {
+    const { c } = client();
     const router = await connected(
       c,
       clockPublisher,
       ...listener('aa', 'servo', '/cmd', true),
-      ...listener('bb', 'logger', '/cmd', false),
+      ...listener('bb', 'echo', '/cmd', false),
     );
     c.subscribe('/clock', () => {});
     router.put(CLOCK_KEY, clockSample(120, 0));
-    const msg = { stamp: ROBOT_NOW, frame_id: 'base_link' };
-    expect(() => c.publish('/cmd', 'std_msgs/msg/Header', msg)).toThrow(RobotTimeUnknownError);
-    expect(() => c.publish('/cmd', 'std_msgs/msg/Header', msg)).toThrow(RobotTimeUnknownError);
-    expect(puts(router.ws)).toEqual([]);
-    const named = warnings.filter((w) => w.includes('/cmd') && w.includes('/clock'));
-    expect(named).toHaveLength(1);
+    c.publish('/cmd', 'std_msgs/msg/Header', { stamp: ROBOT_NOW, frame_id: 'base_link' });
+    expect(stampOf(puts(router.ws)[0]!.payload)).toEqual({ sec: 120, nanosec: 0 });
   });
 
-  it('stamps a wall-time topic from the attachments though another node runs on sim time', async () => {
+  it('stamps from /clock a topic whose listeners run on wall time, when another robot node runs on sim time', async () => {
     const { c } = client();
     const router = await connected(
       c,
@@ -776,12 +781,60 @@ describe('publish: robot time under sim time', () => {
       ...listener('bb', 'sim', '/other', true),
     );
     c.subscribe('/chatter', () => {});
+    c.subscribe('/clock', () => {});
     router.put(CHATTER_KEY, STRING_CODEC.encode({ data: 'a' }), wallAttachment(1n));
     await vi.advanceTimersByTimeAsync(1_000);
     router.put(CHATTER_KEY, STRING_CODEC.encode({ data: 'b' }), wallAttachment(2n));
+    router.put(CLOCK_KEY, clockSample(120, 0));
     c.publish('/cmd', 'std_msgs/msg/Header', { stamp: ROBOT_NOW, frame_id: 'base_link' });
-    const { sec } = stampOf(puts(router.ws)[0]!.payload);
-    expect(Math.abs(sec - Date.now() / 1000)).toBeLessThan(2);
+    expect(stampOf(puts(router.ws)[0]!.payload)).toEqual({ sec: 120, nanosec: 0 });
+  });
+
+  it('logs once when it finds the robot on simulated time, and again after a new connect', async () => {
+    const { c, logs } = client();
+    await connected(c, clockPublisher, ...listener('aa', 'servo', '/cmd', true));
+    const told = () => logs.filter((l) => l.includes('simulated time') && l.includes('/clock'));
+    expect(told()).toHaveLength(1);
+    await c.disconnect();
+    await connected(c, clockPublisher, ...listener('aa', 'servo', '/cmd', true));
+    expect(told()).toHaveLength(2);
+  });
+
+  it('tells onLog listeners too, and a listener that disconnects on that line leaves the lists unavailable', async () => {
+    const { c } = client();
+    const lines: string[] = [];
+    c.onLog((line) => {
+      lines.push(line);
+      if (line.includes('simulated time')) void c.disconnect();
+    });
+    await connected(c, clockPublisher, ...listener('aa', 'servo', '/cmd', true));
+    expect(lines.filter((l) => l.includes('simulated time'))).toHaveLength(1);
+    expect(c.getDiscoveryState().topics.state).not.toBe('available');
+  });
+
+  it('reads sim time only from the topic named /clock, and keeps it when another Clock topic ends', async () => {
+    const { c } = client();
+    const BAG_CLOCK_KEY = `${DOMAIN}/bag/clock/${CLOCK_DDS}/${OTHER_HASH}`;
+    const router = await connected(
+      c,
+      clockPublisher,
+      endpoint('publisher', '/bag/clock', CLOCK_DDS, OTHER_HASH),
+      ...listener('aa', 'servo', '/cmd', true),
+    );
+    c.subscribe('/clock', () => {});
+    const offBag = c.subscribe('/bag/clock', () => {});
+    router.put(BAG_CLOCK_KEY, clockSample(999, 0));
+    expect(c.getRobotTimeStatus()).toEqual({ source: 'unknown', simTime: true, sampleAgeMs: null });
+    router.put(CLOCK_KEY, clockSample(120, 0));
+    offBag();
+    c.publish('/cmd', 'std_msgs/msg/Header', { stamp: ROBOT_NOW, frame_id: 'base_link' });
+    expect(stampOf(puts(router.ws)[0]!.payload)).toEqual({ sec: 120, nanosec: 0 });
+  });
+
+  it('does not log simulated time for a robot on wall time', async () => {
+    const { c, logs } = client();
+    await connected(c, ...listener('aa', 'servo', '/cmd', false));
+    expect(logs.filter((l) => l.includes('simulated time'))).toEqual([]);
   });
 
   it('forgets the /clock time on disconnect', async () => {
@@ -799,6 +852,19 @@ describe('publish: robot time under sim time', () => {
     const off = c.subscribe('/clock', () => {});
     router.put(CLOCK_KEY, clockSample(120, 0));
     expect(c.getRobotTimeStatus().source).toBe('estimate');
+    off();
+    expect(c.getRobotTimeStatus()).toEqual({ source: 'unknown', simTime: true, sampleAgeMs: null });
+    expect(() =>
+      c.publish('/cmd', 'std_msgs/msg/Header', { stamp: ROBOT_NOW, frame_id: 'base_link' }),
+    ).toThrow(RobotTimeUnknownError);
+  });
+
+  it('forgets the /clock time when the /clock subscription ends after the simulator left', async () => {
+    const { c } = client();
+    const router = await connected(c, clockPublisher, ...listener('aa', 'servo', '/cmd', true));
+    const off = c.subscribe('/clock', () => {});
+    router.put(CLOCK_KEY, clockSample(120, 0));
+    router.undeclare(101); // the simulator's /clock publisher
     off();
     expect(c.getRobotTimeStatus()).toEqual({ source: 'unknown', simTime: true, sampleAgeMs: null });
     expect(() =>

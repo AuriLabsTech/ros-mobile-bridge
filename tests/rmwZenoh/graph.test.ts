@@ -377,7 +377,9 @@ describe('RosGraph: naming form and type hashes (the publish path)', () => {
 
 // rclcpp and rclpy subscribe a node to /clock exactly while its use_sim_time
 // is true (research 2026-12-06, probed on Jazzy and Humble the same day).
-describe('RosGraph: which clock a topic listens on (the ROBOT_NOW path)', () => {
+// The rule is robot-wide: any robot node on sim time puts every ROBOT_NOW on
+// /clock (Benja, 2026-12-06), so a stray wall-time node cannot flip a topic.
+describe('RosGraph: which clock the robot runs on (the ROBOT_NOW path)', () => {
   const CLOCK_DDS = 'rosgraph_msgs::msg::dds_::Clock_';
 
   /** A node on domain 3 subscribing to `topic`, and to /clock when `sim`. */
@@ -398,40 +400,26 @@ describe('RosGraph: which clock a topic listens on (the ROBOT_NOW path)', () => 
   it("is 'unknown' before the first full view", () => {
     const { g } = graph();
     for (const t of listener('aa', 'servo', '/cmd', true)) g.declare(t);
-    expect(g.clockMode('/cmd')).toBe('unknown');
+    expect(g.clockMode()).toBe('unknown');
   });
 
-  it("is 'sim' when every node subscribing to the topic also subscribes to /clock", () => {
-    const g = seen(listener('aa', 'servo', '/cmd', true), listener('bb', 'logger', '/cmd', true));
-    expect(g.clockMode('/cmd')).toBe('sim');
-  });
-
-  it("is 'wall' when none does, though another node runs on sim time", () => {
+  it("is 'sim' when any robot node subscribes to /clock, whatever topic it listens on", () => {
     const g = seen(listener('aa', 'servo', '/cmd', false), listener('bb', 'sim', '/other', true));
-    expect(g.clockMode('/cmd')).toBe('wall');
+    expect(g.clockMode()).toBe('sim');
   });
 
-  it("is 'mixed' when the topic's subscribers disagree", () => {
-    const g = seen(listener('aa', 'servo', '/cmd', true), listener('bb', 'logger', '/cmd', false));
-    expect(g.clockMode('/cmd')).toBe('mixed');
+  it("is 'wall' when no robot node subscribes to /clock", () => {
+    expect(seen(listener('aa', 'servo', '/cmd', false)).clockMode()).toBe('wall');
   });
 
-  it('tells two nodes of one session apart', () => {
-    const sim = node(3, 'aa', 'servo');
-    const wall = { ...node(3, 'aa', 'logger'), nodeId: '1' };
-    const g = seen([
-      nodeToken(sim),
-      endpoint(sim, 'subscriber', '/cmd'),
-      endpoint(sim, 'subscriber', '/clock', CLOCK_DDS, '2'),
-      nodeToken(wall),
-      endpoint(wall, 'subscriber', '/cmd', undefined, '3'),
-    ]);
-    expect(g.clockMode('/cmd')).toBe('mixed');
+  it("is 'wall' again once the last /clock subscriber is gone", () => {
+    const g = seen(listener('bb', 'sim', '/other', true));
+    g.undeclare(endpoint(node(3, 'bb', 'sim'), 'subscriber', '/clock', CLOCK_DDS, '2'));
+    expect(g.clockMode()).toBe('wall');
   });
 
-  it('with no subscriber on the topic, is sim when any node subscribes to /clock, else wall', () => {
-    expect(seen(listener('bb', 'sim', '/other', true)).clockMode('/cmd')).toBe('sim');
-    expect(seen(listener('bb', 'logger', '/other', false)).clockMode('/cmd')).toBe('wall');
-    expect(seen(listener('bb', 'sim', '/other', true)).clockMode(null)).toBe('sim');
+  it("does not count this client's own /clock subscription", () => {
+    const g = seen(listener(OWN_ZID, 'app', '/cmd', true), listener('bb', 'servo', '/cmd', false));
+    expect(g.clockMode()).toBe('wall');
   });
 });

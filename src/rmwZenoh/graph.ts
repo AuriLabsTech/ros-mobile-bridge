@@ -187,32 +187,20 @@ export class RosGraph {
   }
 
   /**
-   * Which clock the nodes subscribing to `topic` run on. rclcpp and rclpy
-   * subscribe a node to `/clock` exactly while its `use_sim_time` is true
-   * (research 2026-12-06), so a node with a `/clock` subscriber runs on
-   * simulated time. `'mixed'` when the topic's subscribers disagree. With
-   * no subscriber on the topic, or `topic` `null`, any node with a `/clock`
-   * subscriber makes it `'sim'`: a stamp in wall time to a sim-time node is
-   * the unsafe mistake (a command that never goes stale). `'unknown'` until
-   * the first full view is in and while no domain is in use.
+   * Which clock the robot runs on. rclcpp and rclpy subscribe a node to
+   * `/clock` exactly while its `use_sim_time` is true (research 2026-12-06),
+   * so any robot node with a `/clock` subscriber makes the whole robot
+   * `'sim'`: a stamp in wall time to a sim-time node is the unsafe mistake
+   * (a command that never goes stale), and a stray wall-time node, such as
+   * an echo, must not flip that. `'unknown'` until the first full view is in
+   * and while no domain is in use.
    */
-  clockMode(topic: string | null): 'sim' | 'wall' | 'mixed' | 'unknown' {
+  clockMode(): 'sim' | 'wall' | 'unknown' {
     if (this.domainId() === undefined || !this.snapshotComplete) return 'unknown';
-    const onClock = this.subscriberNodes('/clock');
-    const onTopic = topic === null ? new Set<string>() : this.subscriberNodes(topic);
-    if (onTopic.size === 0) return onClock.size > 0 ? 'sim' : 'wall';
-    const sim = [...onTopic].filter((id) => onClock.has(id)).length;
-    if (sim === onTopic.size) return 'sim';
-    return sim === 0 ? 'wall' : 'mixed';
-  }
-
-  /** The nodes subscribing to `topic` on the domain in use, by session and node id. */
-  private subscriberNodes(topic: string): Set<string> {
-    const out = new Set<string>();
     for (const e of this.inDomain()) {
-      if (e.kind === 'subscriber' && e.name === topic) out.add(`${e.node.zid}/${e.node.nodeId}`);
+      if (e.kind === 'subscriber' && e.name === '/clock') return 'sim';
     }
-    return out;
+    return 'wall';
   }
 
   /** Nothing until the first full view is in: a list from part of one would look complete. */

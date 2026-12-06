@@ -813,8 +813,8 @@ describe.runIf(RMW === 'rmw_zenoh_cpp')('ZenohClient publish against rmw_zenohd'
   }, 60_000);
 
   // ADR 0037 decision 4 under sim time: a node with use_sim_time subscribes
-  // to /clock itself, so the graph marks its topic as sim time, and the
-  // stamp comes from the /clock samples the client subscribes to.
+  // to /clock itself, so the graph marks the whole robot as on sim time, and
+  // the stamp comes from the /clock samples the client subscribes to.
   it('stamps ROBOT_NOW from /clock for a node on sim time', async () => {
     const listener =
       `python3 -c "import rclpy; from rclpy.node import Node; from rclpy.parameter import Parameter; ` +
