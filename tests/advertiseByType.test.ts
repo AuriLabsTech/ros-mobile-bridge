@@ -168,8 +168,10 @@ describe('advertising by type (ADR 0039)', () => {
   });
 
   describe('FoxgloveClient', () => {
-    async function connected(): Promise<{ client: FoxgloveClient; socket: MockWebSocket }> {
-      const client = new FoxgloveClient();
+    async function connected(
+      options?: ConstructorParameters<typeof FoxgloveClient>[0],
+    ): Promise<{ client: FoxgloveClient; socket: MockWebSocket }> {
+      const client = new FoxgloveClient(options);
       const p = client.connect('ws://localhost:8765');
       const socket = ws.last();
       socket.simulateOpen('foxglove.websocket.v1');
@@ -300,7 +302,14 @@ describe('advertising by type (ADR 0039)', () => {
 
     it('a pending control publish that cannot be sent does not stop the teardown', async () => {
       await withFakeTimers(async () => {
-        const { client, socket } = await connected();
+        const lines: string[] = [];
+        const { client, socket } = await connected({
+          logger: {
+            log: () => {},
+            warn: () => {},
+            error: (m: unknown) => void lines.push(String(m)),
+          },
+        });
         client.publish('/cmd_vel', TWIST, twist(0.5));
         await vi.advanceTimersByTimeAsync(HOLD_MS + 10);
         const from = socket.sentMessages.length;
@@ -308,6 +317,9 @@ describe('advertising by type (ADR 0039)', () => {
         client.publish('/cmd_vel', TWIST, { bad: 1n }, { priority: 'control' });
         expect(() => client.unadvertise('/cmd_vel')).not.toThrow();
         expect(frames(socket, from)).toEqual([expect.stringMatching(/^unadvertise:\d+$/)]);
+        // The control entry, not a first-publish hold, names the failure.
+        expect(lines.join('\n')).toContain('A pending publish on "/cmd_vel"');
+        expect(lines.join('\n')).not.toContain('held publish');
       });
     });
 

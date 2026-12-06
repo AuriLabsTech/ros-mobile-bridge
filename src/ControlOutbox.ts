@@ -50,6 +50,9 @@ export class ControlOutbox<E> {
    * one WS send. The latest publish IS the latest intent, including a stop
    * command. Insertion order across distinct destinations is preserved
    * (replace happens in place); only same-destination duplicates collapse.
+   * The one exception is a destination being torn down: {@link
+   * ControlOutbox.sendNow} sends its entry at once, ahead of entries queued
+   * before it for other destinations.
    */
   enqueue(entry: E): void {
     const key = this.options.keyOf(entry);

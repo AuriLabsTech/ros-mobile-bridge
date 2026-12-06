@@ -1453,8 +1453,19 @@ export class ZenohClient implements IProtocolClient {
   unadvertise(topic: string): void {
     const pub = this.publishers.get(topic);
     if (!pub) return;
-    // A control publish still waiting for this publisher is withdrawn with
-    // it: `sendPublish` sends only for the publisher that queued it.
+    // The app's last control publish on this topic (a stop, typically) goes
+    // out under this publisher before its token is undeclared (ADR 0039
+    // decision 3). It must go before the delete: `sendPublish` sends only
+    // for the topic's current publisher. A send that throws must not stop the
+    // teardown below, or the token would stay declared on the router.
+    try {
+      this.controlOutbox.sendNow(pub);
+    } catch (err) {
+      this.logger.error(
+        `[ZenohClient] A pending publish on "${topic}" could not be sent before unadvertise: ` +
+          (err instanceof Error ? err.message : String(err)),
+      );
+    }
     this.publishers.delete(topic);
     if (pub.route) this.session?.undeclare(pub.route.tokenId);
   }

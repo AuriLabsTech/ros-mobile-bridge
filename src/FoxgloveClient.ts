@@ -1894,7 +1894,14 @@ export class FoxgloveClient implements IProtocolClient {
         held.settle();
       }
     }
-    this.sendHeldLogged(topic, () => this.controlOutbox.sendNow(clientChannelId));
+    try {
+      this.controlOutbox.sendNow(clientChannelId);
+    } catch (err) {
+      this.logger.error(
+        `[FoxgloveClient] A pending publish on "${topic}" could not be sent before unadvertise: ` +
+          (err instanceof Error ? err.message : String(err)),
+      );
+    }
 
     if (this.ws && this.status === 'connected') {
       this.sendJson({

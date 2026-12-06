@@ -502,14 +502,55 @@ describe('publish: control priority', () => {
     expect(STRING_CODEC.decode(sent[0]!.payload)).toEqual({ ok: true, message: { data: 'stop' } });
   });
 
-  it('unadvertise() withdraws a waiting control publish, even if the topic is advertised again', async () => {
+  // ADR 0039 decision 3: the app's last control publish (a stop) goes out
+  // under the old publisher before its token is undeclared, and only once.
+  it('unadvertise() sends a waiting control publish before the undeclare, never again after', async () => {
     const { c } = client();
     const router = await connected(c, ...JAZZY);
-    c.publish('/x', 'std_msgs/msg/String', { data: 'withdrawn' }, { priority: 'control' });
+    c.publish('/x', 'std_msgs/msg/String', { data: 'stop' }, { priority: 'control' });
+    const [token] = publisherTokens(router.ws);
     c.unadvertise('/x');
     c.ensureAdvertised('/x', 'std_msgs/msg/String');
     await vi.advanceTimersByTimeAsync(0);
-    expect(puts(router.ws)).toEqual([]);
+    const order = sentMessages(router.ws)
+      .filter((m) => m.kind === 'put' || (m.kind === 'u-token' && m.id === token!.id))
+      .map((m) => m.kind);
+    expect(order).toEqual(['put', 'u-token']);
+    expect(STRING_CODEC.decode(puts(router.ws)[0]!.payload)).toEqual({
+      ok: true,
+      message: { data: 'stop' },
+    });
+  });
+
+  it('unadvertise() still tears down when sending the waiting control publish throws', async () => {
+    const { c, errors } = client();
+    const router = await connected(c, ...JAZZY);
+    c.publish('/x', 'std_msgs/msg/String', { data: 'stop' }, { priority: 'control' });
+    const [token] = publisherTokens(router.ws);
+    vi.spyOn(router.ws, 'send').mockImplementationOnce(() => {
+      throw new Error('link down');
+    });
+    expect(() => c.unadvertise('/x')).not.toThrow();
+    expect(sentMessages(router.ws)).toContainEqual({ kind: 'u-token', id: token!.id });
+    expect((await c.getAvailableTopics()).map((t) => t.topic)).not.toContain('/x');
+    expect(errors.join('\n')).toContain('/x');
+  });
+
+  it("a type change sends the old type's waiting control publish before re-advertising", async () => {
+    const { c } = client();
+    const router = await connected(c, ...JAZZY);
+    c.publish('/x', 'std_msgs/msg/String', { data: 'stop' }, { priority: 'control' });
+    const [token] = publisherTokens(router.ws);
+    c.publish('/x', 'std_msgs/msg/Int32', { data: 5 });
+    await vi.advanceTimersByTimeAsync(0);
+    const order = sentMessages(router.ws)
+      .filter((m) => m.kind === 'put' || (m.kind === 'u-token' && m.id === token!.id))
+      .map((m) => (m.kind === 'put' ? m.key : m.kind));
+    expect(order).toEqual([
+      `${DOMAIN}/x/${STRING_DDS}/${STRING_HASH}`,
+      'u-token',
+      `${DOMAIN}/x/${INT32_DDS}/${INT32_HASH}`,
+    ]);
   });
 
   it('disconnect() sends a waiting control publish before the CLOSE', async () => {
