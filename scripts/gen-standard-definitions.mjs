@@ -8,8 +8,10 @@
  * with comments and blank lines removed.
  *
  * The Jazzy texts are the base. Jazzy, Kilted, Lyrical and Rolling carry the
- * same fields in these packages; Humble differs, so every Humble text that
- * differs from Jazzy's after stripping is written as a Humble variant.
+ * same fields in these packages, except that Lyrical and Rolling no longer
+ * have `geometry_msgs/msg/Pose2D` (the Zenoh integration test checks every
+ * message type's hash per distro); Humble differs, so every Humble text that differs from
+ * Jazzy's after stripping is written as a Humble variant.
  *
  * Usage: node scripts/gen-standard-definitions.mjs
  *
@@ -177,7 +179,7 @@ const source = `// SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
 ${pins}
  */
 
-${table('STANDARD_DEFINITIONS', '/** The Jazzy texts, the same fields on Jazzy, Kilted, Lyrical and Rolling. */', jazzy)}
+${table('STANDARD_DEFINITIONS', '/** The Jazzy texts, the same fields on Jazzy, Kilted, Lyrical and Rolling (Pose2D: not on Lyrical or Rolling). */', jazzy)}
 ${table('HUMBLE_VARIANTS', '/** The Humble texts that differ from the Jazzy ones. */', humbleVariants)}`;
 
 writeFileSync(OUT, source);

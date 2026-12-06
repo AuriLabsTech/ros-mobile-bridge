@@ -4,10 +4,13 @@ import { ZenohClient } from '../../src/ZenohClient';
 import { RobotTimeUnknownError } from '../../src/errors';
 import { ROBOT_NOW } from '../../src/robotTime';
 import { parseLivelinessToken } from '../../src/rmwZenoh/keyexpr';
+import { SchemaSources } from '../../src/schemaSources';
+import { STANDARD_DEFINITIONS } from '../../src/standardDefinitions';
 import type { RosMessage } from '../../src/types';
 import type { Sample } from '../../src/zenoh/session';
 import {
   RMW,
+  ROS_DISTRO,
   ROS_SETUP,
   execInBridge,
   startInBridge,
@@ -943,6 +946,13 @@ describe.runIf(RMW === 'rmw_zenoh_cpp')('ZenohClient publish against rmw_zenohd'
   }, 60_000);
 });
 
+/** Writes `lines` as `/tmp/<name>.py` in the robot container and starts it there. */
+async function runScript(name: string, lines: string[]): Promise<void> {
+  const b64 = Buffer.from(lines.join('\n')).toString('base64');
+  await execInBridge(`echo ${b64} | base64 -d > /tmp/${name}.py`);
+  await startInBridge(`exec python3 /tmp/${name}.py`);
+}
+
 /**
  * A message far larger than one batch crosses between the client and a ROS
  * node, each way, byte for byte: the session layer splits what the client
@@ -967,12 +977,6 @@ describe.runIf(RMW === 'rmw_zenoh_cpp')('ZenohClient 2 MB message against rmw_ze
       'the topic list',
     );
     return client;
-  }
-
-  async function runScript(name: string, lines: string[]): Promise<void> {
-    const b64 = Buffer.from(lines.join('\n')).toString('base64');
-    await execInBridge(`echo ${b64} | base64 -d > /tmp/${name}.py`);
-    await startInBridge(`exec python3 /tmp/${name}.py`);
   }
 
   afterEach(async () => {
@@ -1044,3 +1048,121 @@ describe.runIf(RMW === 'rmw_zenoh_cpp')('ZenohClient 2 MB message against rmw_ze
     expect(seen).toBe(`${SIZE} ${sha}`);
   }, 60_000);
 });
+
+/**
+ * ADR 0030 decision 7 against every robot that writes type hashes: for each
+ * message type in the library's bundle, the REP-2011 hash the library
+ * computes from its text equals the hash rmw_zenoh writes into a publisher's
+ * token for that type. A ROS node on the robot declares one publisher per
+ * type; a raw session reads their tokens. Humble writes no hash.
+ */
+describe.runIf(RMW === 'rmw_zenoh_cpp' && ROS_DISTRO !== 'humble')(
+  'bundled type hashes against rmw_zenohd',
+  () => {
+    const TYPES = Object.keys(STANDARD_DEFINITIONS).filter((k) => k.includes('/msg/'));
+    const NODE = 'zenoh_hash_check';
+    const topicOf = (type: string): string => `/${NODE}/${type.replace('/msg/', '/')}`;
+
+    afterEach(async () => {
+      await stopInBridge(NODE);
+    });
+
+    /**
+     * The hash in each of the node's publisher tokens, by ROS type; `''` for
+     * a type this distro does not have.
+     */
+    async function robotHashes(): Promise<Map<string, string>> {
+      await execInBridge(`rm -f /tmp/${NODE}_missing`);
+      await runScript(NODE, [
+        'import os, rclpy',
+        'from rclpy.node import Node',
+        'from rosidl_runtime_py.utilities import get_message',
+        'rclpy.init()',
+        `n = Node('${NODE}')`,
+        `types = ${JSON.stringify(TYPES.map((t) => [t, topicOf(t)]))}`,
+        'missing, keep = [], []',
+        // Only a failed type lookup means "not on this distro"; any other
+        // failure ends the script (its output is lost, it runs detached), and
+        // the wait below times out.
+        'for t, topic in types:',
+        '    try:',
+        '        cls = get_message(t)',
+        '    except (ImportError, AttributeError, ValueError):',
+        '        missing.append(t)',
+        '        continue',
+        '    keep.append(n.create_publisher(cls, topic, 1))',
+        `open('/tmp/${NODE}.tmp', 'w').write('\\n'.join(missing))`,
+        `os.replace('/tmp/${NODE}.tmp', '/tmp/${NODE}_missing')`,
+        'rclpy.spin(n)',
+      ]);
+      let missing: string[] = [];
+      await waitFor(
+        async () => {
+          const out = await execInBridge(`cat /tmp/${NODE}_missing 2>/dev/null || echo -n '?'`);
+          if (out === '?') return false;
+          missing = out.split('\n').filter(Boolean);
+          return true;
+        },
+        30_000,
+        'the hash-check node to declare its publishers',
+        500,
+      );
+      const live = await openLiveSession(inject('zenohUrl')!);
+      try {
+        const hashes = new Map<string, string>(missing.map((t) => [t, '']));
+        await waitFor(
+          async () => {
+            live.tokens.length = 0;
+            const interest = live.session.interest('@ros2_lv/17/**', 'current');
+            try {
+              await waitFor(() => live.finals.includes(interest), 5_000, 'the liveliness view');
+            } catch {
+              return false; // a slow view: ask again within the outer budget
+            }
+            for (const t of live.tokens) {
+              const e = parseLivelinessToken(t.key);
+              // The node's own /rosout and /parameter_events are not asked about.
+              if (e?.kind === 'publisher' && e.node.name === NODE && TYPES.includes(e.rosType)) {
+                hashes.set(e.rosType, e.hashSegment);
+              }
+            }
+            return TYPES.every((t) => hashes.has(t));
+          },
+          30_000,
+          'a token for every bundled type',
+          1_000,
+        );
+        return hashes;
+      } finally {
+        await live.shutdown();
+      }
+    }
+
+    it('computes the hash in the robot token for every bundled message type', async () => {
+      const robot = await robotHashes();
+      // ros2/common_interfaces da15991 (2025-06) removed the deprecated
+      // Pose2D after Kilted; the bundle keeps it for Jazzy and Kilted robots.
+      const absent = ['lyrical', 'rolling'].includes(ROS_DISTRO)
+        ? ['geometry_msgs/msg/Pose2D']
+        : [];
+      expect(TYPES.filter((t) => robot.get(t) === '')).toEqual(absent);
+
+      const sources = new SchemaSources();
+      const wrong: Record<string, { computed: string | null; robot: string }> = {};
+      for (const type of TYPES.filter((t) => robot.get(t) !== '')) {
+        const computed = sources.local(type, 'current')?.typeHash?.() ?? null;
+        if (computed !== robot.get(type)) wrong[type] = { computed, robot: robot.get(type)! };
+      }
+      expect(wrong, `${Object.keys(wrong).length} of ${TYPES.length} types differ`).toEqual({});
+
+      // One field changed (z read as float32) gives another hash.
+      const planted = new SchemaSources({
+        'geometry_msgs/msg/Vector3': 'float64 x\nfloat64 y\nfloat32 z',
+      });
+      const changed = planted.local('geometry_msgs/msg/Vector3', 'current')?.typeHash?.();
+      expect(changed).toMatch(/^RIHS01_[0-9a-f]{64}$/);
+      expect(robot.get('geometry_msgs/msg/Vector3')).toMatch(/^RIHS01_[0-9a-f]{64}$/);
+      expect(changed).not.toBe(robot.get('geometry_msgs/msg/Vector3'));
+    }, 120_000);
+  },
+);

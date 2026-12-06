@@ -17,7 +17,7 @@
  * - ros2/geometry2: jazzy f702874b1c85, humble 404b7224d623
  */
 
-/** The Jazzy texts, the same fields on Jazzy, Kilted, Lyrical and Rolling. */
+/** The Jazzy texts, the same fields on Jazzy, Kilted, Lyrical and Rolling (Pose2D: not on Lyrical or Rolling). */
 export const STANDARD_DEFINITIONS: Readonly<Record<string, string>> = {
   'action_msgs/msg/GoalInfo': 'unique_identifier_msgs/UUID goal_id\nbuiltin_interfaces/Time stamp',
   'action_msgs/msg/GoalStatus':
