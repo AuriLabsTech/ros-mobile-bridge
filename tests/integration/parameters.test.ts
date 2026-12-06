@@ -2,24 +2,40 @@ import { afterEach, describe, expect, inject, it } from 'vitest';
 import { ParameterServiceError } from '../../src/errors';
 import { FoxgloveClient } from '../../src/FoxgloveClient';
 import { RosbridgeClient } from '../../src/RosbridgeClient';
+import { ZenohClient } from '../../src/ZenohClient';
 import type { IProtocolClient } from '../../src/types';
+import { RMW } from './helpers/fixture';
 
 /**
- * The parameter surface (ADR 0021) against both stock bridges, on the
- * fixture's /params/demo node (tests/integration/docker/fixture_nodes.py).
- * Every read and write goes through the node's own rcl_interfaces services.
- * Writes use the `w_` parameters, one per test.
+ * The parameter surface (ADR 0021) against both stock bridges, and under
+ * `rmw_zenoh_cpp` against the router itself, on the fixture's /params/demo
+ * node (tests/integration/docker/fixture_nodes.py). Every read and write
+ * goes through the node's own rcl_interfaces services. Writes use the `w_`
+ * parameters, one per test.
  */
 const NODE = '/params/demo';
 
-const TRANSPORTS = [
+const TRANSPORTS: ReadonlyArray<{
+  label: string;
+  make: () => IProtocolClient;
+  url: () => string | undefined;
+}> = [
   {
     label: 'Foxglove WebSocket',
     make: () => new FoxgloveClient(),
     url: () => inject('foxgloveUrl'),
   },
   { label: 'rosbridge', make: () => new RosbridgeClient(), url: () => inject('rosbridgeUrl') },
-] as const;
+  ...(RMW === 'rmw_zenoh_cpp'
+    ? [
+        {
+          label: 'Zenoh',
+          make: () => new ZenohClient({ latencyProbeMs: 0 }),
+          url: () => inject('zenohUrl'),
+        },
+      ]
+    : []),
+];
 
 describe.each(TRANSPORTS)('parameters over $label', ({ label, make, url }) => {
   const clients: IProtocolClient[] = [];
@@ -27,7 +43,7 @@ describe.each(TRANSPORTS)('parameters over $label', ({ label, make, url }) => {
   async function connected(): Promise<IProtocolClient> {
     const client = make();
     clients.push(client);
-    await client.connect(url());
+    await client.connect(url()!);
     return client;
   }
 

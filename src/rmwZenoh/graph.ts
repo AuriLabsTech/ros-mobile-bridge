@@ -163,6 +163,15 @@ export class RosGraph {
     return out;
   }
 
+  /** The servers of service `name` on the domain in use, from their `SS` tokens. */
+  serviceServers(name: string): GraphEndpoint[] {
+    const out: GraphEndpoint[] = [];
+    for (const e of this.inDomain()) {
+      if (e.kind === 'service-server' && e.name === name) out.push(e);
+    }
+    return out;
+  }
+
   /**
    * Which naming form the robot's endpoints on the domain in use take (ADR
    * 0030 decision 5): Humble's `'unsupported'`, `'rihs01'` for Jazzy and

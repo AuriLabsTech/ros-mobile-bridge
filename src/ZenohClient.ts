@@ -8,8 +8,9 @@
  * automatic reconnect. So do the topic and service lists, from the robot's
  * liveliness tokens, and subscribing, decoded from a supplied schema text or
  * the bundled standard definitions, or delivered raw, and publishing, encoded
- * from the same definitions. The methods of the later stages (service calls,
- * parameters, schemas, actions) still throw `Not implemented; v0.2.0`.
+ * from the same definitions, and calling services, the parameter methods
+ * included. The schema methods and actions still throw `Not implemented;
+ * v0.2.0`.
  * The class stays unexported from `src/index.ts` until actions work on it.
  *
  * `ProtocolManager.connect` throws a clear "Zenoh support is planned for
@@ -60,9 +61,18 @@ import { abandonSocket } from './abandonSocket';
 import { cdrPayloadCodec, fieldlessCdrPayloadCodec, type CdrPayloadCodec } from './cdrPayload';
 import { ControlOutbox } from './ControlOutbox';
 import { DiscoveryStateHolder } from './discoveryState';
-import { connectAbortReason, validateBackgroundIntervalMs } from './errors';
+import {
+  ParameterServiceError,
+  ServiceResponseDecodeError,
+  connectAbortReason,
+  validateBackgroundIntervalMs,
+  validateCallServiceTimeoutMs,
+} from './errors';
 import { setModeGetter } from './EventLoopMonitor';
 import { KeyedListenerSets, ListenerSet } from './listeners';
+import * as parameters from './parameters';
+import type { ParameterPort } from './parameters';
+import { PendingCalls } from './PendingCalls';
 import { randomBytes } from './randomBytes';
 import { ReconnectCycle } from './ReconnectCycle';
 import { encodeAttachment, readAttachment } from './rmwZenoh/attachment';
@@ -84,8 +94,11 @@ import {
   type NodeInfo,
 } from './rmwZenoh/keyexpr';
 import { ZenohRobotClock } from './rmwZenoh/robotClock';
+import { refuseRobotNow } from './robotTime';
 import { safeLogger } from './safeLogger';
 import { SchemaSources, type LocalDefinitions } from './schemaSources';
+import { schemaToTemplate } from './schemaToTemplate';
+import { EMPTY_REQUEST_CDR, isEmptyRequest } from './serviceRequest';
 import { buildEffectivePresets } from './SubscriptionBandwidth';
 import { TopicDelivery, type DeliveryLabel } from './TopicDelivery';
 import { distinctTopics, notKnown } from './topicEndpoints';
@@ -177,6 +190,101 @@ interface ZenohPublisher {
   readonly gid: Uint8Array;
   /** The reason a warning last named, so each is told once. */
   warned: string | null;
+}
+
+/**
+ * One service this client has called (stage 5): its SC token, declared at
+ * the first call so the robot's graph shows the client as it shows any ROS
+ * service client, and what each request's attachment carries.
+ */
+interface ZenohServiceClient {
+  /** The data key the token was declared for; a server of another type or hash needs a new one. */
+  readonly key: string;
+  readonly tokenId: number;
+  /** The last sequence number sent: the first request carries 1. */
+  sequence: bigint;
+  /** Names this client in each attachment, as a ROS client's GID does. */
+  readonly gid: Uint8Array;
+}
+
+/** A service call waiting for its answer, or for the graph before it is sent. */
+interface ZenohServiceCall {
+  readonly service: string;
+  resolve(response: Record<string, unknown>): void;
+  reject(error: Error): void;
+  /** When the query went out, for `onLatency`; `null` while it waits for the graph. */
+  startedAt: number | null;
+  /** The query's request id once sent, so a timeout can stop routing its replies. */
+  rid: number | null;
+  /** Settled by any path: answer, timeout, or the link's end. */
+  settled: boolean;
+}
+
+/** Where a call to one service goes: the key its servers agree on, and its type. */
+interface ServiceTarget {
+  key: string;
+  ddsType: string;
+  rosType: string;
+  hashSegment: string;
+}
+
+/** The default local timeout of a call, as on the other clients. */
+const DEFAULT_CALL_TIMEOUT_MS = 30_000;
+
+const TEXT_DECODER = new TextDecoder();
+
+/** The codec of a definition; one with no fields reads and writes the fieldless form. */
+function codecFor(defs: MessageDefinition[]): CdrPayloadCodec {
+  return (defs[0]?.definitions.length ?? 0) === 0
+    ? fieldlessCdrPayloadCodec()
+    : cdrPayloadCodec(defs);
+}
+
+/**
+ * A request's CDR. An empty request takes its definition's zero values, or
+ * with no definition the empty message's bytes; a non-empty one with no
+ * definition throws, as on Foxglove.
+ */
+function encodeServiceRequest(
+  service: string,
+  rosType: string,
+  defs: MessageDefinition[] | undefined,
+  request: Record<string, unknown>,
+): Uint8Array {
+  if (defs)
+    return codecFor(defs).encode(isEmptyRequest(request) ? schemaToTemplate(defs) : request);
+  if (isEmptyRequest(request)) return EMPTY_REQUEST_CDR;
+  throw new Error(
+    `Service "${service}" (type "${rosType}") has no usable request schema: no definition ` +
+      'of the type is known, so a non-empty request cannot be encoded. Supply it in ' +
+      'schemaTexts; an empty request still goes out as the empty message.',
+  );
+}
+
+/**
+ * A service reply's CDR as the caller's response, or the
+ * `ServiceResponseDecodeError` that says why not (ADR 0020): no definition
+ * known, a fieldless one meeting data, or bytes the reader throws on.
+ * rmw_zenoh replies carry CDR, so the encoding is `'cdr'`.
+ */
+function decodeServiceResponse(
+  service: string,
+  defs: MessageDefinition[] | undefined,
+  payload: Uint8Array,
+): Record<string, unknown> {
+  if (!defs) throw new ServiceResponseDecodeError('no-schema', service, 'cdr', payload);
+  const result = codecFor(defs).decode(payload);
+  if (result.ok) return result.message;
+  if (result.reason === 'unaccounted-bytes') {
+    throw new ServiceResponseDecodeError(
+      'schema-mismatch',
+      service,
+      'cdr',
+      payload,
+      'the response type has no fields, but the response carries data',
+    );
+  }
+  throw new ServiceResponseDecodeError('malformed', service, 'cdr', payload, result.detail);
 }
 
 /**
@@ -370,6 +478,15 @@ export class ZenohClient implements IProtocolClient {
   private lastServicesKey = '[]';
   /** Topics this client publishes on the current link; they end with it, as on the other clients. */
   private readonly publishers = new Map<string, ZenohPublisher>();
+  /** The services this client has called, by name: their SC tokens (stage 5). */
+  private readonly serviceClients = new Map<string, ZenohServiceClient>();
+  private readonly pendingServiceCalls = new PendingCalls<number, ZenohServiceCall>();
+  private nextCallId = 1;
+  /**
+   * What waits for the graph: until the first full view is in and a domain
+   * is in use (ADR 0030 decision 13.3), a service call cannot name its key.
+   */
+  private readonly graphWaiters = new Set<{ ready(): void; closed(): void }>();
   /** Robot time (ADR 0037): wall time from attachments, sim time from `/clock`, chosen for the whole robot by the graph. */
   private readonly robotClock = new ZenohRobotClock(
     () => this.graph.clockMode(),
@@ -763,6 +880,11 @@ export class ZenohClient implements IProtocolClient {
     // after a publisher appeared finds it active.
     for (const sub of this.subscriptions.values()) this.refreshSubscription(sub, session, domain);
     this.rerouteStalePublishers(session);
+    // Calls made before the graph was read go out now; each settles its
+    // promise later, so no listener runs here.
+    const waiting = [...this.graphWaiters];
+    this.graphWaiters.clear();
+    for (const w of waiting) w.ready();
     // Its log line reaches onLog listeners, and one may disconnect.
     this.robotClock.graphChanged();
     if (this.session !== session) return;
@@ -1171,6 +1293,13 @@ export class ZenohClient implements IProtocolClient {
     // Publishers end with the link too, as on Foxglove and rosbridge; their
     // tokens died with the session.
     this.publishers.clear();
+    // Service calls end with the link, as on the other clients; their SC
+    // tokens died with the session.
+    this.serviceClients.clear();
+    const waiting = [...this.graphWaiters];
+    this.graphWaiters.clear();
+    for (const w of waiting) w.closed();
+    this.pendingServiceCalls.rejectAll('Connection closed');
     this.nextEntityId = 1;
     // Unknown at once on a drop: a restarted robot may be about to step its
     // clock (ADR 0037, staleness amendment item 2).
@@ -1223,12 +1352,7 @@ export class ZenohClient implements IProtocolClient {
     if (!probe) return;
     clearTimeout(probe.timer);
     this.latencyProbe = null;
-    if (!this.onLatency) return;
-    try {
-      this.onLatency(Date.now() - probe.startedAt);
-    } catch {
-      // metrics must never affect protocol operation
-    }
+    this.reportLatency(probe.startedAt);
   }
 
   private stopLatencyProbe(): void {
@@ -1728,11 +1852,261 @@ export class ZenohClient implements IProtocolClient {
     return this.breakerListeners.add(topic, cb);
   }
 
-  async callService(
-    _service: string,
-    _request: Record<string, unknown>,
+  /**
+   * Stage 5. A query on the service key the server's `SS` token names, its
+   * exact type hash included: a wildcard hash with target AllComplete reaches
+   * no server and ends in silence (research 2026-10-20, round 3 step 8). The
+   * request's CDR goes unprefixed in the query body, with the rmw attachment.
+   * The first reply answers; a RESPONSE_FINAL with none rejects at once (ADR
+   * 0030 decision 6). Until the graph is read and a domain is in use the call
+   * waits, inside its timeout (decision 13.3).
+   *
+   * Deliberately not `async`: an invalid `timeoutMs` and a `ROBOT_NOW` in the
+   * request throw synchronously, as on the other clients.
+   */
+  callService(
+    service: string,
+    request: Record<string, unknown>,
+    options?: CallServiceOptions,
   ): Promise<Record<string, unknown>> {
-    throw NOT_IMPLEMENTED();
+    refuseRobotNow(request, 'callService');
+    const timeoutMs = options?.timeoutMs;
+    validateCallServiceTimeoutMs(timeoutMs);
+    if (!this.session || this.status !== 'connected') {
+      return Promise.reject(new Error('Not connected'));
+    }
+    return new Promise((resolve, reject) => {
+      const callId = this.nextCallId++;
+      const call: ZenohServiceCall = {
+        service,
+        resolve: (response) => {
+          call.settled = true;
+          resolve(response);
+        },
+        reject: (error) => {
+          call.settled = true;
+          reject(error);
+        },
+        startedAt: null,
+        rid: null,
+        settled: false,
+      };
+      const waiter = {
+        ready: () => {
+          if (!call.settled) this.sendServiceCall(callId, call, request);
+        },
+        // The pending call itself is rejected by the cleanup that runs this.
+        closed: () => {},
+      };
+      this.pendingServiceCalls.add(callId, call, timeoutMs ?? DEFAULT_CALL_TIMEOUT_MS, () => {
+        if (call.rid !== null) this.session?.forgetQuery(call.rid);
+        this.graphWaiters.delete(waiter);
+        call.reject(
+          new Error(
+            timeoutMs !== undefined
+              ? `Service call "${service}" timed out after ${timeoutMs}ms`
+              : `Service call "${service}" timed out after 30s`,
+          ),
+        );
+      });
+      if (this.graphReady()) waiter.ready();
+      else this.graphWaiters.add(waiter);
+    });
+  }
+
+  /** Whether the first full view is in and a domain is in use: a service key can be named. */
+  private graphReady(): boolean {
+    return this.graphViewComplete && this.graph.domainId() !== undefined;
+  }
+
+  /** Send call `callId`'s query, or settle it with the reason it cannot go out. */
+  private sendServiceCall(
+    callId: number,
+    call: ZenohServiceCall,
+    request: Record<string, unknown>,
+  ): void {
+    const session = this.session;
+    const fail = (error: Error) => {
+      if (this.pendingServiceCalls.take(callId)) call.reject(error);
+    };
+    if (!session) {
+      fail(new Error('Not connected'));
+      return;
+    }
+    const target = this.serviceTarget(call.service);
+    if (target instanceof Error) {
+      fail(target);
+      return;
+    }
+    const variant = hashForm(target.hashSegment) === 'unsupported' ? 'humble' : 'current';
+    const requestDefs = this.schemaSources.local(`${target.rosType}_Request`, variant)?.defs;
+    let payload: Uint8Array;
+    try {
+      payload = encodeServiceRequest(call.service, target.rosType, requestDefs, request);
+    } catch (err) {
+      fail(
+        new Error(
+          `Failed to encode request for "${call.service}": ` +
+            (err instanceof Error ? err.message : String(err)),
+        ),
+      );
+      return;
+    }
+    let client: ZenohServiceClient;
+    try {
+      client = this.serviceClient(call.service, target, session);
+    } catch (err) {
+      fail(err instanceof Error ? err : new Error(String(err)));
+      return;
+    }
+    client.sequence += 1n;
+    call.startedAt = Date.now();
+    // An ERR reply and a final with no reply are answers too: the round trip
+    // completed, so each yields a latency sample, as a failure response does
+    // on the other clients. The link's end yields none.
+    const answeredWith = (error: Error) => {
+      if (!this.pendingServiceCalls.take(callId)) return;
+      this.reportLatency(call.startedAt!);
+      call.reject(error);
+    };
+    // A send that throws (a socket refusing the write) fails this call alone:
+    // the graph-ready pass that sent it goes on to the next waiting call.
+    try {
+      call.rid = this.queryService(session, target, payload, client, callId, call, answeredWith);
+    } catch (err) {
+      fail(err instanceof Error ? err : new Error(String(err)));
+    }
+  }
+
+  /** The query of one service call, its answers settling `call`. Returns its request id. */
+  private queryService(
+    session: ZenohSession,
+    target: ServiceTarget,
+    payload: Uint8Array,
+    client: ZenohServiceClient,
+    callId: number,
+    call: ZenohServiceCall,
+    answeredWith: (error: Error) => void,
+  ): number {
+    const variant = hashForm(target.hashSegment) === 'unsupported' ? 'humble' : 'current';
+    return session.query(
+      target.key,
+      {
+        target: 'all-complete',
+        payload,
+        attachment: encodeAttachment({
+          sequence: client.sequence,
+          sourceTimeNs: BigInt(Date.now()) * 1_000_000n,
+          gid: client.gid,
+        }),
+      },
+      {
+        onReply: (_key, sample) => {
+          if (!this.pendingServiceCalls.take(callId)) return;
+          this.reportLatency(call.startedAt!);
+          const responseDefs = this.schemaSources.local(
+            `${target.rosType}_Response`,
+            variant,
+          )?.defs;
+          try {
+            call.resolve(decodeServiceResponse(call.service, responseDefs, sample.payload));
+          } catch (err) {
+            call.reject(err instanceof Error ? err : new Error(String(err)));
+          }
+        },
+        onError: (errPayload) => {
+          answeredWith(
+            new Error(
+              `Service call "${call.service}" failed on the robot: ${TEXT_DECODER.decode(errPayload)}`,
+            ),
+          );
+        },
+        onFinal: () => {
+          answeredWith(
+            new Error(
+              `Service "${call.service}" gave no answer: the robot ended the call without a ` +
+                'reply. The server may be gone, or it could not read the request.',
+            ),
+          );
+        },
+        onSessionEnd: () => {
+          if (this.pendingServiceCalls.take(callId)) call.reject(new Error('Connection closed'));
+        },
+      },
+    );
+  }
+
+  /**
+   * Where a call to `service` goes: the key of its servers' `SS` tokens. An
+   * `Error` when there is none, or when servers of the name disagree on the
+   * type or its hash: the client does not pick one (as ADR 0030 decision 14
+   * does for a topic).
+   */
+  private serviceTarget(service: string): ServiceTarget | Error {
+    const domain = this.graph.domainId()!;
+    const targets = new Map<string, ServiceTarget>();
+    for (const e of this.graph.serviceServers(service)) {
+      let key: string;
+      try {
+        key = dataKey(domain, e.name, e.ddsType, e.hashSegment);
+      } catch {
+        continue; // a token this module would not name a key for
+      }
+      targets.set(key, {
+        key,
+        ddsType: e.ddsType,
+        rosType: e.rosType,
+        hashSegment: e.hashSegment,
+      });
+    }
+    if (targets.size === 0) return new Error(`Service "${service}" not available`);
+    if (targets.size > 1) {
+      const seen = [...targets.values()].map((t) => `${t.rosType} (${t.hashSegment})`).sort();
+      return new Error(
+        `Service "${service}" has servers that disagree on its type: ${seen.join(', ')}. ` +
+          'The client does not pick one.',
+      );
+    }
+    return targets.values().next().value!;
+  }
+
+  /** The SC token for `service`, declared at its first call or when its servers' key changed. */
+  private serviceClient(
+    service: string,
+    target: ServiceTarget,
+    session: ZenohSession,
+  ): ZenohServiceClient {
+    const existing = this.serviceClients.get(service);
+    if (existing?.key === target.key) return existing;
+    if (existing) session.undeclare(existing.tokenId);
+    const token = endpointToken({
+      node: this.ownNode(this.graph.domainId()!),
+      entityId: String(this.nextEntityId),
+      kind: 'service-client',
+      name: service,
+      ddsType: target.ddsType,
+      hashSegment: target.hashSegment,
+      qos: DEFAULT_QOS,
+    });
+    this.nextEntityId++;
+    const client: ZenohServiceClient = {
+      key: target.key,
+      tokenId: session.declareToken(token),
+      sequence: existing?.sequence ?? 0n,
+      gid: existing?.gid ?? randomBytes(16),
+    };
+    this.serviceClients.set(service, client);
+    return client;
+  }
+
+  /** Report one round trip to `onLatency`; a throwing listener changes nothing. */
+  private reportLatency(startedAt: number): void {
+    if (!this.onLatency) return;
+    try {
+      this.onLatency(Date.now() - startedAt);
+    } catch {
+      // metrics must never affect protocol operation
+    }
   }
 
   // Zenoh obligation (ADR 0006, which names v0.3.0; Zenoh moved to v0.2.0 in
@@ -1756,48 +2130,93 @@ export class ZenohClient implements IProtocolClient {
     return this.servicesListeners.addWithInitialCall(cb, this.getAvailableServices());
   }
 
-  // Planned (ADR 0021): the shared parameters.ts over this client's
-  // callService, with service names read from liveliness tokens. Under
-  // rmw_zenoh the per-node parameter services are the only parameter route.
+  // ── Parameters (ADR 0021): the shared implementation in parameters.ts ────
+  // Under rmw_zenoh the per-node parameter services are the only parameter
+  // route; their names come from the graph's SS tokens.
 
-  async getParameterNodes(_options?: CallServiceOptions): Promise<string[]> {
-    throw NOT_IMPLEMENTED();
+  private readonly parameterPort: ParameterPort = {
+    callService: (service, request, options) => this.callService(service, request, options),
+    serviceNames: (options) => this.serviceNamesWhenReady(options?.timeoutMs),
+    wire: 'cdr',
+  };
+
+  /**
+   * The robot's service names, once the graph is read and a domain is in
+   * use, as a call waits for (ADR 0030 decision 13.3). No domain within the
+   * timeout rejects as `'discovery-unavailable'`: an empty list would read as
+   * "this robot has no parameters" (ADR 0021 decision 7).
+   */
+  private serviceNamesWhenReady(timeoutMs: number | undefined): Promise<string[]> {
+    if (!this.session || this.status !== 'connected') {
+      return Promise.reject(new Error('Not connected'));
+    }
+    // One entry per name: the graph lists a name once per type its servers carry.
+    const names = () => [...new Set(this.graph.services().map((s) => s.name))];
+    if (this.graphReady()) return Promise.resolve(names());
+    return new Promise((resolve, reject) => {
+      const waiter = {
+        ready: () => {
+          clearTimeout(timer);
+          resolve(names());
+        },
+        closed: () => {
+          clearTimeout(timer);
+          reject(new Error('Connection closed'));
+        },
+      };
+      const timer = setTimeout(() => {
+        this.graphWaiters.delete(waiter);
+        reject(new ParameterServiceError('discovery-unavailable', '', ''));
+      }, timeoutMs ?? DEFAULT_CALL_TIMEOUT_MS);
+      this.graphWaiters.add(waiter);
+    });
   }
 
-  async listParameters(_node: string, _options?: ListParametersOptions): Promise<string[]> {
-    throw NOT_IMPLEMENTED();
+  getParameterNodes(options?: CallServiceOptions): Promise<string[]> {
+    validateCallServiceTimeoutMs(options?.timeoutMs);
+    return parameters.getParameterNodes(this.parameterPort, options);
   }
 
-  async getParameters(
-    _node: string,
-    _names: readonly string[],
-    _options?: CallServiceOptions,
+  listParameters(node: string, options?: ListParametersOptions): Promise<string[]> {
+    validateCallServiceTimeoutMs(options?.timeoutMs);
+    parameters.validateListDepth(options?.depth);
+    return parameters.listParameters(this.parameterPort, node, options);
+  }
+
+  getParameters(
+    node: string,
+    names: readonly string[],
+    options?: CallServiceOptions,
   ): Promise<ParameterReading[]> {
-    throw NOT_IMPLEMENTED();
+    validateCallServiceTimeoutMs(options?.timeoutMs);
+    return parameters.getParameters(this.parameterPort, node, names, options);
   }
 
-  async describeParameters(
-    _node: string,
-    _names: readonly string[],
-    _options?: CallServiceOptions,
+  describeParameters(
+    node: string,
+    names: readonly string[],
+    options?: CallServiceOptions,
   ): Promise<ParameterDescription[]> {
-    throw NOT_IMPLEMENTED();
+    validateCallServiceTimeoutMs(options?.timeoutMs);
+    return parameters.describeParameters(this.parameterPort, node, names, options);
   }
 
-  async setParameters(
-    _node: string,
-    _changes: readonly ParameterChange[],
-    _options?: CallServiceOptions,
+  setParameters(
+    node: string,
+    changes: readonly ParameterChange[],
+    options?: CallServiceOptions,
   ): Promise<ParameterSetResult[]> {
-    throw NOT_IMPLEMENTED();
+    validateCallServiceTimeoutMs(options?.timeoutMs);
+    return parameters.setParameters(this.parameterPort, node, changes, options);
   }
 
-  async setParametersAtomically(
-    _node: string,
-    _changes: readonly ParameterChange[],
-    _options?: CallServiceOptions,
+  setParametersAtomically(
+    node: string,
+    changes: readonly ParameterChange[],
+    options?: CallServiceOptions,
   ): Promise<ParameterAtomicResult> {
-    throw NOT_IMPLEMENTED();
+    validateCallServiceTimeoutMs(options?.timeoutMs);
+    return parameters.setParametersAtomically(this.parameterPort, node, changes, options);
   }
 
   getSchemaTemplate(_schemaName: string): Record<string, unknown> | null {

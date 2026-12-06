@@ -112,6 +112,7 @@ import {
 } from './SubscriptionBandwidth';
 import { matchesSchema, sameTypeName } from './schemaName';
 import { rootDefinition, schemaToTemplate } from './schemaToTemplate';
+import { EMPTY_REQUEST_CDR, isEmptyRequest } from './serviceRequest';
 import { goalDefinition, toSchemaDefinition, withKind } from './schemaDefinition';
 import { jsonSchemaToTemplate } from './jsonSchemaToTemplate';
 import { SchemaSources } from './schemaSources';
@@ -172,34 +173,6 @@ function uuidValueToHex(value: unknown): string | null {
 const GOAL_STATUS_TERMINAL_FLOOR = 4;
 
 /**
- * The shortest valid CDR serialization of a ROS 2 message: the 4-byte CDR_LE
- * encapsulation header (`00 01 00 00`) followed by one zero byte.
- *
- * The trailing byte is not padding and not optional. `rosidl` gives a message
- * with no fields a single `uint8 structure_needs_at_least_one_member`, because
- * a zero-size struct is not representable in the C and C++ backends, so an
- * "empty" request such as `std_srvs/srv/Trigger` or `std_srvs/srv/Empty`
- * serializes to five bytes on the wire, never four. Up to 0.1.10 this fallback
- * sent the bare header, which is not a valid serialization of any ROS 2 type:
- * `foxglove_bridge` failed to deserialize it and answered `serviceCallFailure`
- * with "Internal server error: Service failed to send a response", naming a
- * server fault for a client-side encoding bug. Every `Trigger`- and
- * `Empty`-shaped service was uncallable, which covers the ordinary shape of a
- * robot's button actions: dock, undock, reset odometry, clear costmaps.
- *
- * Sent as the entire payload when a service is called with an empty request and
- * neither the bridge nor the built-in bundle has a schema for it. When a schema
- * is available the writer produces these same five bytes for a fieldless type,
- * so the fallback agrees with the schema-driven path rather than approximating
- * it. For a schemaless type that does have fields, this payload is still short,
- * exactly as the bare header was; such a call cannot be encoded without the
- * field layout, and the request is documented as a default-construction
- * sentinel rather than a guarantee. See {@link FoxgloveClient.getServiceDefs}
- * for the schema precedence that decides when this fallback is reached.
- */
-const EMPTY_REQUEST_CDR = fieldlessCdrPayloadCodec().encode({});
-
-/**
  * The codec for a channel or service whose description says the type has
  * nothing in it. Stateless between calls, so one serves every such channel
  * and service.
@@ -238,20 +211,6 @@ function isFieldlessSchema(schema: string | undefined): boolean {
 function hasProtobufDescriptor(channel: FoxgloveChannel): boolean {
   const declared = channel.schemaEncoding?.toLowerCase();
   return declared ? declared === 'protobuf' : channel.encoding === 'protobuf';
-}
-
-/**
- * True if `request` carries no fields to encode: `null`, `undefined`, or an
- * object literal with no own keys. Such a request is encoded from the
- * service's schema when one is available (zero-filled via `schemaToTemplate`)
- * and from {@link EMPTY_REQUEST_CDR} when none is. Non-empty requests
- * genuinely cannot be CDR-encoded without field-layout information and
- * surface a clear error.
- */
-function isEmptyRequest(request: unknown): boolean {
-  if (request === null || request === undefined) return true;
-  if (typeof request !== 'object' || Array.isArray(request)) return false;
-  return Object.keys(request as Record<string, unknown>).length === 0;
 }
 
 /**

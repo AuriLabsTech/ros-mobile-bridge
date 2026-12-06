@@ -1166,3 +1166,142 @@ describe.runIf(RMW === 'rmw_zenoh_cpp' && ROS_DISTRO !== 'humble')(
     }, 120_000);
   },
 );
+
+/**
+ * Stage 5: `callService` against ROS service servers through rmw_zenohd. The
+ * key comes from the server's SS token, its exact hash included; a server
+ * that ends the call without a reply rejects it at once (ADR 0030 decision
+ * 6). The parameter surface over Zenoh is in `parameters.test.ts`.
+ */
+describe.runIf(RMW === 'rmw_zenoh_cpp')('ZenohClient services against rmw_zenohd', () => {
+  // The fixture image has no example_interfaces, so the stand-in for the
+  // usual add_two_ints demo is a std_srvs SetBool server: data both ways.
+  const SERVICE = '/zenoh_set_bool';
+  const SET_BOOL_TEXT = { 'std_srvs/srv/SetBool': 'bool data\n---\nbool success\nstring message' };
+  const clients: ZenohClient[] = [];
+
+  async function connected(schemaTexts?: Record<string, string>): Promise<ZenohClient> {
+    const client = new ZenohClient({ latencyProbeMs: 0, ...(schemaTexts && { schemaTexts }) });
+    clients.push(client);
+    await client.connect(inject('zenohUrl')!);
+    return client;
+  }
+
+  /** Starts a SetBool server on {@link SERVICE} and waits until `client` sees it. */
+  async function setBoolServer(client: ZenohClient): Promise<void> {
+    await runScript('zenoh_set_bool_server', [
+      'import rclpy',
+      'from rclpy.node import Node',
+      'from std_srvs.srv import SetBool',
+      'rclpy.init()',
+      "n = Node('zenoh_set_bool_server')",
+      'def flip(req, resp):',
+      '    resp.success = not req.data',
+      "    resp.message = 'got ' + str(req.data)",
+      '    return resp',
+      `n.create_service(SetBool, '${SERVICE}', flip)`,
+      'rclpy.spin(n)',
+    ]);
+    await waitFor(
+      () => client.getAvailableServices().some((s) => s.name === SERVICE),
+      30_000,
+      'the SetBool server in the graph',
+      200,
+    );
+  }
+
+  afterEach(async () => {
+    for (const client of clients.splice(0)) await client.disconnect();
+    await stopInBridge('zenoh_set_bool_server');
+  });
+
+  it('calls a service with data both ways and reads the response', async () => {
+    const client = await connected(SET_BOOL_TEXT);
+    await setBoolServer(client);
+    await expect(client.callService(SERVICE, { data: true })).resolves.toEqual({
+      success: false,
+      message: 'got True',
+    });
+  }, 60_000);
+
+  it('a call made right after connect() waits for the graph and goes out', async () => {
+    const client = await connected();
+    await expect(client.callService('/params/demo/list_parameters', {})).resolves.toHaveProperty(
+      'result.names',
+    );
+  });
+
+  it('a service with no server rejects at once', async () => {
+    const client = await connected();
+    const started = Date.now();
+    await expect(client.callService('/zenoh_no_such_service', {})).rejects.toThrow(
+      'Service "/zenoh_no_such_service" not available',
+    );
+    expect(Date.now() - started).toBeLessThan(10_000);
+  });
+
+  it('a request the server cannot read ends in "no answer" at once, not at the timeout', async () => {
+    // A wrong request layout, one byte where GetParameters wants a string
+    // sequence: the server cannot deserialize it and sends no reply; the
+    // router ends the query (research 2026-10-20, round 2). Its own server
+    // process: an rclpy server dies on a request it cannot take (seen
+    // 2026-12-06 on Jazzy, RCLError "could not deserialize ROS message"),
+    // and the fixture's nodes must outlive this test.
+    const client = await connected({
+      'rcl_interfaces/srv/GetParameters': 'uint8 x\n---\nuint8 y',
+    });
+    await runScript('zenoh_fragile_server', [
+      'import rclpy',
+      'from rclpy.node import Node',
+      'from rcl_interfaces.srv import GetParameters',
+      'rclpy.init()',
+      "n = Node('zenoh_fragile_server')",
+      "n.create_service(GetParameters, '/zenoh_fragile', lambda req, resp: resp)",
+      'rclpy.spin(n)',
+    ]);
+    try {
+      await waitFor(
+        () => client.getAvailableServices().some((s) => s.name === '/zenoh_fragile'),
+        30_000,
+        'the fragile server in the graph',
+        200,
+      );
+      const started = Date.now();
+      await expect(client.callService('/zenoh_fragile', { x: 1 })).rejects.toThrow(/no answer/);
+      expect(Date.now() - started).toBeLessThan(5_000);
+    } finally {
+      await stopInBridge('zenoh_fragile_server');
+    }
+  }, 60_000);
+
+  it("with no definition of the response, the server's reply rejects as 'no-schema' with its bytes", async () => {
+    const client = await connected();
+    const err: unknown = await client.callService('/fixture/empty', {}).catch((e: unknown) => e);
+    expect(err).toMatchObject({ name: 'ServiceResponseDecodeError', reason: 'no-schema' });
+    // A fieldless response: the CDR header and rosidl's one placeholder byte.
+    expect((err as { bytes: Uint8Array }).bytes.byteLength).toBeGreaterThanOrEqual(5);
+  });
+
+  it('with a supplied definition, the fieldless /fixture/empty resolves {}', async () => {
+    const client = await connected({ 'std_srvs/srv/Empty': '---' });
+    await expect(client.callService('/fixture/empty', {})).resolves.toEqual({});
+  });
+
+  it('the robot sees the client as a service client of what it called', async () => {
+    const client = await connected(SET_BOOL_TEXT);
+    await setBoolServer(client);
+    await client.callService(SERVICE, { data: false });
+    const live = await openLiveSession(inject('zenohUrl')!);
+    try {
+      const interest = live.session.interest('@ros2_lv/17/**', 'current');
+      await waitFor(() => live.finals.includes(interest), 5_000, 'the liveliness view');
+      const clientsOfService = live.tokens
+        .map((t) => parseLivelinessToken(t.key))
+        .filter((e) => e?.kind === 'service-client' && e.name === SERVICE);
+      expect(clientsOfService).toHaveLength(1);
+      expect(clientsOfService[0]!.node.name).toMatch(/^ros_mobile_bridge_[0-9a-f]{8}$/);
+    } finally {
+      await live.shutdown();
+    }
+  }, 60_000);
+});

@@ -40,7 +40,7 @@ export interface ParameterPort {
   /**
    * How the transport carries the request. `'json'` (rosbridge): integers go
    * as JSON numbers, and a reply holding a non-empty byte array never
-   * arrives. `'cdr'` (Foxglove): integers go as `bigint`, byte arrays travel
+   * arrives. `'cdr'` (Foxglove and Zenoh): integers go as `bigint`, byte arrays travel
    * both ways.
    */
   wire: 'json' | 'cdr';
