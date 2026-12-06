@@ -453,6 +453,60 @@ describe('schema texts', () => {
   });
 });
 
+/**
+ * rmw_zenoh on Lyrical and Rolling: a publisher of a type with buffer fields
+ * (its token ends with a backends chunk) sends a subscriber whose token has
+ * no backends chunk its data on that subscriber's own `<key>/_buf/<gid>`,
+ * and a `backends:cpu:` subscriber on the shared `<key>/_buf_cpu`, the same
+ * CDR as the base key.
+ */
+describe('subscribe: buffer-aware publishers', () => {
+  const bufferAware = (zid?: string): string =>
+    `${endpoint('publisher', '/chatter', STRING_DDS, STRING_HASH, zid)}/backends:cpu:`;
+
+  it('declares a CPU-buffer MS token and takes the _buf_cpu channel', async () => {
+    const { c } = client({ schemaTexts: SCHEMA_TEXTS });
+    const router = await connected(c);
+    router.snapshot(nodeToken(node()), bufferAware());
+    const got: RosMessage[] = [];
+    c.subscribe('/chatter', (m) => got.push(m), { disableAdaptive: true });
+    const sent = router.sentText();
+    expect(sent).toMatch(/\/MS\/[^\n]*\/backends:cpu:/);
+    expect(sent).toContain(`${DOMAIN}/chatter/*/*/_buf_cpu`);
+    router.put(`${DATA_KEY}/_buf_cpu`, hello('buffered'));
+    router.put(DATA_KEY, hello('base'));
+    expect(got.map((m) => m.data)).toEqual([{ data: 'buffered' }, { data: 'base' }]);
+  });
+
+  it('declares no backends chunk when no publisher has one', async () => {
+    const { c } = client({ schemaTexts: SCHEMA_TEXTS });
+    const router = await connected(c);
+    router.snapshot(nodeToken(node()), endpoint('publisher', '/chatter'));
+    c.subscribe('/chatter', () => {});
+    expect(router.sentText()).toMatch(/\/MS\/%\/%\/ros_mobile_bridge_/);
+    expect(router.sentText()).not.toContain('backends:');
+  });
+
+  it('adds the backends chunk when a buffer-aware publisher joins later', async () => {
+    const { c } = client({ schemaTexts: SCHEMA_TEXTS });
+    const router = await connected(c);
+    router.snapshot(nodeToken(node()), endpoint('publisher', '/chatter'));
+    c.subscribe('/chatter', () => {});
+    router.declare(9, bufferAware('ee'));
+    expect(router.sentText()).toMatch(/\/MS\/[^\n]*\/backends:cpu:/);
+  });
+
+  it('drops a sample on another subscriber’s _buf/<gid> channel: its payload is a descriptor', async () => {
+    const { c } = client({ schemaTexts: SCHEMA_TEXTS });
+    const router = await connected(c);
+    router.snapshot(nodeToken(node()), bufferAware());
+    const got: RosMessage[] = [];
+    c.subscribe('/chatter', (m) => got.push(m));
+    router.put(`${DATA_KEY}/_buf/0123456789abcdef0123456789abcdef`, hello('x'));
+    expect(got).toEqual([]);
+  });
+});
+
 describe('subscribe: delivery', () => {
   it('delivers a PUT decoded from a supplied schema text', async () => {
     const { c } = client({ schemaTexts: SCHEMA_TEXTS });
@@ -708,8 +762,8 @@ describe('unsubscribe and the link', () => {
     b();
     b();
     expect(c.getSubscriptionState('/chatter')).toBe('none');
-    // An undeclare of the subscriber and of the MS token.
-    expect(router.ws.sentBinary.length).toBe(sentBefore + 2);
+    // An undeclare of each subscriber (base key, buffer cpu channel) and of the MS token.
+    expect(router.ws.sentBinary.length).toBe(sentBefore + 3);
     router.put(DATA_KEY, hello('2'));
     expect(got).toHaveLength(1);
   });

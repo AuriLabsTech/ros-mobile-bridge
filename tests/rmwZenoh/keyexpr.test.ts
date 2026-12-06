@@ -14,6 +14,7 @@ import {
   parseDataKey,
   parseLivelinessToken,
   rosTypeName,
+  topicBufferCpuKeyExpr,
   topicSubscriptionKeyExpr,
   type EndpointQos,
   type GraphEndpoint,
@@ -186,7 +187,10 @@ describe('data keys', () => {
     ['empty chunk', `0//chatter/std_msgs::msg::dds_::String_/${STRING_HASH}`],
     ['type without dds_', `0/chatter/std_msgs::msg::String_/${STRING_HASH}`],
     ['wildcard hash', '0/chatter/std_msgs::msg::dds_::String_/*'],
-    ['buffer cpu channel', `0/chatter/std_msgs::msg::dds_::String_/${STRING_HASH}/_buf_cpu`],
+    [
+      'another chunk after the hash',
+      `0/chatter/std_msgs::msg::dds_::String_/${STRING_HASH}/_buf_gpu`,
+    ],
     [
       'buffer per-subscriber channel',
       `0/chatter/std_msgs::msg::dds_::String_/${STRING_HASH}/_buf/0123456789abcdef0123456789abcdef`,
@@ -194,6 +198,14 @@ describe('data keys', () => {
     ['empty', ''],
   ])('parseDataKey refuses %s', (_label, key) => {
     expect(parseDataKey(key)).toBeNull();
+  });
+
+  // rmw_zenoh on Lyrical and Rolling: a buffer-aware type's shared CPU
+  // channel carries the same CDR as the base key, so it reads as its topic.
+  it('parseDataKey reads the buffer cpu channel as its topic', () => {
+    const base = `0/robot1/image/sensor_msgs::msg::dds_::Image_/${STRING_HASH}`;
+    expect(parseDataKey(`${base}/_buf_cpu`)).toEqual(parseDataKey(base));
+    expect(parseDataKey(`${base}/_buf_cpu`)).toMatchObject({ name: '/robot1/image' });
   });
 });
 
@@ -216,6 +228,21 @@ describe('the subscription key expression', () => {
     // whose `_buf/<gid>` payload is a descriptor, not CDR.
     expect(keyExprMatches('0/chatter/**', bufCpu)).toBe(true);
     expect(keyExprMatches('0/chatter/**', bufSub)).toBe(true);
+  });
+
+  it('has a second form for the buffer cpu channel, and only that channel', () => {
+    const expr = topicBufferCpuKeyExpr(0, '/chatter');
+    expect(expr).toBe('0/chatter/*/*/_buf_cpu');
+    expect(keyExprMatches(expr, `${base}/_buf_cpu`)).toBe(true);
+    expect(keyExprMatches(expr, base)).toBe(false);
+    expect(keyExprMatches(expr, `${base}/_buf/0123456789abcdef0123456789abcdef`)).toBe(false);
+    expect(
+      keyExprMatches(
+        topicBufferCpuKeyExpr(0, '/odom'),
+        `0/odom/filtered/nav_msgs::msg::dds_::Odometry_/${STRING_HASH}/_buf_cpu`,
+      ),
+    ).toBe(false);
+    expect(() => topicBufferCpuKeyExpr(0, '/**')).toThrow(RangeError);
   });
 
   it('does not match a longer topic under the same prefix', () => {
@@ -448,6 +475,23 @@ describe('liveliness tokens not in the captures', () => {
       });
       expect(e.qos).toEqual(qos);
     }
+  });
+
+  it('ends a CPU-buffer subscriber token with backends:cpu:, which parses back', () => {
+    const token = endpointToken({
+      node: { domainId: 0, zid: 'aa', nodeId: '0', enclave: '/', namespace: '/', name: 'n' },
+      entityId: '1',
+      kind: 'subscriber',
+      name: '/image',
+      ddsType: 'sensor_msgs::msg::dds_::Image_',
+      hashSegment: STRING_HASH,
+      qos: DEFAULT_QOS,
+      cpuBuffers: true,
+    });
+    expect(token).toBe(
+      `@ros2_lv/0/aa/0/1/MS/%/%/n/%image/sensor_msgs::msg::dds_::Image_/${STRING_HASH}/::,:,:,:,,/backends:cpu:`,
+    );
+    expect(asEndpoint(parseLivelinessToken(token)).backends).toBe('backends:cpu:');
   });
 
   it('writes the all-default QoS as rmw_zenoh does', () => {

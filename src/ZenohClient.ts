@@ -77,6 +77,7 @@ import {
   nodeToken,
   parseDataKey,
   rosTypeName,
+  topicBufferCpuKeyExpr,
   topicSubscriptionKeyExpr,
   type EndpointQos,
   type GraphEndpoint,
@@ -133,7 +134,12 @@ interface ZenohSubscription {
   readonly delivery: TopicDelivery<Uint8Array, ZenohLabel>;
   /** The type every publisher agrees on; `null` while pending. */
   label: ZenohLabel | null;
-  subscriberId: number | null;
+  /**
+   * The Zenoh subscribers while declared, else empty: the base key and the
+   * shared CPU buffer channel (`topicBufferCpuKeyExpr`), both always, since
+   * a publisher of a buffer-aware type may send on either.
+   */
+  subscriberIds: number[];
   /** The MS token and what it declared: type, hash and QoS chunk together. */
   token: { id: number; declared: string } | null;
   /** The tokens of the transient local publishers whose history was asked for. */
@@ -834,30 +840,42 @@ export class ZenohClient implements IProtocolClient {
     sub.warnedTypes = null;
     const publisher = publishers[0]!;
     this.settleLabel(sub, publisher);
-    if (sub.subscriberId === null && !sub.delivery.paused) {
-      sub.subscriberId = session.declareSubscriber(topicSubscriptionKeyExpr(domain, sub.topic));
+    if (sub.subscriberIds.length === 0 && !sub.delivery.paused) {
+      sub.subscriberIds = [
+        session.declareSubscriber(topicSubscriptionKeyExpr(domain, sub.topic)),
+        session.declareSubscriber(topicBufferCpuKeyExpr(domain, sub.topic)),
+      ];
     }
     const transientLocal = publishers.every((p) => p.qos.durability === 'transient-local');
     sub.anyLatched = publishers.some((p) => p.qos.durability === 'transient-local');
     const qos: EndpointQos = transientLocal
       ? { ...DEFAULT_QOS, durability: 'transient-local', depth: sumDepths(publishers) }
       : DEFAULT_QOS;
-    this.declareSubscriberToken(sub, session, domain, publisher, qos);
+    // rmw_zenoh on Lyrical and Rolling: a publisher whose token has a
+    // backends chunk sends a subscriber with none only on its own
+    // `_buf/<gid>` channel, so the client declares itself a CPU-buffer
+    // subscriber and reads the shared `_buf_cpu` channel.
+    const cpuBuffers = publishers.some((p) => p.backends !== null);
+    this.declareSubscriberToken(sub, session, domain, publisher, qos, cpuBuffers);
     // Not while the breaker holds the subscriber undeclared: nothing would read the replies.
-    if (transientLocal && sub.subscriberId !== null) {
+    if (transientLocal && sub.subscriberIds.length > 0) {
       this.askHistory(sub, session, domain, publishers);
     }
   }
 
-  /** Declare the MS token for `publisher`'s type with `qos`, replacing one that differs. */
+  /**
+   * Declare the MS token for `publisher`'s type with `qos`, a CPU-buffer one
+   * with `cpuBuffers`, replacing one that differs.
+   */
   private declareSubscriberToken(
     sub: ZenohSubscription,
     session: ZenohSession,
     domain: number,
     publisher: GraphEndpoint,
     qos: EndpointQos,
+    cpuBuffers: boolean,
   ): void {
-    const declared = `${publisher.ddsType}/${publisher.hashSegment}/${JSON.stringify(qos)}`;
+    const declared = `${publisher.ddsType}/${publisher.hashSegment}/${JSON.stringify(qos)}/${cpuBuffers}`;
     if (sub.token?.declared === declared) return;
     if (sub.token) session.undeclare(sub.token.id);
     const id = session.declareToken(
@@ -869,6 +887,7 @@ export class ZenohClient implements IProtocolClient {
         ddsType: publisher.ddsType,
         hashSegment: publisher.hashSegment,
         qos,
+        cpuBuffers,
       }),
     );
     sub.token = { id, declared };
@@ -1331,7 +1350,7 @@ export class ZenohClient implements IProtocolClient {
     const sub: ZenohSubscription = {
       topic,
       label: null,
-      subscriberId: null,
+      subscriberIds: [],
       token: null,
       historyAsked: new Set(),
       anyLatched: false,
@@ -1383,9 +1402,9 @@ export class ZenohClient implements IProtocolClient {
     state: CircuitBreakerState,
   ): void {
     const current = this.session === session && this.subscriptions.get(sub.topic) === sub;
-    if (current && state === 'tripped_auto' && sub.subscriberId !== null) {
-      session.undeclare(sub.subscriberId);
-      sub.subscriberId = null;
+    if (current && state === 'tripped_auto' && sub.subscriberIds.length > 0) {
+      for (const id of sub.subscriberIds) session.undeclare(id);
+      sub.subscriberIds = [];
       // A latched message published while tripped is asked for again on half
       // open; the seen stamps keep what was delivered from coming twice.
       sub.historyAsked.clear();
@@ -1413,7 +1432,7 @@ export class ZenohClient implements IProtocolClient {
     if (sub.topic === '/clock') this.robotClock.forgetSimTime();
     const session = this.session;
     if (!session) return;
-    if (sub.subscriberId !== null) session.undeclare(sub.subscriberId);
+    for (const id of sub.subscriberIds) session.undeclare(id);
     if (sub.token) session.undeclare(sub.token.id);
   }
 

@@ -129,15 +129,20 @@ export function dataKey(
   return `${domainId}/${name.slice(1)}/${ddsType}/${hashSegment}`;
 }
 
+/** The last chunk of a buffer-aware topic's shared CPU channel (rmw_zenoh on Lyrical and Rolling). */
+const BUFFER_CPU_CHUNK = '_buf_cpu';
+
 /**
  * Read a data key back, or `null`. A topic name has any number of chunks, so
  * the last two are taken as type and hash, and both must have their exact
- * form. That check is what keeps a buffer channel (`<key>/_buf_cpu`,
- * `<key>/_buf/<gid>`, rmw_zenoh on Lyrical and Rolling) from reading as a
- * topic.
+ * form. A buffer-aware topic's shared CPU channel, `<key>/_buf_cpu` (rmw_zenoh
+ * on Lyrical and Rolling), reads as its topic: it carries the same CDR. The
+ * type and hash check keeps a per-subscriber channel, `<key>/_buf/<gid>`,
+ * whose payload is a buffer descriptor, from reading as a topic.
  */
 export function parseDataKey(key: string): DataKey | null {
-  const chunks = key.split('/');
+  const all = key.split('/');
+  const chunks = all[all.length - 1] === BUFFER_CPU_CHUNK ? all.slice(0, -1) : all;
   if (chunks.length < 4) return null;
   const domainId = readDomain(chunks[0] ?? '');
   if (domainId === null) return null;
@@ -161,14 +166,26 @@ export function parseDataKey(key: string): DataKey | null {
 /**
  * The key expression to subscribe to a topic with, whatever its type and hash:
  * `<domain>/<name>/*\/*`. Never `<domain>/<name>/**`: on rmw_zenoh for Lyrical
- * and Rolling that also takes a buffer-aware topic's `_buf_cpu` and
- * `_buf/<gid>` channels, and the second carries a buffer descriptor, not CDR.
- * It also keeps `/odom` from taking `/odom/filtered`.
+ * and Rolling that also takes every buffer-aware subscriber's own
+ * `_buf/<gid>` channel, which carries a buffer descriptor, not CDR. It also
+ * keeps `/odom` from taking `/odom/filtered`. A buffer-aware topic's shared
+ * CPU channel needs {@link topicBufferCpuKeyExpr} beside this one.
  */
 export function topicSubscriptionKeyExpr(domainId: number, name: string): string {
   checkDomain(domainId);
   checkFqn(name, 'name');
   return `${domainId}/${name.slice(1)}/*/*`;
+}
+
+/**
+ * The key expression for a topic's shared CPU buffer channel,
+ * `<domain>/<name>/*\/*\/_buf_cpu`. On rmw_zenoh for Lyrical and Rolling, a
+ * publisher of a type with buffer fields sends there, and not on the base
+ * key, to every subscriber whose token ends with `backends:cpu:` (see
+ * {@link endpointToken}). Nothing is sent there on other distros.
+ */
+export function topicBufferCpuKeyExpr(domainId: number, name: string): string {
+  return `${topicSubscriptionKeyExpr(domainId, name)}/${BUFFER_CPU_CHUNK}`;
 }
 
 /** The key expression that covers every liveliness token of one ROS domain. */
@@ -505,8 +522,12 @@ export function nodeToken(node: NodeInfo): string {
 /**
  * The token an endpoint declares. QoS is written as rmw_zenoh writes it, each
  * field only where it differs from {@link DEFAULT_QOS}; deadline, lifespan and
- * liveliness are always the defaults. No backends chunk. Throws `RangeError`
- * on a field that would not parse back.
+ * liveliness are always the defaults. With `cpuBuffers`, the token ends with
+ * `backends:cpu:`, as a default ROS subscriber's does on rmw_zenoh for
+ * Lyrical and Rolling when its type has buffer fields: a publisher of such a
+ * type then sends it on `<key>/_buf_cpu`. Without it, that publisher counts
+ * the endpoint as an accelerated subscriber and sends on `<key>/_buf/<gid>`
+ * only. Throws `RangeError` on a field that would not parse back.
  */
 export function endpointToken(endpoint: {
   node: NodeInfo;
@@ -516,8 +537,9 @@ export function endpointToken(endpoint: {
   ddsType: string;
   hashSegment: string;
   qos: EndpointQos;
+  cpuBuffers?: boolean;
 }): string {
-  const { node, entityId, kind, name, ddsType, hashSegment, qos } = endpoint;
+  const { node, entityId, kind, name, ddsType, hashSegment, qos, cpuBuffers } = endpoint;
   if (!DIGITS.test(entityId))
     throw new RangeError(`entity id must be decimal: ${JSON.stringify(entityId)}`);
   checkFqn(name, 'name');
@@ -526,7 +548,8 @@ export function endpointToken(endpoint: {
   if (hashForm(hashSegment) === null)
     throw new RangeError(`not a type hash segment: ${JSON.stringify(hashSegment)}`);
   const prefix = nodePrefix(node, entityId, KIND_TO_WIRE[kind]);
-  return `${prefix}/${mangle(name)}/${ddsType}/${hashSegment}/${encodeQos(qos)}`;
+  const backends = cpuBuffers ? '/backends:cpu:' : '';
+  return `${prefix}/${mangle(name)}/${ddsType}/${hashSegment}/${encodeQos(qos)}${backends}`;
 }
 
 /**

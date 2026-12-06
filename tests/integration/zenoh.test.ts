@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, inject, it } from 'vitest';
 import { ZenohClient } from '../../src/ZenohClient';
 import { RobotTimeUnknownError } from '../../src/errors';
@@ -939,5 +940,107 @@ describe.runIf(RMW === 'rmw_zenoh_cpp')('ZenohClient publish against rmw_zenohd'
     } finally {
       await stopInBridge('zenoh_burst_counter.py');
     }
+  }, 60_000);
+});
+
+/**
+ * A message far larger than one batch crosses between the client and a ROS
+ * node, each way, byte for byte: the session layer splits what the client
+ * sends into fragments, and puts back together what rmw_zenoh splits on the
+ * robot. Run on every distro the CI matrix carries, since each ships its own
+ * zenoh version. The bytes follow a pattern, so a fragment lost, repeated or
+ * placed out of order shows as a wrong byte, not only a wrong length.
+ */
+describe.runIf(RMW === 'rmw_zenoh_cpp')('ZenohClient 2 MB message against rmw_zenohd', () => {
+  const SIZE = 2_000_000;
+  const TYPE = 'std_msgs/msg/UInt8MultiArray';
+  const pattern = (): Uint8Array => Uint8Array.from({ length: SIZE }, (_, i) => (i * 7 + 3) % 251);
+  const clients: ZenohClient[] = [];
+
+  async function connected(): Promise<ZenohClient> {
+    const client = new ZenohClient({ latencyProbeMs: 0 });
+    clients.push(client);
+    await client.connect(inject('zenohUrl')!);
+    await waitFor(
+      () => client.getDiscoveryState().topics.state === 'available',
+      10_000,
+      'the topic list',
+    );
+    return client;
+  }
+
+  async function runScript(name: string, lines: string[]): Promise<void> {
+    const b64 = Buffer.from(lines.join('\n')).toString('base64');
+    await execInBridge(`echo ${b64} | base64 -d > /tmp/${name}.py`);
+    await startInBridge(`exec python3 /tmp/${name}.py`);
+  }
+
+  afterEach(async () => {
+    for (const client of clients.splice(0)) await client.disconnect();
+    await stopInBridge('zenoh_big_');
+  });
+
+  it('receives 2 MB from a ROS node, every byte in place', async () => {
+    await runScript('zenoh_big_pub', [
+      'import array, rclpy',
+      'from rclpy.node import Node',
+      'from std_msgs.msg import UInt8MultiArray',
+      'rclpy.init()',
+      "n = Node('zenoh_big_pub')",
+      `p = n.create_publisher(UInt8MultiArray, '/zenoh_big_down', 10)`,
+      'm = UInt8MultiArray()',
+      `m.data = array.array('B', ((i * 7 + 3) % 251 for i in range(${SIZE})))`,
+      'n.create_timer(1.0, lambda: p.publish(m))',
+      'rclpy.spin(n)',
+    ]);
+    const client = await connected();
+    const received: RosMessage[] = [];
+    client.subscribe('/zenoh_big_down', (m) => received.push(m), { disableAdaptive: true });
+    await waitFor(() => received.length >= 1, 30_000, 'the 2 MB message from the robot');
+
+    const data = (received[0]!.data as { data: Uint8Array }).data;
+    expect(data).toBeInstanceOf(Uint8Array);
+    expect(data.length).toBe(SIZE);
+    const expected = pattern();
+    // Not toEqual, which walks 2 MB element by element (seconds). -1: every byte matches.
+    expect(
+      data.findIndex((b, i) => b !== expected[i]),
+      'index of the first wrong byte',
+    ).toBe(-1);
+  }, 60_000);
+
+  it('sends 2 MB that a ROS node receives, every byte in place', async () => {
+    // Writes "<length> <sha256>" of the first message atomically.
+    await runScript('zenoh_big_sub', [
+      'import hashlib, os, rclpy',
+      'from rclpy.node import Node',
+      'from std_msgs.msg import UInt8MultiArray',
+      'rclpy.init()',
+      "n = Node('zenoh_big_sub')",
+      'def on(m):',
+      '    b = bytes(m.data)',
+      "    open('/tmp/zenoh_big.tmp', 'w').write(f'{len(b)} {hashlib.sha256(b).hexdigest()}')",
+      "    os.replace('/tmp/zenoh_big.tmp', '/tmp/zenoh_big')",
+      `n.create_subscription(UInt8MultiArray, '/zenoh_big_up', on, 10)`,
+      'rclpy.spin(n)',
+    ]);
+    await execInBridge('rm -f /tmp/zenoh_big');
+    const client = await connected();
+    const bytes = pattern();
+    const message = { layout: { dim: [], data_offset: 0 }, data: bytes };
+    let seen = '';
+    // Resent until the node's subscription has matched and one arrived.
+    await waitFor(
+      async () => {
+        client.publish('/zenoh_big_up', TYPE, message);
+        seen = (await execInBridge('cat /tmp/zenoh_big 2>/dev/null || true')).trim();
+        return seen !== '';
+      },
+      30_000,
+      'the robot receiving the 2 MB message',
+      1_000,
+    );
+    const sha = createHash('sha256').update(bytes).digest('hex');
+    expect(seen).toBe(`${SIZE} ${sha}`);
   }, 60_000);
 });
