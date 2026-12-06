@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.1.21] - 2026-12-06
+
 ### Added
 
 - **`ProtocolClientOptions.reconnect: { maxAttempts?, maxDelayMs? }` sets the limits of the automatic reconnect.** `maxAttempts` is how many attempts follow a drop before the client gives up: `5` by default, `0` turns automatic reconnect off, `Infinity` never gives up. `maxDelayMs` caps the wait between attempts, which starts at 1 s and doubles: `16000` by default, from `1000` to `2147483647`, the longest delay a JavaScript timer honours. A value outside those ranges throws a `RangeError` when the client is built; through `ProtocolManager`, the `connect()` that builds it rejects. `maxReconnectAttempts` returns the value in force. New exported type: `ReconnectOptions`. Without the option nothing changes. Nothing to migrate.
