@@ -863,4 +863,81 @@ describe.runIf(RMW === 'rmw_zenoh_cpp')('ZenohClient publish against rmw_zenohd'
       await stopInBridge('ros2 topic pub -r 10 /clock');
     }
   }, 60_000);
+
+  // ADR 0018 and 0026 on Zenoh: the stop an app queues right before
+  // disconnect(), behind a burst, reaches the robot. Zenoh sends no fence:
+  // the router handles a link's messages and its CLOSE in arrival order, and
+  // waiting for a router reply before closing lost no fewer messages under
+  // load. Only the stop is asserted: on a loaded robot a burst can lose
+  // messages with or without a disconnect, so an exact count would go red on
+  // load, not on the close.
+  it('the robot receives the stop that ends a burst published right before disconnect()', async () => {
+    const N = 200;
+    // Writes "<warm-up seen> <burst messages counted> <stop seen>"
+    // atomically; warm-ups (data -1) are not counted in the burst.
+    const counterScript = [
+      'import os, rclpy',
+      'from rclpy.node import Node',
+      'from rclpy.qos import QoSProfile',
+      'from std_msgs.msg import Int32',
+      'rclpy.init()',
+      "n = Node('zenoh_burst_counter')",
+      's = {"count": 0, "stop": 0, "warm": 0}',
+      'def on(m):',
+      '    if m.data < 0: s["warm"] = 1',
+      '    else: s["count"] += 1',
+      `    if m.data == ${N - 1}: s["stop"] = 1`,
+      "    open('/tmp/zenoh_burst.tmp', 'w').write(f\"{s['warm']} {s['count']} {s['stop']}\")",
+      "    os.replace('/tmp/zenoh_burst.tmp', '/tmp/zenoh_burst')",
+      "n.create_subscription(Int32, '/zenoh_burst', on, QoSProfile(depth=1000))",
+      'rclpy.spin(n)',
+    ].join('\n');
+    const read = async (): Promise<{ warm: boolean; count: number; stop: boolean }> => {
+      const [warm, count, stop] = (
+        await execInBridge('cat /tmp/zenoh_burst 2>/dev/null || echo 0 0 0')
+      )
+        .trim()
+        .split(/\s+/)
+        .map(Number);
+      return { warm: warm === 1, count: count ?? 0, stop: stop === 1 };
+    };
+    try {
+      const b64 = Buffer.from(counterScript).toString('base64');
+      await execInBridge(
+        `rm -f /tmp/zenoh_burst && echo ${b64} | base64 -d > /tmp/zenoh_burst_counter.py`,
+      );
+      await startInBridge('exec python3 /tmp/zenoh_burst_counter.py');
+      const client = await connected();
+      // Warm up until the counter's subscription has matched.
+      await waitFor(
+        async () => {
+          client.publish('/zenoh_burst', 'std_msgs/msg/Int32', { data: -1 });
+          return (await read()).warm;
+        },
+        20_000,
+        'the counter receiving a warm-up message',
+        300,
+      );
+
+      for (let i = 0; i < N - 1; i++)
+        client.publish('/zenoh_burst', 'std_msgs/msg/Int32', { data: i });
+      client.publish(
+        '/zenoh_burst',
+        'std_msgs/msg/Int32',
+        { data: N - 1 },
+        { priority: 'control' },
+      );
+      await client.disconnect();
+
+      // A missing stop fails on the assertion, naming the count, not on a wait.
+      let seen = await read();
+      for (const deadline = Date.now() + 10_000; !seen.stop && Date.now() < deadline; ) {
+        await new Promise((r) => setTimeout(r, 200));
+        seen = await read();
+      }
+      expect(seen.stop, `stop not received; ${seen.count} of ${N} counted`).toBe(true);
+    } finally {
+      await stopInBridge('zenoh_burst_counter.py');
+    }
+  }, 60_000);
 });

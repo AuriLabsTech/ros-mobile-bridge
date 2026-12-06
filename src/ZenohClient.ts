@@ -548,8 +548,11 @@ export class ZenohClient implements IProtocolClient {
     this.reconnect.end();
 
     // ADR 0018 and 0030: the control outbox drains, then a Zenoh CLOSE, then
-    // the socket's close with 1000. The fence between the drain and the
-    // CLOSE (ADR 0026) is not built yet.
+    // the socket's close with 1000. No fence (ADR 0026, amendment 2026-12-06):
+    // as read in the router's source (zenoh 1.10.1, the unicast transport's
+    // read loop), it handles a link's messages and its CLOSE in arrival order,
+    // so nothing written before the CLOSE is cleared by it. The integration
+    // test on a stop published right before disconnect() pins the drain.
     this.controlOutbox.flush('all');
     const session = this.session;
     const ws = this.ws;
