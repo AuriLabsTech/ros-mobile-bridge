@@ -447,8 +447,18 @@ export interface CallServiceOptions {
    * `services_glob`). On Foxglove WebSocket, which has no wire-level
    * equivalent, the value governs the local timer directly.
    *
-   * When omitted, the library's default local timeout (30 s) applies and no
-   * wire field is sent.
+   * On Zenoh the value governs the local timer and also travels with the
+   * query as its timeout, because the router otherwise ends every query at
+   * its own `queries_default_timeout` (600 s in rmw_zenoh's router config,
+   * 10 s in a plain zenohd's) whatever the caller allowed. The router is
+   * given 1 s more than the value, so a call that runs out rejects with this
+   * library's timeout error. Only when the app's timers run more than a
+   * second late (a hidden browser tab) can the router's "Timeout" error
+   * arrive first, as a failure the robot reported.
+   *
+   * When omitted, the library's default timeout (30 s) applies. Foxglove
+   * WebSocket and rosbridge send no wire field for it; Zenoh sends the 30 s,
+   * plus the same 1 s, as the query's timeout.
    */
   timeoutMs?: number;
 }

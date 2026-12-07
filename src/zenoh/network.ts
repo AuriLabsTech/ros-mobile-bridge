@@ -76,6 +76,8 @@ const EXT_ERR = [0x1] as const; // SourceInfo; Shm (2, mandatory) is not
 const EXT_WIRE_EXPR = 0x0f; // U_SUBSCRIBER, U_QUERYABLE, U_TOKEN: mandatory ZBuf
 const EXT_QUERYABLE_INFO = 0x1;
 const EXT_REQUEST_TARGET = 0x4;
+const EXT_REQUEST_TIMEOUT = 0x6;
+const U64_MAX = 0xffffffffffffffffn;
 const EXT_QUERY_BODY = 0x3;
 const EXT_QUERY_ATTACHMENT = 0x5;
 
@@ -561,6 +563,14 @@ export function encodePut(key: string, payload: Uint8Array, attachment?: Uint8Ar
  * included; left out, the queryable's default (Auto) applies. `parameters`
  * is the selector's part after `?`, such as `_max=3;_anyke`. Both precede
  * the extensions (`zenoh-codec/src/zenoh/query.rs`).
+ *
+ * `timeoutMs` writes the REQUEST's Timeout extension (id 6, milliseconds),
+ * which the router uses in place of its `queries_default_timeout`: past it
+ * the router ends the query with a "Timeout" error and a final. Left out,
+ * the router's default applies (600 s in rmw_zenoh's router config, 10 s
+ * in a plain zenohd's). `Infinity`
+ * writes `u64::MAX`, as rmw_zenoh does for an action's `get_result`; a
+ * fraction rounds up, and a value past `u64::MAX` is capped there.
  */
 export function encodeQuery(
   rid: number,
@@ -571,6 +581,7 @@ export function encodeQuery(
     attachment?: Uint8Array;
     consolidation?: 'none';
     parameters?: string;
+    timeoutMs?: number;
   },
 ): Uint8Array {
   const params = opts.parameters ? TEXT_ENCODER.encode(opts.parameters) : null;
@@ -578,9 +589,19 @@ export function encodeQuery(
     .u8(NET.REQUEST | FLAG_N | FLAG_Z)
     .vle(rid);
   writeKey(w, key);
-  writeExtensions(w, [
+  const requestExts: Extension[] = [
     { id: EXT_REQUEST_TARGET, mandatory: true, enc: 'z64', value: QUERY_TARGET[opts.target] },
-  ]);
+  ];
+  // Upstream writes Target, then Budget, then Timeout.
+  if (opts.timeoutMs !== undefined) {
+    requestExts.push({
+      id: EXT_REQUEST_TIMEOUT,
+      mandatory: false,
+      enc: 'z64',
+      value: timeoutMillis(opts.timeoutMs),
+    });
+  }
+  writeExtensions(w, requestExts);
   const exts = queryExtensions(opts.payload, opts.attachment);
   const consolidate = opts.consolidation === 'none';
   w.u8(
@@ -594,6 +615,13 @@ export function encodeQuery(
   if (params) w.bytes(params);
   writeExtensions(w, exts);
   return w.finish();
+}
+
+/** A Timeout extension's value: whole milliseconds, rounded up, capped at `u64::MAX`. */
+function timeoutMillis(ms: number): bigint {
+  if (!(ms > 0)) throw new RangeError(`query timeout must be above zero: ${ms}`);
+  if (!Number.isFinite(ms) || ms >= 2 ** 64) return U64_MAX;
+  return BigInt(Math.ceil(ms));
 }
 
 /** A QUERY's QueryBody (payload, unprefixed) and Attachment extensions, where given. */

@@ -238,6 +238,29 @@ describe('PUT and QUERY, golden bytes Zenoh 1.x routers accept', () => {
     );
   });
 
+  it('writes the Timeout extension after QueryTarget (zenoh-codec network/request.rs)', () => {
+    // QueryTarget (Z64, M, id 4) = 2 with Z: b4; Timeout (Z64, id 6, not
+    // mandatory) = 26, then milliseconds as a VLE: 20000 is a0 9c 01.
+    expect(hex(encodeQuery(1, 'k', { target: 'all-complete', timeoutMs: 20_000 }))).toBe(
+      'bc0100' + '01' + k + 'b402' + '26' + 'a09c01' + '03',
+    );
+  });
+
+  it('writes an unbounded Timeout as u64::MAX, the 9-byte VLE', () => {
+    expect(hex(encodeQuery(1, 'k', { target: 'all', timeoutMs: Infinity }))).toBe(
+      'bc0100' + '01' + k + 'b401' + '26' + 'ff'.repeat(9) + '03',
+    );
+  });
+
+  it('rounds a fractional Timeout up, and caps one past u64 at u64::MAX', () => {
+    expect(hex(encodeQuery(1, 'k', { target: 'all', timeoutMs: 0.5 }))).toBe(
+      'bc0100' + '01' + k + 'b401' + '26' + '01' + '03',
+    );
+    expect(hex(encodeQuery(1, 'k', { target: 'all', timeoutMs: 1e30 }))).toBe(
+      'bc0100' + '01' + k + 'b401' + '26' + 'ff'.repeat(9) + '03',
+    );
+  });
+
   it('writes consolidation and parameters before the extensions (zenoh-codec query.rs)', () => {
     // QUERY (P 0x40, C 0x20): consolidation None = 1, then the parameters as a
     // length and UTF-8 bytes; then Attachment (Z).

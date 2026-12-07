@@ -273,6 +273,8 @@ export class ZenohSession {
       target: QueryTarget;
       consolidation?: 'none';
       parameters?: string;
+      /** The router's deadline for this query; see `encodeQuery`. */
+      timeoutMs?: number;
     },
     handlers: QueryHandlers,
   ): number {

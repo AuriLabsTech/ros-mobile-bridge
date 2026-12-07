@@ -29,7 +29,7 @@ import {
   type NodeInfo,
 } from '../src/rmwZenoh/keyexpr';
 import { ByteReader } from '../src/zenoh/codec';
-import { readExtensions } from '../src/zenoh/extensions';
+import { readExtensions, type Extension } from '../src/zenoh/extensions';
 import { readNetworkMessage, readPushBody } from '../src/zenoh/network';
 import { readTransportMessage } from '../src/zenoh/transport';
 import type { ProtocolClientOptions } from '../src/types';
@@ -114,6 +114,8 @@ interface SentRequest {
   rid: number;
   key: string;
   target: bigint | null;
+  /** The Timeout extension (id 6), milliseconds; null when absent. */
+  timeoutMs: bigint | null;
   payload: Uint8Array | null;
   attachment: Uint8Array | null;
 }
@@ -149,16 +151,21 @@ function sent(ws: MockWebSocket): {
   return { requests, tokens, puts };
 }
 
+/** The value of the Z64 extension `id`, or null when absent. */
+function z64Of(exts: readonly Extension[], id: number): bigint | null {
+  for (const e of exts) if (e.id === id && e.enc === 'z64') return e.value;
+  return null;
+}
+
 /** A REQUEST carrying a QUERY, as `encodeQuery` writes it. */
 function readRequest(r: ByteReader): SentRequest {
   const h = r.u8();
   const rid = r.vle32();
   r.vle32(); // scope
   const key = new TextDecoder().decode(r.take(r.vle32()));
-  let target: bigint | null = null;
-  if (h & 0x80) {
-    for (const e of readExtensions(r, [0x4])) if (e.enc === 'z64') target = e.value;
-  }
+  const exts = h & 0x80 ? readExtensions(r, [0x4, 0x6]) : [];
+  const target = z64Of(exts, 0x4);
+  const timeoutMs = z64Of(exts, 0x6);
   const bh = r.u8();
   if (bh & 0x20) r.vle32();
   if (bh & 0x40) r.bytes();
@@ -176,7 +183,7 @@ function readRequest(r: ByteReader): SentRequest {
       }
     }
   }
-  return { rid, key, target, payload, attachment };
+  return { rid, key, target, timeoutMs, payload, attachment };
 }
 
 class Router {
@@ -285,6 +292,19 @@ describe('callService: the query', () => {
     expect(hex(req.payload!)).toBe(hex(REQUEST_CODEC.encode({ a: 40n, b: 2n })));
     router.answer(req.rid, sum(42n));
     await expect(call).resolves.toEqual({ sum: 42n });
+  });
+
+  it("carries the call's deadline to the router, 1 s later: timeoutMs, else the 30 s default", async () => {
+    // The router ends a query at its own queries_default_timeout unless the
+    // REQUEST names one; a call allowed longer than that default must say so.
+    // The second more lets the local timer win when the app's timers run late.
+    const { c } = client();
+    const router = await connected(c, ADD_SERVER);
+    void c.callService('/add_two_ints', { a: 1n, b: 2n }, { timeoutMs: 700_000 }).catch(() => {});
+    void c.callService('/add_two_ints', { a: 3n, b: 4n }).catch(() => {});
+    const [long, plain] = sent(router.ws).requests;
+    expect(long!.timeoutMs).toBe(701_000n);
+    expect(plain!.timeoutMs).toBe(31_000n);
   });
 
   it('carries the rmw attachment: sequence numbers from 1, one GID per service client', async () => {

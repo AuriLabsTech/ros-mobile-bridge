@@ -214,6 +214,13 @@ interface ZenohServiceClient {
 /** A service call waiting for its answer, or for the graph before it is sent. */
 interface ZenohServiceCall {
   readonly service: string;
+  /**
+   * The call's whole deadline. The query carries it to the router, plus
+   * `ROUTER_DEADLINE_MARGIN_MS`, as its Timeout extension, so the router's
+   * `queries_default_timeout` does not end the call first. Not reduced by a
+   * wait for the graph: the local timer started before that wait.
+   */
+  readonly timeoutMs: number;
   resolve(response: Record<string, unknown>): void;
   reject(error: Error): void;
   /** When the query went out, for `onLatency`; `null` while it waits for the graph. */
@@ -236,6 +243,17 @@ interface ServiceTarget {
 
 /** The default local timeout of a call, as on the other clients. */
 const DEFAULT_CALL_TIMEOUT_MS = 30_000;
+
+/**
+ * How much later than a call's own deadline the router is told to end its
+ * query. The local timer should win: the router's "Timeout" error rejects
+ * with the robot's text and reports the whole deadline as a latency sample.
+ * Only the request's one-way trip separates the two timers otherwise, and an
+ * app's timers can run late (a hidden browser tab). A timer more than this
+ * late still loses; the `timeoutMs` TSDoc says so. Mirrors rosbridge's
+ * `SERVICE_CALL_BACKSTOP_MARGIN_MS`, the other way round.
+ */
+const ROUTER_DEADLINE_MARGIN_MS = 1_000;
 
 /**
  * How long a node's `~/get_type_description` may take. The nodes behind a
@@ -2196,8 +2214,10 @@ export class ZenohClient implements IProtocolClient {
     }
     return new Promise((resolve, reject) => {
       const callId = this.nextCallId++;
+      const deadlineMs = timeoutMs ?? DEFAULT_CALL_TIMEOUT_MS;
       const call: ZenohServiceCall = {
         service,
+        timeoutMs: deadlineMs,
         resolve: (response) => {
           call.settled = true;
           resolve(response);
@@ -2217,7 +2237,7 @@ export class ZenohClient implements IProtocolClient {
         // The pending call itself is rejected by the cleanup that runs this.
         closed: () => {},
       };
-      this.pendingServiceCalls.add(callId, call, timeoutMs ?? DEFAULT_CALL_TIMEOUT_MS, () => {
+      this.pendingServiceCalls.add(callId, call, deadlineMs, () => {
         if (call.rid !== null) this.session?.forgetQuery(call.rid);
         this.graphWaiters.delete(waiter);
         call.reject(
@@ -2401,6 +2421,7 @@ export class ZenohClient implements IProtocolClient {
       {
         target: 'all-complete',
         payload,
+        timeoutMs: call.timeoutMs + ROUTER_DEADLINE_MARGIN_MS,
         attachment: encodeAttachment({
           sequence: client.sequence,
           sourceTimeNs: BigInt(Date.now()) * 1_000_000n,
