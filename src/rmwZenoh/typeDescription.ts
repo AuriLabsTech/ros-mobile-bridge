@@ -19,6 +19,7 @@
  * `type_sources`: a type generated from an `.idl` file has no `.msg` text.
  */
 
+import { actionPartOf } from '../schemaName';
 import { SchemaSources } from '../schemaSources';
 
 /** One field's type, as `type_description_interfaces/msg/FieldType` carries it. */
@@ -72,14 +73,16 @@ const PLACEHOLDER = 'structure_needs_at_least_one_member';
 /**
  * The definitions `description` gives, read as a supplied schema text is,
  * in a `SchemaSources` of their own whose entries say `source: 'robot'`.
- * For a message, `local(<its name>)`; for a service, `local(<its name>_Request)`
- * and `_Response`.
+ * For a message or an action's `_FeedbackMessage`, `local(<its name>)`; for
+ * a service or an action's `_SendGoal` or `_GetResult`,
+ * `local(<its name>_Request)` and `_Response`.
  *
  * @param hash the type hash the type was asked by: the texts' own hash must
  * be it.
- * @returns the definitions, or why they cannot be used: a field type a
- * `.msg` file cannot write (`long double`, a fixed or wide `char`), a
- * reached action part, or a hash that is not `hash`.
+ * @returns the definitions, or why they cannot be used: a type no topic or
+ * service carries (an action as a whole), a field type a `.msg` file cannot
+ * write (`long double`, a fixed or wide `char`), or a hash that is not
+ * `hash`.
  */
 export function describedDefinitions(
   description: TypeDescription,
@@ -94,7 +97,7 @@ export function describedDefinitions(
   } catch (err) {
     return { unreadable: err instanceof Error ? err.message : String(err) };
   }
-  const own = root.type_name.includes('/srv/')
+  const own = read.service
     ? sources.local(`${root.type_name}_Request`)?.serviceTypeHash?.()
     : sources.local(root.type_name)?.typeHash?.();
   if (own !== hash) {
@@ -302,32 +305,63 @@ export class RobotDefinitions {
 }
 
 /**
- * The texts of `description` as `schemaTexts` holds them: the type's own
- * file (a service's two sides joined by `---`) and every message it reaches.
+ * The texts of `description` as a robot's `SchemaSources` holds them: the
+ * type's own text (a service's two sides joined by `---`) and every message
+ * it reaches, each under its own name. The type may be a message, a
+ * service, or one an action derives that a topic or service carries: its
+ * `_SendGoal` and `_GetResult` services and its `_FeedbackMessage`. An
+ * action's message parts it reaches (`_Goal`, `_Result`, `_Feedback`) are
+ * held as messages are. `service` says which way the root was read.
  */
 function textsOf(
   description: TypeDescription,
-): { texts: Record<string, string> } | { unreadable: string } {
+): { texts: Record<string, string>; service: boolean } | { unreadable: string } {
   const root = description.type_description;
-  const kind = root.type_name.split('/')[1];
-  if (kind !== 'msg' && kind !== 'srv') {
-    return { unreadable: `${root.type_name} is not a message or a service type` };
+  const shape = shapeOf(root.type_name);
+  if (shape === null) {
+    return {
+      unreadable:
+        `${root.type_name} is not a message, a service, or a type of an action ` +
+        'that a topic or service carries',
+    };
   }
+  const service = shape === 'service';
   const texts: Record<string, string> = {};
   for (const type of description.referenced_type_descriptions) {
-    const typeKind = type.type_name.split('/')[1];
-    if (typeKind === 'srv') continue; // the root service's own parts
-    if (typeKind !== 'msg') {
-      return { unreadable: `${root.type_name} reaches ${type.type_name}, an action part` };
+    // The root service's own request, response and event.
+    if (service && type.type_name.startsWith(`${root.type_name}_`)) continue;
+    if (!isMessage(type.type_name)) {
+      return { unreadable: `${root.type_name} reaches ${type.type_name}, which is not a message` };
     }
     const body = bodyOf(type);
     if (typeof body !== 'string') return body;
     texts[type.type_name] = body;
   }
-  const own = kind === 'msg' ? bodyOf(root) : serviceText(description);
+  const own = service ? serviceText(description) : bodyOf(root);
   if (typeof own !== 'string') return own;
   texts[root.type_name] = own;
-  return { texts };
+  return { texts, service };
+}
+
+/**
+ * How a described root type is read: one body, two sides, or not at all.
+ * Of an action's types, only those a topic or service carries are asked.
+ */
+function shapeOf(typeName: string): 'message' | 'service' | null {
+  const kind = typeName.split('/')[1];
+  if (kind === 'msg') return 'message';
+  if (kind === 'srv') return 'service';
+  const part = actionPartOf(typeName);
+  if (part === 'FeedbackMessage') return 'message';
+  return part === 'SendGoal' || part === 'GetResult' ? 'service' : null;
+}
+
+/** A message, or an action's message part: a type a field may hold. */
+function isMessage(typeName: string): boolean {
+  const part = actionPartOf(typeName);
+  return (
+    typeName.split('/')[1] === 'msg' || part === 'Goal' || part === 'Result' || part === 'Feedback'
+  );
 }
 
 /** A described service's `.srv` text: its request and response sides. */

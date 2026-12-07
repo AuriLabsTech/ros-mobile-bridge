@@ -99,6 +99,7 @@ import { refuseRobotNow } from './robotTime';
 import { safeLogger } from './safeLogger';
 import { SchemaSources, type LocalDefinitions } from './schemaSources';
 import { toSchemaDefinition } from './schemaDefinition';
+import { serviceOfSide } from './schemaName';
 import { schemaToTemplate } from './schemaToTemplate';
 import { EMPTY_REQUEST_CDR, isEmptyRequest } from './serviceRequest';
 import { buildEffectivePresets } from './SubscriptionBandwidth';
@@ -269,13 +270,6 @@ const ROBOT_DESCRIPTION_TIMEOUT_MS = 5_000;
  * Foxglove's lookup waits for the bridge's first service list.
  */
 const SCHEMA_GRAPH_WAIT_MS = 2_000;
-
-/**
- * A service side, `pkg/srv/Name_Request`, and the service it belongs to. Not
- * an action's hidden services: a node's description of an action type is
- * not read yet (`typeDescription.ts`), so asking would only wait.
- */
-const SERVICE_SIDE_NAME = /^([^/]+\/srv\/.+)_(?:Request|Response)$/;
 
 /** A service side named in two parts, `pkg/Name_Request`. */
 const TWO_PART_SERVICE_SIDE = /^[^/]+\/[^/]+_(?:Request|Response)$/;
@@ -2721,7 +2715,7 @@ export class ZenohClient implements IProtocolClient {
             ? schemaName.replace('/', '/srv/')
             : threePartMessageType(schemaName)));
     if (!name) return null;
-    const owner = SERVICE_SIDE_NAME.exec(name)?.[1] ?? name;
+    const owner = serviceOfSide(name) ?? name;
     const ddsType = ddsTypeName(owner, 'msg');
     return ddsType ? { name, owner, ddsType } : null;
   }

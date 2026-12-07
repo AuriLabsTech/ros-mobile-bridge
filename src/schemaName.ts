@@ -53,6 +53,43 @@ export function matchesSchema(a: string, b: string): boolean {
   return stripInterfaceKind(a) === stripInterfaceKind(b);
 }
 
+/** A type an action derives, by its suffix. */
+export type ActionPart =
+  | 'Goal'
+  | 'Result'
+  | 'Feedback'
+  | 'FeedbackMessage'
+  | 'SendGoal'
+  | 'GetResult';
+
+const ACTION_PART = /^[^/]+\/action\/.+_(Goal|Result|Feedback|FeedbackMessage|SendGoal|GetResult)$/;
+
+/**
+ * Which type an action derives a 3-part `pkg/action/...` name is:
+ * `my_robot/action/Nav_SendGoal` gives `'SendGoal'`. `null` for any other
+ * name, the action itself included. Its message parts are `Goal`, `Result`
+ * and `Feedback`; a topic carries `FeedbackMessage`; `SendGoal` and
+ * `GetResult` are the hidden services. Internal; not re-exported.
+ */
+export function actionPartOf(name: string): ActionPart | null {
+  return (ACTION_PART.exec(name)?.[1] as ActionPart | undefined) ?? null;
+}
+
+// A 3-part service side: a service's, or one of an action's two hidden
+// services a client calls directly (`_SendGoal`, `_GetResult`).
+const SERVICE_SIDE =
+  /^([^/]+\/(?:srv\/.+|action\/.+_(?:SendGoal|GetResult)))_(?:Request|Response)$/;
+
+/**
+ * The 3-part service a 3-part service side belongs to:
+ * `pkg/srv/Name_Request` gives `pkg/srv/Name`, and an action's
+ * `pkg/action/Name_SendGoal_Response` gives `pkg/action/Name_SendGoal`.
+ * `null` for any other name. Internal; not re-exported.
+ */
+export function serviceOfSide(name: string): string | null {
+  return SERVICE_SIDE.exec(name)?.[1] ?? null;
+}
+
 /**
  * Type-name equality for the schema getters, which look one name up across
  * topic, service and action types. A name missing its interface kind matches

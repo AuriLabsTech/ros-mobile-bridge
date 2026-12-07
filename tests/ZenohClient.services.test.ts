@@ -10,6 +10,8 @@
  * client declares one `SC` token per service it calls.
  */
 
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { parse as parseRosMsgDef } from '@foxglove/rosmsg';
 import { ZenohClient } from '../src/ZenohClient';
@@ -1034,6 +1036,152 @@ describe("the robot's own description", () => {
     expect(got).toEqual([{ name: 'a', bay: 4 }]);
   });
 
+  describe("an action the client holds no text for: its server node's description", () => {
+    /**
+     * A Jazzy node's own replies (`fixtures/rmw-zenoh/jazzy-action-type-descriptions.json`)
+     * for `tf2_msgs/action/LookupTransform`, renamed `my_robot/action/Lookup`: the
+     * bundle holds tf2_msgs, so the client would never ask for it. The hash is
+     * the renamed text's own; `typeDescription.test.ts` checks the real replies
+     * against the hashes ROS computed.
+     */
+    const REPLIES: Record<string, { description: unknown }> = JSON.parse(
+      readFileSync(
+        fileURLToPath(
+          new globalThis.URL(
+            './fixtures/rmw-zenoh/jazzy-action-type-descriptions.json',
+            import.meta.url,
+          ),
+        ),
+        'utf8',
+      ).replace(/tf2_msgs\/action\/LookupTransform/g, 'my_robot/action/Lookup'),
+      (k, v: unknown) =>
+        (k === 'capacity' || k === 'string_capacity') && typeof v === 'number' ? BigInt(v) : v,
+    );
+    const SEND_GOAL = 'my_robot/action/Lookup_SendGoal';
+    const SEND_GOAL_DDS = 'my_robot::action::dds_::Lookup_SendGoal_';
+    /** The same action as a text, to compute the hash and read the wire with. */
+    const sides = new SchemaSources({
+      'my_robot/action/Lookup':
+        'string target_frame\nstring source_frame\nbuiltin_interfaces/Time source_time\n' +
+        'builtin_interfaces/Duration timeout\nbuiltin_interfaces/Time target_time\n' +
+        'string fixed_frame\nbool advanced\n---\nbool ok\n---\n',
+    });
+    const SEND_GOAL_HASH = sides.local(`${SEND_GOAL}_Request`, 'current')!.serviceTypeHash!()!;
+    const SERVICE = '/lookup/_action/send_goal';
+    const SEND_GOAL_KEY = `${DOMAIN}/lookup/_action/send_goal/${SEND_GOAL_DDS}/${SEND_GOAL_HASH}`;
+    const SERVER = endpoint('service-server', SERVICE, SEND_GOAL_DDS, SEND_GOAL_HASH);
+    const reply = (name: string) =>
+      TD_RESPONSE.encode({
+        successful: true,
+        failure_reason: '',
+        type_description: REPLIES[name]!.description,
+        type_sources: [],
+        extra_information: [],
+      });
+    const GOAL = {
+      target_frame: 'map',
+      source_frame: 'base_link',
+      source_time: { sec: 0, nanosec: 0 },
+      timeout: { sec: 1, nanosec: 0 },
+      target_time: { sec: 0, nanosec: 0 },
+      fixed_frame: '',
+      advanced: false,
+    };
+    const UUID = Array.from({ length: 16 }, (_, i) => i);
+
+    it('sends a goal encoded from the description', async () => {
+      const { c } = client({ schemaTexts: {} });
+      const router = await connected(c, SERVER, TD_SERVER);
+      const call = c.callService(SERVICE, { goal_id: { uuid: UUID }, goal: GOAL });
+      const [ask] = requestsTo(router, TD_KEY);
+      expect(TD_REQUEST.decode(ask!.payload!)).toMatchObject({
+        message: { type_name: SEND_GOAL, type_hash: SEND_GOAL_HASH },
+      });
+      router.answer(ask!.rid, reply(SEND_GOAL));
+      await settle();
+      const [req] = requestsTo(router, SEND_GOAL_KEY);
+      expect(req).toBeDefined();
+      const request = cdrPayloadCodec(sides.local(`${SEND_GOAL}_Request`, 'current')!.defs);
+      expect(request.decode(req!.payload!)).toMatchObject({
+        message: {
+          goal_id: { uuid: Uint8Array.from(UUID) },
+          goal: { target_frame: 'map', source_frame: 'base_link', timeout: { sec: 1 } },
+        },
+      });
+      const response = cdrPayloadCodec(sides.local(`${SEND_GOAL}_Response`, 'current')!.defs);
+      router.answer(req!.rid, response.encode({ accepted: true, stamp: { sec: 7, nanosec: 0 } }));
+      await expect(call).resolves.toEqual({ accepted: true, stamp: { sec: 7, nanosec: 0 } });
+    });
+
+    it("on Humble, sends a goal encoded from the app's .action text", async () => {
+      const { c } = client({
+        schemaTexts: {
+          'my_robot/action/Lookup':
+            'string target_frame\nstring source_frame\nbuiltin_interfaces/Time source_time\n' +
+            'builtin_interfaces/Duration timeout\nbuiltin_interfaces/Time target_time\n' +
+            'string fixed_frame\nbool advanced\n---\nbool ok\n---\n',
+        },
+      });
+      const humble = endpoint('service-server', SERVICE, SEND_GOAL_DDS, TYPE_HASH_NOT_SUPPORTED);
+      const router = await connected(c, humble);
+      void c.callService(SERVICE, { goal_id: { uuid: UUID }, goal: GOAL }).catch(() => {});
+      const req = lastRequest(router);
+      expect(req.key).toBe(
+        `${DOMAIN}/lookup/_action/send_goal/${SEND_GOAL_DDS}/${TYPE_HASH_NOT_SUPPORTED}`,
+      );
+      const request = cdrPayloadCodec(sides.local(`${SEND_GOAL}_Request`, 'humble')!.defs);
+      expect(request.decode(req.payload!)).toMatchObject({
+        message: { goal_id: { uuid: Uint8Array.from(UUID) }, goal: { target_frame: 'map' } },
+      });
+    });
+
+    it("decodes the feedback topic from the server node's description", async () => {
+      const FEEDBACK = 'my_robot/action/Lookup_FeedbackMessage';
+      const FEEDBACK_DDS = 'my_robot::action::dds_::Lookup_FeedbackMessage_';
+      const feedbackText = sides.local(FEEDBACK, 'current')!;
+      const FEEDBACK_HASH = feedbackText.typeHash!()!;
+      const { c } = client({ schemaTexts: {} });
+      const router = await connected(
+        c,
+        TD_SERVER,
+        endpoint('publisher', '/lookup/_action/feedback', FEEDBACK_DDS, FEEDBACK_HASH),
+      );
+      const got: unknown[] = [];
+      c.subscribe('/lookup/_action/feedback', (m) => got.push(m.data));
+      const [ask] = requestsTo(router, TD_KEY);
+      expect(TD_REQUEST.decode(ask!.payload!)).toMatchObject({
+        message: { type_name: FEEDBACK, type_hash: FEEDBACK_HASH },
+      });
+      router.answer(ask!.rid, reply(FEEDBACK));
+      await settle();
+      expect(c.getSubscriptionState('/lookup/_action/feedback')).toBe('active');
+      const codec = cdrPayloadCodec(feedbackText.defs);
+      router.put(
+        `${DOMAIN}/lookup/_action/feedback/${FEEDBACK_DDS}/${FEEDBACK_HASH}`,
+        codec.encode({ goal_id: { uuid: UUID }, feedback: {} }),
+      );
+      expect(got).toEqual([{ goal_id: { uuid: Uint8Array.from(UUID) }, feedback: {} }]);
+    });
+
+    it('gives the template of a send_goal side once the server node described it', async () => {
+      const { c } = client({ schemaTexts: {} });
+      const router = await connected(c, SERVER, TD_SERVER);
+      const pending = c.getSchemaDefinition(`${SEND_GOAL}_Request`);
+      await settle();
+      const [ask] = requestsTo(router, TD_KEY);
+      expect(ask).toBeDefined();
+      expect(TD_REQUEST.decode(ask!.payload!)).toMatchObject({
+        message: { type_name: SEND_GOAL, type_hash: SEND_GOAL_HASH },
+      });
+      router.answer(ask!.rid, reply(SEND_GOAL));
+      const def = await pending;
+      expect(def?.root).toBe(`${SEND_GOAL}_Request`);
+      expect(c.getSchemaTemplate(`${SEND_GOAL}_Request`)).toMatchObject({
+        goal: { target_frame: '', advanced: false },
+      });
+    });
+  });
+
   describe('publishing', () => {
     const DOCK = 'my_robot/msg/Dock';
     const DOCK_DDS = 'my_robot::msg::dds_::Dock_';
@@ -1409,21 +1557,6 @@ describe("the robot's own description", () => {
       expect(asks).toHaveLength(1);
       router.answer(asks[0]!.rid, ADD_DESCRIPTION);
       expect((await pending)?.root).toBe('example_interfaces/srv/AddTwoInts_Request');
-    });
-
-    it("asks no node for an action's hidden service: no node describes an action type", async () => {
-      const SEND_DDS = 'my_robot::action::dds_::Nav_SendGoal_';
-      const { c } = client({ schemaTexts: {} });
-      const router = await connected(
-        c,
-        TD_SERVER,
-        endpoint('service-server', '/nav/_action/send_goal', SEND_DDS, OTHER_HASH),
-      );
-      const pending = c.getSchemaDefinition('my_robot/action/Nav_SendGoal_Request');
-      await settle();
-      expect(requestsTo(router, TD_KEY)).toHaveLength(0);
-      await vi.advanceTimersByTimeAsync(5_000);
-      await expect(pending).resolves.toBeNull();
     });
 
     it('answers from what it holds when not connected', async () => {

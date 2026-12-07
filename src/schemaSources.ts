@@ -25,7 +25,7 @@ import type { MessageDefinition } from '@foxglove/message-definition';
 import { parse as parseRosMsgDef } from '@foxglove/rosmsg';
 import { getBundledServiceSchema } from './builtinSchemas';
 import { type ReachedText, serviceTypeHash, typeHash } from './rmwZenoh/typeHash';
-import { stripInterfaceKind } from './schemaName';
+import { actionPartOf, stripInterfaceKind } from './schemaName';
 import { HUMBLE_VARIANTS, STANDARD_DEFINITIONS } from './standardDefinitions';
 
 /**
@@ -121,8 +121,10 @@ const DIVIDER = /^\s*---\s*$/;
  * The types a topic can carry, which a type hash names: messages, and an
  * action's message parts. A service side is hashed with its service, not
  * on its own. The client checks an action part's hash like a message's,
- * by the same rules; no action part's hash has yet been compared with one
- * a robot put in a key (unverified).
+ * by the same rules. The hash of `tf2_msgs/action/LookupTransform_FeedbackMessage`
+ * read from a Jazzy node's description is the one ROS computed
+ * (`typeDescription.test.ts`); its `_SendGoal` and `_GetResult` are checked
+ * there through their service hash ({@link serviceHashOnce}).
  */
 const HASHED = /^[^/]+\/(msg\/.+|action\/.+_(Goal|Result|Feedback|FeedbackMessage))$/;
 const MISSING_TYPE = /^Expected 1 top level type definition for '([^']+)' but found 0$/;
@@ -185,7 +187,10 @@ export class SchemaSources {
     source: 'supplied' | 'robot' = 'supplied',
   ) {
     if (!schemaTexts) return;
-    const units = Object.entries(schemaTexts).flatMap(([key, text]) => unitsOf(key, text));
+    const actionParts = source === 'robot';
+    const units = Object.entries(schemaTexts).flatMap(([key, text]) =>
+      unitsOf(key, text, true, actionParts),
+    );
     this.suppliedBlocks = blocksOf(units);
     for (const unit of units) {
       this.supplied.set(unit.name, parseUnit(unit, this.suppliedBlocks, source));
@@ -330,8 +335,14 @@ export class SchemaSources {
  * The types one supplied file defines, each with its body text. Line endings
  * are made `\n` first: a file saved on Windows ends its lines with `\r\n`,
  * and every line rule below reads `\n` only.
+ *
+ * With `actionParts`, an `action` key may also name one type an action
+ * derives, as a robot describes it apart from its action: a message part
+ * (`_Goal`, `_Result`, `_Feedback`, `_FeedbackMessage`) with one body, or a
+ * hidden service (`_SendGoal`, `_GetResult`) with two. Only a robot's
+ * description is read so: an app supplies the whole `.action` file.
  */
-function unitsOf(key: string, raw: string, check = true): Unit[] {
+function unitsOf(key: string, raw: string, check = true, actionParts = false): Unit[] {
   const kind = KEY.exec(key)?.[1] as Kind | undefined;
   if (!kind) {
     throw new TypeError(
@@ -341,9 +352,9 @@ function unitsOf(key: string, raw: string, check = true): Unit[] {
   }
   const text = raw.replace(/\r\n/g, '\n');
   if (check) checkLines(key, text);
-  const parts = splitOnDividers(text);
   const pkg = key.split('/')[0]!;
-  if (kind === 'msg') {
+  const shape = shapeOfKey(key, kind, actionParts);
+  if (shape === 'message') {
     const divider = text.split('\n').findIndex((line) => DIVIDER.test(line));
     if (divider >= 0) {
       throw new TypeError(
@@ -353,7 +364,8 @@ function unitsOf(key: string, raw: string, check = true): Unit[] {
     }
     return [{ name: key, kind, key, pkg, body: text }];
   }
-  if (kind === 'srv') {
+  const parts = splitOnDividers(text);
+  if (shape === 'service') {
     if (parts.length !== 2) {
       throw new TypeError(`schemaTexts: "${key}" is a service; its text needs one "---" line.`);
     }
@@ -363,6 +375,24 @@ function unitsOf(key: string, raw: string, check = true): Unit[] {
       { name: `${key}_Response`, kind, key, pkg, body: parts[1]!, service },
     ];
   }
+  return actionUnits(key, pkg, parts);
+}
+
+/** How the text under `key` is read: one body, two sides, or a whole action's three. */
+function shapeOfKey(
+  key: string,
+  kind: Kind,
+  actionParts: boolean,
+): 'message' | 'service' | 'action' {
+  if (kind !== 'action') return kind === 'msg' ? 'message' : 'service';
+  const part = actionParts ? actionPartOf(key) : null;
+  if (part === null) return 'action';
+  return part === 'SendGoal' || part === 'GetResult' ? 'service' : 'message';
+}
+
+/** The eight types a whole `.action` file defines. */
+function actionUnits(key: string, pkg: string, parts: readonly string[]): Unit[] {
+  const kind = 'action';
   if (parts.length !== 3) {
     throw new TypeError(`schemaTexts: "${key}" is an action; its text needs two "---" lines.`);
   }

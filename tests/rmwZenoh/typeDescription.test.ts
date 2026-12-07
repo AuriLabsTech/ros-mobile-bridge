@@ -114,10 +114,10 @@ describe('describedDefinitions', () => {
     });
   });
 
-  it('refuses a type that reaches an action part', () => {
+  it('refuses an action as a whole: no topic or service carries it', () => {
     const description: TypeDescription = {
       type_description: {
-        type_name: 'my_pkg/msg/Plan',
+        type_name: 'my_pkg/action/Nav',
         fields: [field('goal', 1, 'my_pkg/action/Nav_Goal')],
       },
       referenced_type_descriptions: [
@@ -125,7 +125,7 @@ describe('describedDefinitions', () => {
       ],
     };
     const found = describedDefinitions(description, `RIHS01_${'0'.repeat(64)}`);
-    expect(found).toEqual({ unreadable: expect.stringContaining('my_pkg/action/Nav_Goal') });
+    expect(found).toEqual({ unreadable: expect.stringContaining('my_pkg/action/Nav is') });
   });
 
   it('accepts the 64-bit capacities a CDR reader returns as bigint', () => {
@@ -134,6 +134,88 @@ describe('describedDefinitions', () => {
       (k === 'capacity' || k === 'string_capacity') && typeof v === 'number' ? BigInt(v) : v,
     ) as TypeDescription;
     expect(describedDefinitions(asBigint, hash)).toHaveProperty('sources');
+  });
+});
+
+/**
+ * `jazzy-action-type-descriptions.json` holds a Jazzy node's own replies
+ * for the three hidden types of a `tf2_msgs/action/LookupTransform` server
+ * (2026-12-07, `rmw_zenoh_cpp`, the hashes from the installed `.json`): a
+ * client asks for these, never for the action as a whole.
+ */
+const ACTION_REPLIES: Record<string, { hash: string; description: TypeDescription }> = JSON.parse(
+  readFileSync(
+    fileURLToPath(
+      new URL('../fixtures/rmw-zenoh/jazzy-action-type-descriptions.json', import.meta.url),
+    ),
+    'utf8',
+  ),
+);
+const LOOKUP = 'tf2_msgs/action/LookupTransform';
+/** The same action as a supplied text, to compare against. */
+const LOOKUP_SUPPLIED = new SchemaSources({
+  [LOOKUP]:
+    'string target_frame\nstring source_frame\nbuiltin_interfaces/Time source_time\n' +
+    'builtin_interfaces/Duration timeout\nbuiltin_interfaces/Time target_time\n' +
+    'string fixed_frame\nbool advanced\n---\n' +
+    'geometry_msgs/TransformStamped transform\ntf2_msgs/TF2Error error\n---\n',
+  'tf2_msgs/msg/TF2Error': 'uint8 error\nstring error_string',
+});
+
+describe('describedDefinitions: an action server node', () => {
+  const read = (name: string): SchemaSources => {
+    const { hash, description } = ACTION_REPLIES[name]!;
+    const found = describedDefinitions(description, hash);
+    if (!('sources' in found)) throw new Error(`${name}: ${found.unreadable}`);
+    return found.sources;
+  };
+
+  it.each([`${LOOKUP}_SendGoal`, `${LOOKUP}_GetResult`])(
+    'reads %s as a service, both sides decoding as the supplied action text does',
+    (service) => {
+      const sources = read(service);
+      for (const side of [`${service}_Request`, `${service}_Response`]) {
+        const found = sources.local(side, 'current');
+        expect(found?.source, side).toBe('robot');
+        expect(fieldsOnly(found!.defs), side).toEqual(
+          fieldsOnly(LOOKUP_SUPPLIED.local(side, 'current')!.defs),
+        );
+      }
+    },
+  );
+
+  it('reads the feedback message, decoding as the supplied action text does', () => {
+    const name = `${LOOKUP}_FeedbackMessage`;
+    const found = read(name).local(name, 'current');
+    expect(found?.source).toBe('robot');
+    expect(fieldsOnly(found!.defs)).toEqual(
+      fieldsOnly(LOOKUP_SUPPLIED.local(name, 'current')!.defs),
+    );
+  });
+
+  it('refuses a type that reaches a type no field can hold, naming it', () => {
+    const description: TypeDescription = {
+      type_description: {
+        type_name: 'my_pkg/msg/Plan',
+        fields: [field('send', 1, 'my_pkg/action/Nav_SendGoal_Request')],
+      },
+      referenced_type_descriptions: [
+        { type_name: 'my_pkg/action/Nav_SendGoal_Request', fields: [field('x', 11)] },
+      ],
+    };
+    const found = describedDefinitions(description, `RIHS01_${'0'.repeat(64)}`);
+    expect(found).toEqual({
+      unreadable:
+        'my_pkg/msg/Plan reaches my_pkg/action/Nav_SendGoal_Request, which is not a message',
+    });
+  });
+
+  it("refuses an action part whose hash is not the robot's", () => {
+    const { description } = ACTION_REPLIES[`${LOOKUP}_SendGoal`]!;
+    const wrong = `RIHS01_${'0'.repeat(64)}`;
+    expect(describedDefinitions(description, wrong)).toEqual({
+      unreadable: expect.stringContaining(wrong),
+    });
   });
 });
 
