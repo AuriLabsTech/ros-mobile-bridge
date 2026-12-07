@@ -62,6 +62,10 @@ running after a run for debugging; tear it down with
 `docker compose -p rmb-integration-<distro>-<rmw> -f tests/integration/docker/compose.yaml down -v`,
 where `<rmw>` is the middleware name with dashes (`rmw-fastrtps-cpp`).
 
+The images start the robot from their entrypoint. To read a file from one
+without starting it, override the entrypoint:
+`docker run --rm --network none --entrypoint bash rmb-integration-bridge:jazzy -c 'cat /opt/ros/jazzy/share/...'`.
+
 ### Zenoh session recordings
 
 `tests/fixtures/zenoh/*.json` hold every batch a session received from the
