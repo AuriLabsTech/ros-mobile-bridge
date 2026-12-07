@@ -946,11 +946,31 @@ describe.runIf(RMW === 'rmw_zenoh_cpp')('ZenohClient publish against rmw_zenohd'
   }, 60_000);
 });
 
-/** Writes `lines` as `/tmp/<name>.py` in the robot container and starts it there. */
-async function runScript(name: string, lines: string[]): Promise<void> {
+/**
+ * Writes `lines` as `/tmp/<name>.py` in the robot container and starts it
+ * there, its stderr in `/tmp/<name>.log`. Returns `waitFor` for the script's
+ * effects: on a timeout its message ends with the last lines of that log.
+ * The script runs detached, so without them an error that ends it (an
+ * `ImportError`) reads as a wait timing out.
+ */
+async function runScript(name: string, lines: string[]): Promise<typeof waitFor> {
   const b64 = Buffer.from(lines.join('\n')).toString('base64');
-  await execInBridge(`echo ${b64} | base64 -d > /tmp/${name}.py`);
-  await startInBridge(`exec python3 /tmp/${name}.py`);
+  const log = `/tmp/${name}.log`;
+  // The old log goes first: a script that never starts must not show the
+  // last run's error (the container outlives runs under RMB_INTEGRATION_KEEP).
+  await execInBridge(`rm -f ${log} && echo ${b64} | base64 -d > /tmp/${name}.py`);
+  await startInBridge(`exec python3 /tmp/${name}.py 2> ${log}`);
+  return async (...args) => {
+    try {
+      await waitFor(...args);
+    } catch (err) {
+      const tail = await execInBridge(`tail -n 20 ${log} 2>&1`).catch(
+        (e: unknown) => `(could not read it: ${e instanceof Error ? e.message : String(e)})`,
+      );
+      const message = err instanceof Error ? err.message : String(err);
+      throw new Error(`${message}\n${log} ends with:\n${tail.trimEnd() || '(empty)'}`);
+    }
+  };
 }
 
 /**
@@ -985,7 +1005,7 @@ describe.runIf(RMW === 'rmw_zenoh_cpp')('ZenohClient 2 MB message against rmw_ze
   });
 
   it('receives 2 MB from a ROS node, every byte in place', async () => {
-    await runScript('zenoh_big_pub', [
+    const waitForNode = await runScript('zenoh_big_pub', [
       'import array, rclpy',
       'from rclpy.node import Node',
       'from std_msgs.msg import UInt8MultiArray',
@@ -1000,7 +1020,7 @@ describe.runIf(RMW === 'rmw_zenoh_cpp')('ZenohClient 2 MB message against rmw_ze
     const client = await connected();
     const received: RosMessage[] = [];
     client.subscribe('/zenoh_big_down', (m) => received.push(m), { disableAdaptive: true });
-    await waitFor(() => received.length >= 1, 30_000, 'the 2 MB message from the robot');
+    await waitForNode(() => received.length >= 1, 30_000, 'the 2 MB message from the robot');
 
     const data = (received[0]!.data as { data: Uint8Array }).data;
     expect(data).toBeInstanceOf(Uint8Array);
@@ -1015,7 +1035,7 @@ describe.runIf(RMW === 'rmw_zenoh_cpp')('ZenohClient 2 MB message against rmw_ze
 
   it('sends 2 MB that a ROS node receives, every byte in place', async () => {
     // Writes "<length> <sha256>" of the first message atomically.
-    await runScript('zenoh_big_sub', [
+    const waitForNode = await runScript('zenoh_big_sub', [
       'import hashlib, os, rclpy',
       'from rclpy.node import Node',
       'from std_msgs.msg import UInt8MultiArray',
@@ -1034,7 +1054,7 @@ describe.runIf(RMW === 'rmw_zenoh_cpp')('ZenohClient 2 MB message against rmw_ze
     const message = { layout: { dim: [], data_offset: 0 }, data: bytes };
     let seen = '';
     // Resent until the node's subscription has matched and one arrived.
-    await waitFor(
+    await waitForNode(
       async () => {
         client.publish('/zenoh_big_up', TYPE, message);
         seen = (await execInBridge('cat /tmp/zenoh_big 2>/dev/null || true')).trim();
@@ -1073,7 +1093,7 @@ describe.runIf(RMW === 'rmw_zenoh_cpp' && ROS_DISTRO !== 'humble')(
      */
     async function robotHashes(): Promise<Map<string, string>> {
       await execInBridge(`rm -f /tmp/${NODE}_missing`);
-      await runScript(NODE, [
+      const waitForNode = await runScript(NODE, [
         'import os, rclpy',
         'from rclpy.node import Node',
         'from rosidl_runtime_py.utilities import get_message',
@@ -1082,8 +1102,8 @@ describe.runIf(RMW === 'rmw_zenoh_cpp' && ROS_DISTRO !== 'humble')(
         `types = ${JSON.stringify(TYPES.map((t) => [t, topicOf(t)]))}`,
         'missing, keep = [], []',
         // Only a failed type lookup means "not on this distro"; any other
-        // failure ends the script (its output is lost, it runs detached), and
-        // the wait below times out.
+        // failure ends the script, and the wait below times out with the
+        // end of the script's log.
         'for t, topic in types:',
         '    try:',
         '        cls = get_message(t)',
@@ -1096,7 +1116,7 @@ describe.runIf(RMW === 'rmw_zenoh_cpp' && ROS_DISTRO !== 'humble')(
         'rclpy.spin(n)',
       ]);
       let missing: string[] = [];
-      await waitFor(
+      await waitForNode(
         async () => {
           const out = await execInBridge(`cat /tmp/${NODE}_missing 2>/dev/null || echo -n '?'`);
           if (out === '?') return false;
@@ -1110,7 +1130,7 @@ describe.runIf(RMW === 'rmw_zenoh_cpp' && ROS_DISTRO !== 'humble')(
       const live = await openLiveSession(inject('zenohUrl')!);
       try {
         const hashes = new Map<string, string>(missing.map((t) => [t, '']));
-        await waitFor(
+        await waitForNode(
           async () => {
             live.tokens.length = 0;
             const interest = live.session.interest('@ros2_lv/17/**', 'current');
@@ -1189,7 +1209,7 @@ describe.runIf(RMW === 'rmw_zenoh_cpp')('ZenohClient services against rmw_zenohd
 
   /** Starts a SetBool server on {@link SERVICE} and waits until `client` sees it. */
   async function setBoolServer(client: ZenohClient): Promise<void> {
-    await runScript('zenoh_set_bool_server', [
+    const waitForNode = await runScript('zenoh_set_bool_server', [
       'import rclpy',
       'from rclpy.node import Node',
       'from std_srvs.srv import SetBool',
@@ -1202,7 +1222,7 @@ describe.runIf(RMW === 'rmw_zenoh_cpp')('ZenohClient services against rmw_zenohd
       `n.create_service(SetBool, '${SERVICE}', flip)`,
       'rclpy.spin(n)',
     ]);
-    await waitFor(
+    await waitForNode(
       () => client.getAvailableServices().some((s) => s.name === SERVICE),
       30_000,
       'the SetBool server in the graph',
@@ -1250,7 +1270,7 @@ describe.runIf(RMW === 'rmw_zenoh_cpp')('ZenohClient services against rmw_zenohd
     const client = await connected({
       'rcl_interfaces/srv/GetParameters': 'uint8 x\n---\nuint8 y',
     });
-    await runScript('zenoh_fragile_server', [
+    const waitForNode = await runScript('zenoh_fragile_server', [
       'import rclpy',
       'from rclpy.node import Node',
       'from rcl_interfaces.srv import GetParameters',
@@ -1260,7 +1280,7 @@ describe.runIf(RMW === 'rmw_zenoh_cpp')('ZenohClient services against rmw_zenohd
       'rclpy.spin(n)',
     ]);
     try {
-      await waitFor(
+      await waitForNode(
         () => client.getAvailableServices().some((s) => s.name === '/zenoh_fragile'),
         30_000,
         'the fragile server in the graph',
@@ -1295,11 +1315,17 @@ describe.runIf(RMW === 'rmw_zenoh_cpp')('ZenohClient services against rmw_zenohd
     try {
       const interest = live.session.interest('@ros2_lv/17/**', 'current');
       await waitFor(() => live.finals.includes(interest), 5_000, 'the liveliness view');
-      const clientsOfService = live.tokens
+      // The robot's Foxglove bridges hold a client of every service they
+      // list, so only this library's nodes are counted.
+      const ours = live.tokens
         .map((t) => parseLivelinessToken(t.key))
-        .filter((e) => e?.kind === 'service-client' && e.name === SERVICE);
-      expect(clientsOfService).toHaveLength(1);
-      expect(clientsOfService[0]!.node.name).toMatch(/^ros_mobile_bridge_[0-9a-f]{8}$/);
+        .filter(
+          (e) =>
+            e?.kind === 'service-client' &&
+            e.name === SERVICE &&
+            /^ros_mobile_bridge_[0-9a-f]{8}$/.test(e.node.name),
+        );
+      expect(ours).toHaveLength(1);
     } finally {
       await live.shutdown();
     }

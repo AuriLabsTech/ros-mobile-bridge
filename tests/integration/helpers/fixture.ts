@@ -142,6 +142,27 @@ export async function mappedPort(containerPort: number, timeoutMs = 60_000): Pro
   return port;
 }
 
+/**
+ * `undefined` while the bridge container runs. Otherwise why it is not
+ * running ("fixture container exited (code 1)"), then the last lines of its
+ * log: once it is down every test fails on its own symptom (a refused
+ * connection, a timeout), and none of those names the cause.
+ */
+export async function fixtureDownReason(): Promise<string | undefined> {
+  const status = await compose(
+    ['ps', '-a', '--format', '{{.State}} {{.ExitCode}}', 'bridge'],
+    10_000,
+  );
+  const [state = '', code = '?'] = status.trim().split(/\s+/);
+  if (state === 'running') return undefined;
+  if (state === '') return 'fixture container is gone: no bridge container in the project';
+  const logs = await compose(['logs', '--no-color', '--tail', '30', 'bridge'], 10_000).catch(
+    (err: unknown) => `(could not read its log: ${describeExecError(err)})`,
+  );
+  const what = state === 'exited' ? `exited (code ${code})` : `is ${state}`;
+  return `fixture container ${what}; the last lines of its log:\n${logs.trimEnd()}`;
+}
+
 /** Runs a shell command inside the bridge container and returns stdout. */
 export async function execInBridge(command: string, timeoutMs = 30_000): Promise<string> {
   return compose(['exec', '-T', 'bridge', 'bash', '-c', command], timeoutMs);

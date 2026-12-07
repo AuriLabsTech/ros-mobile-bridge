@@ -33,6 +33,11 @@ Two environment variables pick what the suite runs against:
 RMB_ROS_DISTRO=humble RMB_RMW=rmw_cyclonedds_cpp npm run test:integration
 ```
 
+To run some tests only, pass a file and a `-t` filter. Labels made by
+`describe.each` print with quotes (`parameters over 'Zenoh'`), so filter
+on the bare word (`-t Zenoh`) and check the skipped count in the summary:
+a filter that matches no label skips every test instead of failing.
+
 CI runs every distro on the default middleware and on Zenoh, and Cyclone
 DDS on Jazzy, on every push, every pull request and once a week: 11 jobs in
 parallel. Zenoh runs on every distro because a distro's `rmw_zenohd` counts
