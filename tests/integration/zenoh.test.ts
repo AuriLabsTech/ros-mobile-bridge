@@ -522,6 +522,38 @@ describe.runIf(RMW === 'rmw_zenoh_cpp')('ZenohClient subscribe against rmw_zenoh
     40_000,
   );
 
+  // Stage 6: getSchemaDefinition asks the same nodes, and getSchemaTemplate
+  // answers from the description once it is in. Humble has none.
+  it.skipIf(ROS_DISTRO === 'humble')(
+    "describes a type no text covers from the publishing node's own description",
+    async () => {
+      const client = new ZenohClient({ latencyProbeMs: 0 });
+      clients.push(client);
+      await client.connect(inject('zenohUrl')!);
+      await startPublisher(
+        '/zenoh_schema_described',
+        'lifecycle_msgs/msg/State',
+        '{id: 3, label: active}',
+        5,
+      );
+      await waitFor(
+        async () =>
+          (await client.getAvailableTopics()).some((t) => t.topic === '/zenoh_schema_described'),
+        20_000,
+        'the publisher in the graph',
+      );
+      expect(client.getSchemaTemplate('lifecycle_msgs/msg/State')).toBeNull();
+      const def = await client.getSchemaDefinition('lifecycle_msgs/msg/State');
+      expect(def?.root).toBe('lifecycle_msgs/msg/State');
+      expect(def?.types['lifecycle_msgs/msg/State']?.fields.map((f) => [f.name, f.type])).toEqual([
+        ['id', 'uint8'],
+        ['label', 'string'],
+      ]);
+      expect(client.getSchemaTemplate('lifecycle_msgs/msg/State')).toEqual({ id: 0, label: '' });
+    },
+    40_000,
+  );
+
   // The same type from a node started with its description service off:
   // raw bytes, and the one warning says why the robot could not help.
   it.skipIf(ROS_DISTRO === 'humble')(
@@ -1474,6 +1506,21 @@ describe.runIf(RMW === 'rmw_zenoh_cpp')('ZenohClient services against rmw_zenohd
       await expect(client.callService(SERVICE, { data: true })).resolves.toEqual({
         success: false,
         message: 'got True',
+      });
+    },
+    60_000,
+  );
+
+  it.skipIf(ROS_DISTRO === 'humble')(
+    "describes a service's request from its server node's own description",
+    async () => {
+      const client = await connected();
+      await setBoolServer(client);
+      const def = await client.getSchemaDefinition('std_srvs/srv/SetBool_Request');
+      expect(def?.types[def.root]?.fields.map((f) => f.name)).toEqual(['data']);
+      expect(client.getSchemaTemplate('std_srvs/srv/SetBool_Response')).toEqual({
+        success: false,
+        message: '',
       });
     },
     60_000,

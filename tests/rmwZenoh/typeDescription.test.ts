@@ -262,6 +262,24 @@ describe('RobotDefinitions', () => {
     );
   });
 
+  it('a lookup that joins one under way also asks its own nodes that one did not', async () => {
+    const asked: string[] = [];
+    let failA!: () => void;
+    const robot = new RobotDefinitions((service) => {
+      asked.push(service);
+      if (service === '/a/get_type_description') {
+        return new Promise((_, reject) => (failA = () => reject(new Error('timed out'))));
+      }
+      return Promise.resolve(reply());
+    });
+    const first = robot.lookup('geometry_msgs/msg/PoseStamped', POSE.hash, ['/a']);
+    const joined = robot.lookup('geometry_msgs/msg/PoseStamped', POSE.hash, ['/a', '/b']);
+    failA();
+    expect(await first).toHaveProperty('unreadable');
+    expect(await joined).toHaveProperty('sources');
+    expect(asked).toEqual(['/a/get_type_description', '/b/get_type_description']);
+  });
+
   it('names a refusal with no reason as no description', async () => {
     const robot = new RobotDefinitions(async () => ({ successful: false }));
     expect(await robot.lookup('geometry_msgs/msg/PoseStamped', POSE.hash, ['/a'])).toEqual({

@@ -1203,6 +1203,228 @@ describe("the robot's own description", () => {
       expect(sent(router.ws).puts.map((p) => p.key)).toEqual([DOCK_KEY]);
     });
   });
+
+  describe('getSchemaDefinition and getSchemaTemplate', () => {
+    const DOCK = 'my_robot/msg/Dock';
+    const DOCK_DDS = 'my_robot::msg::dds_::Dock_';
+    const DOCK_HASH = typeHash(DOCK, 'string name\nuint32 bay', new Map())!;
+    const DOCK_DESCRIPTION = described({
+      type_name: DOCK,
+      fields: [f('name', ft(17)), f('bay', ft(7))],
+    });
+    const DOCK_PUBLISHER = endpoint('publisher', '/dock', DOCK_DDS, DOCK_HASH);
+    const fieldNames = (def: Awaited<ReturnType<ZenohClient['getSchemaDefinition']>>) =>
+      def?.types[def.root]?.fields.map((field) => field.name);
+
+    it('answers a bundled type from the bundle, asking no node', async () => {
+      const { c } = client({ schemaTexts: {} });
+      const router = await connected(c, TD_SERVER);
+      expect(c.getSchemaTemplate('geometry_msgs/msg/Vector3')).toEqual({ x: 0, y: 0, z: 0 });
+      const def = await c.getSchemaDefinition('geometry_msgs/Vector3');
+      expect(def?.root).toBe('geometry_msgs/msg/Vector3');
+      expect(fieldNames(def)).toEqual(['x', 'y', 'z']);
+      expect(requestsTo(router, TD_KEY)).toHaveLength(0);
+    });
+
+    it('answers a supplied text when the robot carries no hash for the type', async () => {
+      const { c } = client({ schemaTexts: { [DOCK]: 'string name\nuint32 bay' } });
+      await connected(c, TD_SERVER);
+      expect(c.getSchemaTemplate(DOCK)).toEqual({ name: '', bay: 0 });
+      expect(fieldNames(await c.getSchemaDefinition(DOCK))).toEqual(['name', 'bay']);
+    });
+
+    it('asks the nodes that use the type for its description, and the template follows once it is in', async () => {
+      const { c } = client({ schemaTexts: {} });
+      const router = await connected(c, TD_SERVER, DOCK_PUBLISHER);
+      // The synchronous getter answers only from what is known, and asks nothing.
+      expect(c.getSchemaTemplate(DOCK)).toBeNull();
+      expect(requestsTo(router, TD_KEY)).toHaveLength(0);
+      const pending = c.getSchemaDefinition(DOCK);
+      await settle();
+      const [ask] = requestsTo(router, TD_KEY);
+      expect(TD_REQUEST.decode(ask!.payload!)).toMatchObject({
+        message: { type_name: DOCK, type_hash: DOCK_HASH },
+      });
+      router.answer(ask!.rid, DOCK_DESCRIPTION);
+      const def = await pending;
+      expect(def?.root).toBe(DOCK);
+      expect(fieldNames(def)).toEqual(['name', 'bay']);
+      expect(c.getSchemaTemplate(DOCK)).toEqual({ name: '', bay: 0 });
+      expect(requestsTo(router, TD_KEY)).toHaveLength(1);
+    });
+
+    it("never answers from a text the robot's hash refuses", async () => {
+      const { c } = client({ schemaTexts: { [DOCK]: 'string name\nuint16 bay' } });
+      const router = await connected(c, TD_SERVER, DOCK_PUBLISHER);
+      expect(c.getSchemaTemplate(DOCK)).toBeNull();
+      const pending = c.getSchemaDefinition(DOCK);
+      await settle();
+      router.answer(
+        requestsTo(router, TD_KEY)[0]!.rid,
+        TD_RESPONSE.encode({
+          successful: false,
+          failure_reason: 'Type not currently in use by this node',
+          type_description: {
+            type_description: { type_name: '', fields: [] },
+            referenced_type_descriptions: [],
+          },
+          type_sources: [],
+          extra_information: [],
+        }),
+      );
+      await expect(pending).resolves.toBeNull();
+      expect(c.getSchemaTemplate(DOCK)).toBeNull();
+    });
+
+    it("prefers the robot's description to a text its hash refuses", async () => {
+      const { c } = client({ schemaTexts: { [DOCK]: 'string name\nuint16 bay' } });
+      const router = await connected(c, TD_SERVER, DOCK_PUBLISHER);
+      const pending = c.getSchemaDefinition(DOCK);
+      await settle();
+      const asks = requestsTo(router, TD_KEY);
+      expect(asks).toHaveLength(1);
+      router.answer(asks[0]!.rid, DOCK_DESCRIPTION);
+      const def = await pending;
+      expect(def?.types[DOCK]?.fields.find((field) => field.name === 'bay')?.type).toBe('uint32');
+    });
+
+    it("answers a service side from the server node's description of the service", async () => {
+      const { c } = client({ schemaTexts: {} });
+      const router = await connected(c, ADD_SERVER, TD_SERVER);
+      const pending = c.getSchemaDefinition('example_interfaces/srv/AddTwoInts_Request');
+      await settle();
+      const [ask] = requestsTo(router, TD_KEY);
+      expect(TD_REQUEST.decode(ask!.payload!)).toMatchObject({
+        message: { type_name: 'example_interfaces/srv/AddTwoInts', type_hash: ADD_HASH },
+      });
+      router.answer(ask!.rid, ADD_DESCRIPTION);
+      const def = await pending;
+      expect(def?.root).toBe('example_interfaces/srv/AddTwoInts_Request');
+      expect(fieldNames(def)).toEqual(['a', 'b']);
+      expect(c.getSchemaTemplate('example_interfaces/srv/AddTwoInts_Response')).toEqual({
+        sum: 0,
+      });
+    });
+
+    it("answers a service side from a supplied text with the server's service hash, asking no node", async () => {
+      const { c } = client();
+      const router = await connected(c, ADD_SERVER, TD_SERVER);
+      expect(c.getSchemaTemplate('example_interfaces/srv/AddTwoInts_Request')).toEqual({
+        a: 0,
+        b: 0,
+      });
+      expect(
+        fieldNames(await c.getSchemaDefinition('example_interfaces/srv/AddTwoInts_Response')),
+      ).toEqual(['sum']);
+      expect(requestsTo(router, TD_KEY)).toHaveLength(0);
+    });
+
+    it("on Humble, answers from Humble's texts of the standard types", async () => {
+      const RANGE_DDS = 'sensor_msgs::msg::dds_::Range_';
+      const { c } = client({ schemaTexts: {} });
+      await connected(c, endpoint('publisher', '/range', RANGE_DDS, TYPE_HASH_NOT_SUPPORTED));
+      expect(c.getSchemaTemplate('sensor_msgs/msg/Range')).not.toHaveProperty('variance');
+      expect(fieldNames(await c.getSchemaDefinition('sensor_msgs/msg/Range'))).not.toContain(
+        'variance',
+      );
+    });
+
+    it('waits for the first graph view before choosing, then asks the nodes it shows', async () => {
+      const { c } = client({ schemaTexts: {} });
+      const router = await opened(c);
+      const pending = c.getSchemaDefinition(DOCK);
+      await settle();
+      router.snapshot(nodeToken(node()), TD_SERVER, DOCK_PUBLISHER);
+      await settle();
+      const [ask] = requestsTo(router, TD_KEY);
+      expect(ask).toBeDefined();
+      router.answer(ask!.rid, DOCK_DESCRIPTION);
+      expect(fieldNames(await pending)).toEqual(['name', 'bay']);
+    });
+
+    it('answers from what it holds when no graph view comes within 2 s', async () => {
+      const { c } = client({ schemaTexts: { [DOCK]: 'string name\nuint32 bay' } });
+      await opened(c);
+      const pending = c.getSchemaDefinition(DOCK);
+      let done = false;
+      void pending.then(() => (done = true));
+      await vi.advanceTimersByTimeAsync(1_999);
+      expect(done).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(fieldNames(await pending)).toEqual(['name', 'bay']);
+    });
+
+    it('does not wait once the first graph view is in, even with no domain in use', async () => {
+      const { c } = client({ schemaTexts: {} });
+      const router = await opened(c);
+      router.snapshot();
+      let def: unknown;
+      void c.getSchemaDefinition('geometry_msgs/msg/Vector3').then((d) => (def = d));
+      await settle();
+      expect(fieldNames(def as Awaited<ReturnType<ZenohClient['getSchemaDefinition']>>)).toEqual([
+        'x',
+        'y',
+        'z',
+      ]);
+    });
+
+    it('gives no template while connected before the first graph view: the naming is not known', async () => {
+      const RANGE_DDS = 'sensor_msgs::msg::dds_::Range_';
+      const { c } = client({ schemaTexts: {} });
+      const router = await opened(c);
+      expect(c.getSchemaTemplate('sensor_msgs/msg/Range')).toBeNull();
+      router.snapshot(
+        nodeToken(node()),
+        endpoint('publisher', '/range', RANGE_DDS, TYPE_HASH_NOT_SUPPORTED),
+      );
+      expect(c.getSchemaTemplate('sensor_msgs/msg/Range')).not.toHaveProperty('variance');
+    });
+
+    it('reads a two-part service side as a service type', async () => {
+      const { c } = client({ schemaTexts: {} });
+      const router = await connected(c, ADD_SERVER, TD_SERVER);
+      const pending = c.getSchemaDefinition('example_interfaces/AddTwoInts_Request');
+      await settle();
+      const asks = requestsTo(router, TD_KEY);
+      expect(asks).toHaveLength(1);
+      router.answer(asks[0]!.rid, ADD_DESCRIPTION);
+      expect((await pending)?.root).toBe('example_interfaces/srv/AddTwoInts_Request');
+    });
+
+    it("asks no node for an action's hidden service: no node describes an action type", async () => {
+      const SEND_DDS = 'my_robot::action::dds_::Nav_SendGoal_';
+      const { c } = client({ schemaTexts: {} });
+      const router = await connected(
+        c,
+        TD_SERVER,
+        endpoint('service-server', '/nav/_action/send_goal', SEND_DDS, OTHER_HASH),
+      );
+      const pending = c.getSchemaDefinition('my_robot/action/Nav_SendGoal_Request');
+      await settle();
+      expect(requestsTo(router, TD_KEY)).toHaveLength(0);
+      await vi.advanceTimersByTimeAsync(5_000);
+      await expect(pending).resolves.toBeNull();
+    });
+
+    it('answers from what it holds when not connected', async () => {
+      const { c } = client({ schemaTexts: { [DOCK]: 'string name\nuint32 bay' } });
+      expect(fieldNames(await c.getSchemaDefinition(DOCK))).toEqual(['name', 'bay']);
+      expect(c.getSchemaTemplate(DOCK)).toEqual({ name: '', bay: 0 });
+      expect(c.getSchemaTemplate('my_robot/msg/Unknown')).toBeNull();
+    });
+
+    it('does not ask a node that timed out again', async () => {
+      const { c } = client({ schemaTexts: {} });
+      const router = await connected(c, TD_SERVER, DOCK_PUBLISHER);
+      const first = c.getSchemaDefinition(DOCK);
+      await vi.advanceTimersByTimeAsync(5_000);
+      await expect(first).resolves.toBeNull();
+      const second = c.getSchemaDefinition(DOCK);
+      await settle();
+      expect(requestsTo(router, TD_KEY)).toHaveLength(1);
+      await expect(second).resolves.toBeNull();
+    });
+  });
 });
 
 describe('parameters over callService (ADR 0021)', () => {

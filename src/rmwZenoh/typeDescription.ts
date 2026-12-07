@@ -189,14 +189,23 @@ export class RobotDefinitions {
   /**
    * The answer for `rosType` under `hash`, asking at once each of `nodes`
    * (fully qualified names) not asked before; the first description that
-   * hashes to `hash` is the answer. A lookup already under way is shared.
+   * hashes to `hash` is the answer. A lookup already under way is joined,
+   * and the nodes it did not ask are asked once it is in.
    */
   lookup(rosType: string, hash: string, nodes: readonly string[]): Promise<RobotAnswer> {
     const known = this.settled(rosType, hash, nodes);
     if (known) return Promise.resolve(known);
     const key = `${rosType} ${hash}`;
     const shared = this.asking.get(key);
-    if (shared) return shared;
+    // The lookup under way asks its own nodes only: once it is in, ask
+    // those of `nodes` it did not. Nothing kept means a clear() came first.
+    if (shared) {
+      return shared.then((answer) =>
+        this.kept.has(key)
+          ? (this.settled(rosType, hash, nodes) ?? this.lookup(rosType, hash, nodes))
+          : answer,
+      );
+    }
     const kept = this.kept.get(key) ?? { found: null, failures: new Map<string, NodeFailure>() };
     const fresh = nodes.filter((node) => !kept.failures.has(node));
     const asking = this.askNodes(rosType, hash, fresh).then((result) => {

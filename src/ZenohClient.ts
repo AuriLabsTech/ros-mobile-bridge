@@ -98,6 +98,7 @@ import { RobotAskTimeout, RobotDefinitions } from './rmwZenoh/typeDescription';
 import { refuseRobotNow } from './robotTime';
 import { safeLogger } from './safeLogger';
 import { SchemaSources, type LocalDefinitions } from './schemaSources';
+import { toSchemaDefinition } from './schemaDefinition';
 import { schemaToTemplate } from './schemaToTemplate';
 import { EMPTY_REQUEST_CDR, isEmptyRequest } from './serviceRequest';
 import { buildEffectivePresets } from './SubscriptionBandwidth';
@@ -243,6 +244,35 @@ const DEFAULT_CALL_TIMEOUT_MS = 30_000;
  * single-threaded executor) does not hold it for a whole call timeout.
  */
 const ROBOT_DESCRIPTION_TIMEOUT_MS = 5_000;
+
+/**
+ * How long `getSchemaDefinition` waits for the first graph view after
+ * `connect()` before answering from the definitions the client holds, as
+ * Foxglove's lookup waits for the bridge's first service list.
+ */
+const SCHEMA_GRAPH_WAIT_MS = 2_000;
+
+/**
+ * A service side, `pkg/srv/Name_Request`, and the service it belongs to. Not
+ * an action's hidden services: a node's description of an action type is
+ * not read yet (`typeDescription.ts`), so asking would only wait.
+ */
+const SERVICE_SIDE_NAME = /^([^/]+\/srv\/.+)_(?:Request|Response)$/;
+
+/** A service side named in two parts, `pkg/Name_Request`. */
+const TWO_PART_SERVICE_SIDE = /^[^/]+\/[^/]+_(?:Request|Response)$/;
+
+/** A definition found for a schema getter, under its three-part name. */
+interface SchemaFound {
+  defs: MessageDefinition[];
+  name: string;
+}
+
+/** No definition found: the robot's hashes for `owner` whose nodes have not answered yet. */
+interface SchemaToAsk {
+  owner: string;
+  ask: { hash: string; nodes: string[] }[];
+}
 
 const TEXT_DECODER = new TextDecoder();
 
@@ -515,6 +545,17 @@ function sessionEndError(cause: SessionEnd): Error {
  * the wait. When no node can describe the type, the subscription delivers
  * raw bytes and warns once with the robot's reason, and publishes stay
  * dropped with one warning naming it.
+ *
+ * `getSchemaDefinition()` reads the same sources. Right after `connect()`
+ * it waits up to 2 s for the robot's graph, then asks the nodes that use
+ * the type when nothing it holds serves (up to 5 s). It resolves to `null`
+ * when none can describe the type. `getSchemaTemplate()` cannot wait and
+ * asks nothing. It answers from a supplied or bundled text, or from a
+ * description the robot already gave on this connection, and is `null`
+ * until then. On Jazzy and later, once the robot uses the type, a supplied
+ * or bundled text whose type hash is not the robot's answers neither. A
+ * definition from the robot's description lists no constants: a ROS type
+ * description carries none.
  */
 export class ZenohClient implements IProtocolClient {
   private readonly logger: ProtocolLogger;
@@ -2585,12 +2626,126 @@ export class ZenohClient implements IProtocolClient {
     return parameters.setParametersAtomically(this.parameterPort, node, changes, options);
   }
 
-  getSchemaTemplate(_schemaName: string): Record<string, unknown> | null {
-    throw NOT_IMPLEMENTED();
+  /**
+   * From what the client already holds, in ADR 0030 decision 7's order: a
+   * supplied text, the bundle, then a description the robot's nodes gave
+   * earlier on this link. Never asks the robot: `null` until something
+   * else (a subscribe, a call, `getSchemaDefinition`) has. `null` while
+   * connected before the first graph view: until it is in, the robot's
+   * naming (Humble or later) and its type hashes are not known, and a
+   * template given then could disagree with the one given a moment later.
+   */
+  getSchemaTemplate(schemaName: string): Record<string, unknown> | null {
+    if (this.session && !this.graphViewComplete) return null;
+    const found = this.schemaLookup(schemaName);
+    return 'defs' in found ? schemaToTemplate(found.defs) : null;
   }
 
-  async getSchemaDefinition(_schemaName: string): Promise<SchemaDefinition | null> {
-    throw NOT_IMPLEMENTED();
+  /**
+   * As {@link getSchemaTemplate}, after waiting up to 2 s for the first
+   * graph view, and asking the nodes that use the type for its description
+   * when nothing held serves, up to 5 s. With no view within 2 s it answers
+   * from what it holds, unchecked against the robot. A node that timed out is not
+   * asked again here: only the app's subscribe, advertise or call does that.
+   */
+  async getSchemaDefinition(schemaName: string): Promise<SchemaDefinition | null> {
+    await this.firstGraphView(SCHEMA_GRAPH_WAIT_MS);
+    let found = this.schemaLookup(schemaName);
+    if ('ask' in found && found.ask.length > 0) {
+      const { owner, ask } = found;
+      await Promise.all(ask.map((a) => this.robotDefinitions.lookup(owner, a.hash, a.nodes)));
+      found = this.schemaLookup(schemaName);
+    }
+    return 'defs' in found ? toSchemaDefinition(found.defs, found.name) : null;
+  }
+
+  /**
+   * The definitions of `schemaName` the client holds, or the robot's hashes
+   * whose nodes have not answered yet. Once the robot carries a hash for the
+   * type (for a service side, its service's), a supplied or bundled text
+   * counts only if it has that hash, as for a subscription or a call; the
+   * robot's description, checked against the hash when it came, is next.
+   * Humble's naming picks Humble's texts of the standard types.
+   */
+  private schemaLookup(schemaName: string): SchemaFound | SchemaToAsk {
+    const variant = this.graph.namingForm() === 'unsupported' ? 'humble' : 'current';
+    const named = this.schemaNaming(schemaName, variant);
+    if (!named) return { owner: schemaName, ask: [] };
+    const { name, owner, ddsType } = named;
+    const hashes = this.graph.typeHashes(ddsType);
+    const hashOf = (found: LocalDefinitions) =>
+      (owner === name ? found.typeHash?.() : found.serviceTypeHash?.()) ?? null;
+    const accept =
+      hashes.size === 0 ? undefined : (found: LocalDefinitions) => hashes.has(hashOf(found) ?? '');
+    const local = this.schemaSources.local(name, variant, accept);
+    if (local) return { defs: local.defs, name: local.name };
+    return this.robotSchema(named, hashes);
+  }
+
+  /**
+   * `schemaName` in three parts (a two-part name is a type held under that
+   * name, else a message type), the type that carries its hash (a service
+   * side's service), and that type's DDS name; `null` for a name no ROS
+   * type can have.
+   */
+  private schemaNaming(
+    schemaName: string,
+    variant: 'humble' | 'current',
+  ): { name: string; owner: string; ddsType: string } | null {
+    const name =
+      schemaName.split('/').length === 3
+        ? schemaName
+        : (this.schemaSources.local(schemaName, variant)?.name ??
+          (TWO_PART_SERVICE_SIDE.test(schemaName)
+            ? schemaName.replace('/', '/srv/')
+            : threePartMessageType(schemaName)));
+    if (!name) return null;
+    const owner = SERVICE_SIDE_NAME.exec(name)?.[1] ?? name;
+    const ddsType = ddsTypeName(owner, 'msg');
+    return ddsType ? { name, owner, ddsType } : null;
+  }
+
+  /** The robot's description of `name` under one of `hashes`, else the hashes whose nodes were not asked. */
+  private robotSchema(
+    { name, owner, ddsType }: { name: string; owner: string; ddsType: string },
+    hashes: ReadonlySet<string>,
+  ): SchemaFound | SchemaToAsk {
+    const ask: SchemaToAsk['ask'] = [];
+    for (const hash of [...hashes].sort()) {
+      const nodes = this.graph.typeUsers(ddsType, hash);
+      const answer = this.robotDefinitions.settled(owner, hash, nodes);
+      if (answer === undefined) ask.push({ hash, nodes });
+      const robot = answer && 'sources' in answer ? answer.sources.local(name) : null;
+      if (robot) return { defs: robot.defs, name: robot.name };
+    }
+    return { owner, ask };
+  }
+
+  /**
+   * Resolves at once when not connected or when the first graph view is
+   * already in; else once it is in with a domain in use, when the link
+   * ends, or after `waitMs`, whichever comes first. A view that arrives with
+   * no domain in use releases nothing, so a call made before it waits
+   * `waitMs`. Never rejects: the caller answers from what it holds.
+   */
+  private firstGraphView(waitMs: number): Promise<void> {
+    if (!this.session || this.status !== 'connected' || this.graphViewComplete) {
+      return Promise.resolve();
+    }
+    return new Promise((resolve) => {
+      const waiter = {
+        ready: () => {
+          clearTimeout(timer);
+          resolve();
+        },
+        closed: () => waiter.ready(),
+      };
+      const timer = setTimeout(() => {
+        this.graphWaiters.delete(waiter);
+        resolve();
+      }, waitMs);
+      this.graphWaiters.add(waiter);
+    });
   }
 
   onStatusChange(cb: (status: ConnectionStatus) => void): () => void {
