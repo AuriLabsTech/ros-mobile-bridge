@@ -74,6 +74,7 @@ import * as parameters from './parameters';
 import type { ParameterPort } from './parameters';
 import { PendingCalls } from './PendingCalls';
 import { randomBytes } from './randomBytes';
+import { LatencyProbe, type LatencyProbeAttempt } from './LatencyProbe';
 import { ReconnectCycle } from './ReconnectCycle';
 import { encodeAttachment, readAttachment } from './rmwZenoh/attachment';
 import { RosGraph, qualifiedNodeName } from './rmwZenoh/graph';
@@ -504,8 +505,6 @@ const CONNECTION_TIMEOUT_MS = 10_000;
 
 /** `latencyProbeMs` when the consumer gives none (ADR 0015 decision 5). */
 const DEFAULT_LATENCY_PROBE_MS = 30_000;
-/** How long a latency probe waits for its D_FINAL before the probe latches off. */
-const LATENCY_PROBE_TIMEOUT_MS = 5_000;
 
 /**
  * The latency probe's key: this session's own liveliness tokens on any
@@ -575,13 +574,12 @@ export class ZenohClient implements IProtocolClient {
   /** `getTopicEndpoints` may answer from the graph (ADR 0025 decision 8). */
   private readonly readTopicEndpoints: boolean;
   private readonly onLatency: ((rttMs: number) => void) | undefined;
-  private readonly latencyProbeMs: number;
-  private latencyProbeTimer: ReturnType<typeof setInterval> | null = null;
+  private readonly latencyProbe: LatencyProbe;
   /** The probe waiting for its D_FINAL on the current session, if any. */
-  private latencyProbe: {
+  private latencyProbeWait: {
     interestId: number;
     startedAt: number;
-    timer: ReturnType<typeof setTimeout>;
+    attempt: LatencyProbeAttempt;
   } | null = null;
 
   private ws: WebSocket | null = null;
@@ -724,7 +722,13 @@ export class ZenohClient implements IProtocolClient {
     this.logger = safeLogger(options?.logger);
     this.readTopicEndpoints = options?.readTopicEndpoints ?? false;
     this.onLatency = options?.onLatency;
-    this.latencyProbeMs = options?.latencyProbeMs ?? DEFAULT_LATENCY_PROBE_MS;
+    this.latencyProbe = new LatencyProbe({
+      intervalMs: options?.latencyProbeMs ?? DEFAULT_LATENCY_PROBE_MS,
+      label: 'to the router',
+      silenceHint: 'an access-control rule on the router denies it silently',
+      send: (attempt) => this.sendLatencyProbe(attempt),
+      log: (line) => this.log(line),
+    });
     this.schemaSources = new SchemaSources(options?.schemaTexts, (line) => this.logger.warn(line));
     this.getThrottleMode = options?.getThrottleMode ?? (() => 'auto');
     this.presets = buildEffectivePresets(options?.presetOverrides, this.logger);
@@ -998,7 +1002,7 @@ export class ZenohClient implements IProtocolClient {
           this.log(`Zenoh session open (router lease ${info.routerLeaseMs}ms).`);
           if (this.session !== session) return;
           this.graphInterest = session.interest(GRAPH_KEY, 'current-future');
-          this.startLatencyProbe(session);
+          this.latencyProbe.start();
         },
         onClosed: (cause) => {
           if (this.session !== session) return;
@@ -1020,7 +1024,7 @@ export class ZenohClient implements IProtocolClient {
         },
         onDeclareFinal: (interestId) => {
           if (this.session !== session) return;
-          if (interestId === this.latencyProbe?.interestId) {
+          if (interestId === this.latencyProbeWait?.interestId) {
             this.finishLatencyProbe();
             return;
           }
@@ -1525,8 +1529,8 @@ export class ZenohClient implements IProtocolClient {
       this.ws = null;
     }
     // A probe cut short by the link's end says nothing about the router, so
-    // it neither reports nor latches off.
-    this.stopLatencyProbe();
+    // it neither reports nor counts as a miss.
+    this.latencyProbe.stop();
     this.graphInterest = null;
     this.graphViewComplete = false;
     this.nodeDeclared = false;
@@ -1567,52 +1571,32 @@ export class ZenohClient implements IProtocolClient {
    * liveliness tokens, timed to the router's D_FINAL for it. The router
    * answers from its own token table, so no robot process does any work and
    * the number measures the link (ADR 0016); the answer is at most this
-   * client's node token. A tick while a probe waits sends nothing.
+   * client's node token.
    *
-   * No D_FINAL within 5 s latches the probe off for the rest of the
-   * connection with one log line, as on rosbridge: a router that does not
-   * answer this (an access-control rule denies silently) will not answer the
-   * next one either.
+   * When to probe, how long to wait and when to give up are
+   * {@link LatencyProbe}'s rules, shared with rosbridge. The router has no
+   * way to refuse this, so only silence stops it: three probes in a row with
+   * no D_FINAL within 5 s (an access-control rule that denies silently will
+   * not answer the next one either), while one slow answer does not.
    */
-  private startLatencyProbe(session: ZenohSession): void {
-    this.stopLatencyProbe();
-    if (this.latencyProbeMs === 0) return;
-    this.latencyProbeTimer = setInterval(() => {
-      if (this.session !== session || this.latencyProbe) return;
-      const interestId = session.interest(latencyProbeKey(this.sessionZid), 'current');
-      this.latencyProbe = {
-        interestId,
-        startedAt: Date.now(),
-        timer: setTimeout(() => {
-          this.latencyProbe = null;
-          this.log(
-            `Latency probe got no answer from the router within ${LATENCY_PROBE_TIMEOUT_MS}ms; ` +
-              'probe disabled for this connection.',
-          );
-          this.stopLatencyProbe();
-        }, LATENCY_PROBE_TIMEOUT_MS),
-      };
-    }, this.latencyProbeMs);
+  private sendLatencyProbe(attempt: LatencyProbeAttempt): (() => void) | null {
+    const session = this.session;
+    if (!session) return null;
+    const interestId = session.interest(latencyProbeKey(this.sessionZid), 'current');
+    const wait = { interestId, startedAt: Date.now(), attempt };
+    this.latencyProbeWait = wait;
+    return () => {
+      if (this.latencyProbeWait === wait) this.latencyProbeWait = null;
+    };
   }
 
   /** The waiting probe's D_FINAL arrived: report the round trip. */
   private finishLatencyProbe(): void {
-    const probe = this.latencyProbe;
-    if (!probe) return;
-    clearTimeout(probe.timer);
-    this.latencyProbe = null;
-    this.reportLatency(probe.startedAt);
-  }
-
-  private stopLatencyProbe(): void {
-    if (this.latencyProbeTimer) {
-      clearInterval(this.latencyProbeTimer);
-      this.latencyProbeTimer = null;
-    }
-    if (this.latencyProbe) {
-      clearTimeout(this.latencyProbe.timer);
-      this.latencyProbe = null;
-    }
+    const wait = this.latencyProbeWait;
+    if (!wait) return;
+    this.latencyProbeWait = null;
+    this.reportLatency(wait.startedAt);
+    wait.attempt.answered();
   }
 
   private clearConnectionTimeout(): void {

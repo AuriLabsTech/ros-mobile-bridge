@@ -168,7 +168,7 @@ describe('the Zenoh latency probe', () => {
     expect((await client.getAvailableTopics()).map((t) => t.topic)).toEqual(['/chatter']);
   });
 
-  it('latches off for the connection, logging once, when no D_FINAL comes within 5 s', async () => {
+  it('latches off for the connection, logging once, after three probes with no D_FINAL within 5 s', async () => {
     const { client, samples, logs } = harness({ latencyProbeMs: 1_000 });
     const router = await connected(client);
     await vi.advanceTimersByTimeAsync(1_000);
@@ -177,12 +177,27 @@ describe('the Zenoh latency probe', () => {
     await vi.advanceTimersByTimeAsync(4_999);
     expect(router.probes().count).toBe(1);
     await vi.advanceTimersByTimeAsync(1);
-    expect(logs.filter((l) => /latency probe/i.test(l))).toHaveLength(1);
+    // One miss is not enough to stop.
+    expect(logs.filter((l) => /latency probe/i.test(l))).toHaveLength(0);
 
-    await vi.advanceTimersByTimeAsync(10_000);
-    router.send(dFinal(GRAPH_INTEREST + 1));
-    expect(router.probes().count).toBe(1);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(router.probes().count).toBe(3);
+    expect(logs.filter((l) => /latency probe/i.test(l))).toHaveLength(1);
+    router.send(dFinal(GRAPH_INTEREST + 3));
     expect(samples).toEqual([]);
+  });
+
+  it('one D_FINAL slower than 5 s does not stop the probe', async () => {
+    const { client, samples, logs } = harness({ latencyProbeMs: 30_000 });
+    const router = await connected(client);
+    await vi.advanceTimersByTimeAsync(30_000);
+    await vi.advanceTimersByTimeAsync(6_000);
+    router.send(dFinal(GRAPH_INTEREST + 1)); // too late to time
+    await vi.advanceTimersByTimeAsync(24_000);
+    expect(router.probes().count).toBe(2);
+    router.send(dFinal(GRAPH_INTEREST + 2));
+    expect(samples).toHaveLength(1);
+    expect(logs.filter((l) => /latency probe/i.test(l))).toHaveLength(0);
   });
 
   it('a drop while a probe waits does not latch it off: the next session probes again', async () => {

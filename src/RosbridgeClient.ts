@@ -89,6 +89,7 @@ import type { ParameterPort } from './parameters';
 import { FragmentAssembler } from './rosbridgeFragments';
 import { ControlOutbox } from './ControlOutbox';
 import { PendingCalls } from './PendingCalls';
+import { LatencyProbe, type LatencyProbeAttempt } from './LatencyProbe';
 import { ReconnectCycle } from './ReconnectCycle';
 import { getMaxLagMs, setModeGetter } from './EventLoopMonitor';
 import { matchesSchema } from './schemaName';
@@ -404,7 +405,7 @@ export class RosbridgeClient implements IProtocolClient {
   private waitingRereadRestart = false;
 
   private readonly discoveryRefreshMs: number;
-  private readonly latencyProbeMs: number;
+  private readonly latencyProbe: LatencyProbe;
   private readonly readTopicEndpoints: boolean;
   private readonly endpointLookups = new LookupGate<TopicEndpoints[]>();
 
@@ -428,7 +429,13 @@ export class RosbridgeClient implements IProtocolClient {
       maxDelayMs: options?.reconnect?.maxDelayMs,
     });
     this.discoveryRefreshMs = options?.discoveryRefreshMs ?? DEFAULT_BACKGROUND_INTERVAL_MS;
-    this.latencyProbeMs = options?.latencyProbeMs ?? DEFAULT_BACKGROUND_INTERVAL_MS;
+    this.latencyProbe = new LatencyProbe({
+      intervalMs: options?.latencyProbeMs ?? DEFAULT_BACKGROUND_INTERVAL_MS,
+      label: `via ${ROSAPI_GET_TIME}`,
+      silenceHint: 'a restrictive services_glob dropped the call',
+      send: (attempt) => this.sendLatencyProbe(attempt),
+      log: (line) => this.log(line),
+    });
     this.readTopicEndpoints = options?.readTopicEndpoints ?? false;
     this.onLatency = options?.onLatency;
     this.logger = safeLogger(options?.logger);
@@ -537,8 +544,6 @@ export class RosbridgeClient implements IProtocolClient {
     }
   >();
   private actionGoalCounter = 0;
-
-  private latencyProbeTimer: ReturnType<typeof setInterval> | null = null;
 
   // Reconnection, built in the constructor from `options.reconnect`.
   private readonly reconnect: ReconnectCycle;
@@ -689,7 +694,7 @@ export class RosbridgeClient implements IProtocolClient {
     this.disconnecting = disconnecting;
     // The library's own background calls stop now rather than at the close: a
     // tick during the wait would queue behind the fence and cost another round.
-    this.stopLatencyProbe();
+    this.latencyProbe.stop();
     this.stopServicesPoll();
     this.stopTopicsPoll();
     this.stopTopicsRetry();
@@ -1751,7 +1756,7 @@ export class RosbridgeClient implements IProtocolClient {
           if (this.status !== 'connected' || this.disconnecting) return;
           this.log('Connected to rosbridge server.');
           if (this.status !== 'connected' || this.disconnecting) return;
-          this.startLatencyProbe();
+          this.latencyProbe.start();
           this.startServicesPoll();
           this.startTopicsPoll();
           // Re-discover topics immediately so a reconnect to a host now serving
@@ -2326,7 +2331,8 @@ export class RosbridgeClient implements IProtocolClient {
    */
   private issueServiceCall(
     frame: ServiceCallFrame,
-    timeoutMs: number,
+    /** `null`: no timer here, the caller drops the entry itself. */
+    timeoutMs: number | null,
     startedAt: number | null,
     handlers: {
       resolve: (result: Record<string, unknown>) => void;
@@ -2543,64 +2549,37 @@ export class RosbridgeClient implements IProtocolClient {
    * Foxglove. Discovery is now its own declared timer ({@link startTopicsPoll})
    * and this measures and nothing else (ADR 0015 decisions 3 and 4).
    *
-   * The probe latches off for the rest of the connection after a single failed
-   * call. A server whose `services_glob` blocks `/rosapi/get_time` will block
-   * every retry too, so an unexpected absence should cost one error rather
-   * than an error every interval forever. A connection that closes is not a
-   * failed call: `cleanupConnection()` stops the probe before it rejects the
-   * pending calls, so the close does not latch it off or log.
+   * When to probe, how long to wait and when to give up are
+   * {@link LatencyProbe}'s rules, shared with Zenoh: a "does not exist" answer
+   * stops the probe for the rest of the connection at once (a server without
+   * the service will refuse every retry too), and silence stops
+   * it only after three misses in a row, because a blocked call and one slow
+   * answer look the same to a single 5 s wait. A connection that closes is
+   * not a failed call: `cleanupConnection()` stops the probe before it
+   * rejects the pending calls, so the close does not stop it or log.
    */
-  private startLatencyProbe(): void {
-    this.stopLatencyProbe();
-    if (this.latencyProbeMs === 0) return;
-    this.latencyProbeTimer = setInterval(() => {
-      if (!this.ws || this.status !== 'connected') return;
-      const start = Date.now();
-      const id = `latency_probe:${++this.serviceCallCounter}`;
-
-      // The silent drop is the failure this latch exists for, and it is the
-      // one that produces no frame to react to: a `services_glob` blocking
-      // `/rosapi/get_time` makes the server answer nothing at all, so only
-      // this guard observes it. Latching here as well as on an explicit
-      // failure frame is what makes the TSDoc above true for both shapes.
-      this.issueServiceCall({ id, service: ROSAPI_GET_TIME, args: {} }, 5_000, start, {
-        // No `reportLatency` here: `handleServiceResponse` reports every
-        // matched response frame generically, and the probe's call is an
-        // ordinary entry in that map. Reporting again here counted each probe
-        // twice.
-        resolve: () => {},
-        reject: (err) => this.latchOffLatencyProbe(err.message),
-        onTimeout: () =>
-          this.latchOffLatencyProbe(
-            'no response within 5s, which usually means a restrictive services_glob dropped the call',
-          ),
-      });
-    }, this.latencyProbeMs);
-  }
-
-  /**
-   * Stop the probe for the rest of the connection and say why, once. A
-   * failure here is a property of the server rather than of this tick: a
-   * `services_glob` that blocks `/rosapi/get_time` blocks every retry too, so
-   * an unexpected absence costs one log line instead of one every interval
-   * forever. Reached from both failure shapes, an explicit failure frame and
-   * the silent drop that produces no frame at all, which is why it guards on
-   * the timer rather than logging unconditionally.
-   */
-  private latchOffLatencyProbe(reason: string): void {
-    if (!this.latencyProbeTimer) return;
-    this.log(
-      `Latency probe via /rosapi/get_time failed (${reason}); ` +
-        `probe disabled for this connection.`,
-    );
-    this.stopLatencyProbe();
-  }
-
-  private stopLatencyProbe(): void {
-    if (this.latencyProbeTimer) {
-      clearInterval(this.latencyProbeTimer);
-      this.latencyProbeTimer = null;
-    }
+  private sendLatencyProbe(attempt: LatencyProbeAttempt): (() => void) | null {
+    if (!this.ws || this.status !== 'connected') return null;
+    const id = `latency_probe:${++this.serviceCallCounter}`;
+    // No timeout here: the probe's own 5 s wait owns it, and drops this entry
+    // through the function returned below. No `reportLatency` either:
+    // `handleServiceResponse` reports every matched response frame, the
+    // probe's among them.
+    this.issueServiceCall({ id, service: ROSAPI_GET_TIME, args: {} }, null, Date.now(), {
+      resolve: () => attempt.answered(),
+      // Only "does not exist" says every retry will be refused too. Any other
+      // failure frame inside the probe's wait is the server answering: a
+      // round trip. rosbridge's own "Timeout exceeded" starts its 5 s when
+      // the call arrives, so it lands after the probe's wait, as a miss.
+      reject: (err) =>
+        isRosapiRefusal(ROSAPI_GET_TIME, err.message)
+          ? attempt.refused(err.message)
+          : attempt.answered(),
+      onTimeout: () => {},
+    });
+    return () => {
+      this.pendingServiceCalls.take(id);
+    };
   }
 
   // ── Private: cleanup ───────────────────────────────────────────────────
@@ -2621,9 +2600,9 @@ export class RosbridgeClient implements IProtocolClient {
     this.activeSubscriptions.clear();
 
     // Before the rejections below: a probe rejected with "Connection closed"
-    // would otherwise latch off and log a server fault that is not one. The
-    // next connection's onopen starts a new probe.
-    this.stopLatencyProbe();
+    // would otherwise stop the probe and log a server fault that is not one.
+    // The next connection's onopen starts a new probe.
+    this.latencyProbe.stop();
     this.stopRosapiConfirm();
     this.pendingServiceCalls.rejectAll('Connection closed');
 

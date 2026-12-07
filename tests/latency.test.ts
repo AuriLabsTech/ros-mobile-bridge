@@ -315,27 +315,99 @@ describe('onLatency — passive measurement from real round trips', () => {
       });
     });
 
-    it('latches the probe off when the call is dropped silently, with no failure frame', async () => {
-      // The failure mode the latch was written for produces no frame at all.
+    it('latches the probe off after three silent drops in a row, with no failure frame', async () => {
       // A restrictive `services_glob` makes rosbridge answer nothing, so the
-      // 5 s guard is the only observer. A guard that drops the pending entry
-      // without rejecting it never runs the latch, so the probe re-fires every
-      // interval for the life of the connection, which is exactly the "an error
-      // every interval forever" its own TSDoc promises to avoid.
+      // 5 s wait is the only observer. One silent wait cannot tell that from
+      // a slow answer, so the probe stops after three in a row: three calls
+      // and one log line, not a call every interval forever.
       await withFakeTimers(async () => {
-        const { socket } = await connected({ discoveryRefreshMs: 0 });
+        const { client, socket } = await connected({ discoveryRefreshMs: 0 });
+        const logs: string[] = [];
+        client.onLog((l) => logs.push(l));
 
-        await vi.advanceTimersByTimeAsync(30_000);
-        expect(lastCall(socket, '/rosapi/get_time')).toBeDefined();
-
-        // No response of any kind. Past the 5 s guard, and well past several
-        // further probe intervals.
-        await vi.advanceTimersByTimeAsync(5 * 60_000);
+        // No response of any kind, well past several probe intervals.
+        await vi.advanceTimersByTimeAsync(10 * 60_000);
 
         const calls = socket.sentJson.filter(
           (m) => m.op === 'call_service' && m.service === '/rosapi/get_time',
         );
-        expect(calls).toHaveLength(1);
+        expect(calls).toHaveLength(3);
+        expect(logs.filter((l) => l.includes('probe disabled'))).toHaveLength(1);
+      });
+    });
+
+    it('a failure frame other than "does not exist" counts as an answer and restarts the miss count', async () => {
+      // A server that answers with a failure still answered: the round trip
+      // completed. Only "does not exist" says every retry will be refused.
+      await withFakeTimers(async () => {
+        const { client, socket } = await connected({ discoveryRefreshMs: 0 });
+        const logs: string[] = [];
+        client.onLog((l) => logs.push(l));
+        const probes = (): number =>
+          socket.sentJson.filter((m) => m.op === 'call_service' && m.service === '/rosapi/get_time')
+            .length;
+
+        // Two silent misses.
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(probes()).toBe(2);
+
+        // The third probe is answered with a failure inside its 5 s wait.
+        await vi.advanceTimersByTimeAsync(30_000);
+        const failed = lastCall(socket, '/rosapi/get_time')!;
+        await vi.advanceTimersByTimeAsync(1_000);
+        socket.simulateMessage(
+          JSON.stringify({
+            op: 'service_response',
+            id: failed.id,
+            result: false,
+            values: 'Service call failed',
+          }),
+        );
+        await flush();
+
+        // Two more silent misses. Had the failure counted as a miss, the
+        // probe would have stopped after the third probe; had it not restarted
+        // the count, after the fourth.
+        await vi.advanceTimersByTimeAsync(59_000);
+        expect(probes()).toBe(5);
+        await vi.advanceTimersByTimeAsync(30_000);
+        expect(probes()).toBe(6);
+        expect(logs.filter((l) => l.includes('probe disabled'))).toEqual([]);
+      });
+    });
+
+    it('one answer slower than 5 s does not stop the probe', async () => {
+      // A Wi-Fi stall of about 6 s without a close. Up to 0.1.21 the single
+      // missed wait switched the probe off until the next reconnect.
+      await withFakeTimers(async () => {
+        const samples: number[] = [];
+        const { socket } = await connected({
+          onLatency: (ms) => samples.push(ms),
+          discoveryRefreshMs: 0,
+        });
+        const answer = (id: string): void =>
+          socket.simulateMessage(
+            JSON.stringify({
+              op: 'service_response',
+              id,
+              result: true,
+              values: { time: { secs: 1, nsecs: 0 } },
+            }),
+          );
+
+        await vi.advanceTimersByTimeAsync(30_000);
+        const slow = lastCall(socket, '/rosapi/get_time')!;
+        await vi.advanceTimersByTimeAsync(6_000);
+        answer(slow.id); // too late to time
+        await flush();
+
+        // The link is back: the next probe goes out and is timed.
+        await vi.advanceTimersByTimeAsync(24_000);
+        const next = lastCall(socket, '/rosapi/get_time')!;
+        expect(next.id).not.toBe(slow.id);
+        answer(next.id);
+        await flush();
+        expect(samples).toHaveLength(1);
       });
     });
 

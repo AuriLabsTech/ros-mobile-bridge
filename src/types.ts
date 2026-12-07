@@ -1223,12 +1223,17 @@ export interface ProtocolClientOptions {
    * trip. Defaults to `30000`. Pass `0` to disable the probe.
    *
    * - **rosbridge**: drives a `/rosapi/get_time` probe, a payload-free
-   *   read-only call that carries no graph data. The probe latches off for
-   *   the rest of the connection after a single failed call.
+   *   read-only call that carries no graph data.
    * - **Foxglove WebSocket**: no effect, and this is a property of the
    *   protocol rather than of this implementation. Every correlated
    *   read-only round trip Foxglove WS v1 offers makes the bridge write a
    *   log line on the robot for every probe.
+   *
+   * Each probe waits 5 s for its answer. The probe stops for the rest of the
+   * connection, with one log line, when the server says the probe's service
+   * does not exist, or after 3 probes in a row go unanswered within those
+   * 5 s; one answer starts that count again, so a stall of a few seconds does
+   * not stop it. The next connection starts it again.
    *
    * This governs only the idle probe. {@link ProtocolClientOptions.onLatency}
    * still fires for real round trips on every transport with this set to `0`.
