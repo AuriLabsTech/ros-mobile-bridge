@@ -854,6 +854,26 @@ describe.runIf(RMW === 'rmw_zenoh_cpp')('ZenohClient publish against rmw_zenohd'
     expect(printed).toMatch(/angular:[\s\S]*z: -0\.25/);
   }, 40_000);
 
+  // ADR 0030 decision 7, step 3, publishing: lifecycle_msgs is neither
+  // supplied nor bundled, so the definition comes from the echo node's own
+  // description, the node that subscribes to it. Publishes made while that
+  // node is asked are dropped. Humble has no description service.
+  it.skipIf(ROS_DISTRO === 'humble')(
+    "the robot receives a type no text covers, through its subscriber node's own description",
+    async () => {
+      const client = await connected();
+      const printed = await echoedOnRobot(
+        client,
+        '/zenoh_pub_described',
+        'lifecycle_msgs/msg/State',
+        { id: 3, label: 'active' },
+      );
+      expect(printed).toMatch(/id: 3/);
+      expect(printed).toMatch(/label: active/);
+    },
+    40_000,
+  );
+
   it('the robot sees the client as the publisher of its topic', async () => {
     const client = await connected();
     client.ensureAdvertised('/zenoh_pub_info', 'std_msgs/msg/String');

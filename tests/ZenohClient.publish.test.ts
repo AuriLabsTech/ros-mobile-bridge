@@ -260,12 +260,30 @@ describe('publish: the PUT', () => {
       endpoint('subscriber', '/cmd', STRING_DDS, OTHER_HASH),
     );
     c.publish('/cmd', 'std_msgs/msg/String', { data: 'x' });
+    // The robot is asked for its own description first; talker offers none.
+    await vi.advanceTimersByTimeAsync(0);
     c.publish('/cmd', 'std_msgs/msg/String', { data: 'y' });
     expect(puts(router.ws)).toEqual([]);
     expect(publisherTokens(router.ws)).toEqual([]);
     const named = warnings.filter((w) => w.includes(OTHER_HASH));
     expect(named).toHaveLength(1);
     expect(named[0]).toContain('std_msgs/msg/String');
+    expect(named[0]).toContain("the robot's own description could not be used");
+  });
+
+  it("drops the publish when only another topic carries the definition's hash: the topic's listener would not hear it", async () => {
+    const { c } = client();
+    const router = await connected(
+      c,
+      ...JAZZY,
+      endpoint('subscriber', '/cmd', STRING_DDS, OTHER_HASH),
+      endpoint('publisher', '/elsewhere', STRING_DDS, STRING_HASH),
+    );
+    c.publish('/cmd', 'std_msgs/msg/String', { data: 'x' });
+    await vi.advanceTimersByTimeAsync(0);
+    c.publish('/cmd', 'std_msgs/msg/String', { data: 'y' });
+    expect(puts(router.ws)).toEqual([]);
+    expect(publisherTokens(router.ws)).toEqual([]);
   });
 
   it("uses the supplied schema text over the bundle's", async () => {
@@ -484,6 +502,9 @@ describe('publish: the MP token', () => {
     router.declare(50, endpoint('subscriber', '/cmd', STRING_DDS, OTHER_HASH));
     expect(sentMessages(router.ws)).toContainEqual({ kind: 'u-token', id: first!.id });
     c.publish('/cmd', 'std_msgs/msg/String', { data: 'x' });
+    // The robot is asked for its own description first; talker offers none.
+    await vi.advanceTimersByTimeAsync(0);
+    c.publish('/cmd', 'std_msgs/msg/String', { data: 'y' });
     expect(puts(router.ws)).toEqual([]);
     expect(warnings.filter((w) => w.includes(OTHER_HASH))).toHaveLength(1);
   });

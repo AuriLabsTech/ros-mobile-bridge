@@ -378,6 +378,34 @@ interface PublishRefusal {
   why: string;
 }
 
+/**
+ * Why publishes of `rosType` are dropped when no definition serves: none is
+ * held, or the one held has hash `unmatched`, not one of `robotHashes`; and
+ * the robot's own description could not stand in, for the reason
+ * `robotSaid` when it was asked.
+ */
+function noPublishDefinition(
+  rosType: string,
+  robotHashes: ReadonlySet<string>,
+  unmatched: string | null,
+  robotSaid: string | null,
+): PublishRefusal {
+  const robot =
+    robotSaid === null ? '' : ` (the robot's own description could not be used: ${robotSaid})`;
+  if (unmatched === null) {
+    return {
+      reason: 'no definition',
+      why: `no definition of ${rosType} is known${robot}; supply it in schemaTexts`,
+    };
+  }
+  return {
+    reason: 'hash',
+    why:
+      `the robot's type hash for ${rosType} is ${[...robotHashes].sort().join(', ')}, ` +
+      `and the definition this client holds has ${unmatched}${robot}`,
+  };
+}
+
 /** `pkg/msg/Name` for a message type named in two or three parts, else `null`. */
 function threePartMessageType(schemaName: string): string | null {
   const dds = ddsTypeName(schemaName, 'msg');
@@ -478,11 +506,15 @@ function sessionEndError(cause: SessionEnd): Error {
  * needs each type's definition: a text from `schemaTexts`, the bundled
  * standard types, or, on Jazzy and later, the robot's own description of
  * the type. That last one is asked of the nodes that publish the topic or
- * serve the service, all at once, and each may take up to 5 s to answer.
- * Meanwhile a `subscribe()` stays `'pending'` and delivers nothing, and a
- * `callService()` waits inside its own `timeoutMs`. Supplying the type in
- * `schemaTexts` skips the wait. When no node can describe the type, the
- * subscription delivers raw bytes and warns once with the robot's reason.
+ * serve the service (for a publish, the nodes that use the type on any
+ * topic), all at once, and each may take up to 5 s to answer. Meanwhile a
+ * `subscribe()` stays `'pending'` and delivers nothing, a `callService()`
+ * waits inside its own `timeoutMs`, and a `publish()` is dropped with one
+ * warning, never sent late: call `ensureAdvertised()` early to start the
+ * ask before the first publish. Supplying the type in `schemaTexts` skips
+ * the wait. When no node can describe the type, the subscription delivers
+ * raw bytes and warns once with the robot's reason, and publishes stay
+ * dropped with one warning naming it.
  */
 export class ZenohClient implements IProtocolClient {
   private readonly logger: ProtocolLogger;
@@ -599,12 +631,18 @@ export class ZenohClient implements IProtocolClient {
         ROBOT_DESCRIPTION_TIMEOUT_MS,
         (message) => new RobotAskTimeout(message),
       ),
-    () => this.refreshSubscriptions(),
+    () => {
+      // Each step runs, and each one's error is logged: a second throw
+      // must not hide the first.
+      try {
+        this.refreshSubscriptions();
+      } catch (err) {
+        this.logger.error("[ZenohClient] Acting on the robot's description answer failed:", err);
+      }
+      this.routeWaitingPublishers();
+    },
     (err) =>
-      this.logger.error(
-        "[ZenohClient] Refreshing subscriptions after the robot's description answer failed:",
-        err,
-      ),
+      this.logger.error("[ZenohClient] Acting on the robot's description answer failed:", err),
   );
   /** The next entity id within this client's node, for its endpoint tokens. */
   private nextEntityId = 1;
@@ -1001,14 +1039,28 @@ export class ZenohClient implements IProtocolClient {
   }
 
   /**
+   * After the robot answered for a type: each publisher still waiting for a
+   * route looks again, so an `ensureAdvertised` topic declares its token
+   * before the app's next publish.
+   */
+  private routeWaitingPublishers(): void {
+    const session = this.session;
+    if (!session) return;
+    for (const pub of this.publishers.values()) {
+      if (pub.route === null) this.routeFor(pub, session, 'quiet');
+    }
+  }
+
+  /**
    * Whether a publisher's data key still names a type hash the robot can
    * read: with no robot endpoint of the type, the computed hash stands; once
-   * one appears, its hash must be among theirs, as in `publishDefinition`.
+   * one appears, its hash must be among those the topic may publish under
+   * (`publishHashes`), as in `publishDefinition`.
    */
   private hashStillValid(key: string): boolean {
     const data = parseDataKey(key);
     if (!data || data.hashForm !== 'rihs01') return true;
-    const robot = this.graph.typeHashes(data.ddsType);
+    const robot = this.graph.publishHashes(data.ddsType, data.name);
     return robot.size === 0 || robot.has(data.hashSegment);
   }
 
@@ -1787,6 +1839,8 @@ export class ZenohClient implements IProtocolClient {
       warned: null,
     };
     this.publishers.set(topic, pub);
+    // The app acting is what lets a node that timed out be asked again.
+    this.robotDefinitions.forgetTimeouts();
     this.routeFor(pub, this.session!, 'quiet');
     return pub;
   }
@@ -1852,9 +1906,11 @@ export class ZenohClient implements IProtocolClient {
     quietBeforeGraph: 'quiet' | 'warn',
   ): ZenohPublisher['route'] {
     const naming = this.publishNaming(pub.schemaName);
-    const settled = 'reason' in naming ? naming : this.publishDefinition(naming);
+    const settled = 'reason' in naming ? naming : this.publishDefinition(naming, pub.topic);
     if ('reason' in settled) {
-      if (settled.reason !== 'not read' || quietBeforeGraph === 'warn') {
+      // Waiting on the graph or on the robot's answer drops nothing yet.
+      const waiting = settled.reason === 'not read' || settled.reason === 'asking';
+      if (!waiting || quietBeforeGraph === 'warn') {
         this.publishWarning(pub, settled.reason, settled.why);
       }
       return null;
@@ -1928,15 +1984,18 @@ export class ZenohClient implements IProtocolClient {
   }
 
   /**
-   * The definition to encode with and the hash segment to publish under: on
-   * Jazzy and later one the robot's endpoints carry for the type, which the
-   * definition must match, else the one computed from it.
+   * The definition to encode with and the hash segment to publish `topic`
+   * under: on Jazzy and later one the robot's endpoints carry for the type,
+   * the topic's own first (`publishHashes`), which the definition must
+   * match, else the one computed from it.
    */
   private publishDefinition(
     naming: PublishNaming,
+    topic: string,
   ): (PublishNaming & { hashSegment: string; defs: MessageDefinition[] }) | PublishRefusal {
     const { ddsType, rosType, form } = naming;
-    const robotHashes = form === 'rihs01' ? this.graph.typeHashes(ddsType) : new Set<string>();
+    const robotHashes =
+      form === 'rihs01' ? this.graph.publishHashes(ddsType, topic) : new Set<string>();
     let unmatched: string | null = null;
     const accept =
       robotHashes.size === 0
@@ -1949,25 +2008,79 @@ export class ZenohClient implements IProtocolClient {
           };
     const variant = form === 'unsupported' ? 'humble' : 'current';
     const local = this.schemaSources.local(rosType, variant, accept);
-    if (!local && unmatched === null) {
-      return {
-        reason: 'no definition',
-        why: `no definition of ${rosType} is known; supply it in schemaTexts`,
-      };
-    }
-    if (!local) {
-      return {
-        reason: 'hash',
-        why:
-          `the robot's type hash for ${rosType} is ${[...robotHashes].sort().join(', ')}, ` +
-          `and the definition this client holds has ${unmatched}`,
-      };
-    }
+    if (!local) return this.robotPublishDefinition(naming, robotHashes, unmatched);
     const hashSegment = form === 'unsupported' ? TYPE_HASH_NOT_SUPPORTED : local.typeHash?.();
     if (!hashSegment) {
       return { reason: 'no hash', why: `the type hash of ${rosType} could not be computed` };
     }
     return { ...naming, hashSegment, defs: local.defs };
+  }
+
+  /**
+   * The robot's own description of `rosType` to publish with, when no
+   * supplied or bundled text serves (ADR 0030 decision 7, step 3), asked of
+   * the nodes that use the type, on any topic, under each of `robotHashes`
+   * (the topic's own, when it has any: `publishHashes`). While they are asked, a refusal
+   * that drops the publish: a late command is worse than a dropped one, so
+   * nothing is held to send later. With no hash on the robot for the type
+   * (Humble, or no endpoint of it) there is nothing to ask. `unmatched` is
+   * the hash of a definition held that the robot's hashes refused, if any.
+   */
+  private robotPublishDefinition(
+    naming: PublishNaming,
+    robotHashes: ReadonlySet<string>,
+    unmatched: string | null,
+  ): (PublishNaming & { hashSegment: string; defs: MessageDefinition[] }) | PublishRefusal {
+    const { rosType } = naming;
+    const robot = this.robotDescriptionFor(naming.ddsType, rosType, robotHashes);
+    if (robot === null || 'said' in robot) {
+      return noPublishDefinition(rosType, robotHashes, unmatched, robot?.said ?? null);
+    }
+    if (!('reason' in robot)) return { ...naming, ...robot };
+    if (unmatched === null) return robot;
+    // A text is held: the warning says why it does not serve, not that none is known.
+    return {
+      reason: robot.reason,
+      why:
+        `the definition this client holds of ${rosType} has ${unmatched}, not the robot's ` +
+        `type hash, and the robot's nodes are being asked for theirs ` +
+        `(up to ${ROBOT_DESCRIPTION_TIMEOUT_MS / 1000} s)`,
+    };
+  }
+
+  /**
+   * The robot's description of `rosType` under one of `robotHashes`, a
+   * refusal while its nodes are asked, what they said when none could
+   * describe it, or `null` when there is no hash to ask by.
+   */
+  private robotDescriptionFor(
+    ddsType: string,
+    rosType: string,
+    robotHashes: ReadonlySet<string>,
+  ): { hashSegment: string; defs: MessageDefinition[] } | PublishRefusal | { said: string } | null {
+    if (robotHashes.size === 0) return null;
+    const said: string[] = [];
+    const unasked: { hash: string; nodes: string[] }[] = [];
+    for (const hash of [...robotHashes].sort()) {
+      const nodes = this.graph.typeUsers(ddsType, hash);
+      const answer = this.robotDefinitions.settled(rosType, hash, nodes);
+      if (answer === undefined) unasked.push({ hash, nodes });
+      else if ('unreadable' in answer) said.push(answer.unreadable);
+      else {
+        const defs = answer.sources.local(rosType)?.defs;
+        if (defs) return { hashSegment: hash, defs };
+      }
+    }
+    if (unasked.length === 0) return { said: said.join('; ') || 'no description' };
+    for (const { hash, nodes } of unasked) {
+      void this.robotDefinitions.lookup(rosType, hash, nodes);
+    }
+    return {
+      reason: 'asking',
+      why:
+        `${rosType} is not known to this client, and the robot's nodes are being asked ` +
+        `for its definition (up to ${ROBOT_DESCRIPTION_TIMEOUT_MS / 1000} s)`,
+    };
   }
 
   /** Warn that publishes on `pub` are dropped, once per `reason`. */

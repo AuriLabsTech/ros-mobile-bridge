@@ -30,7 +30,7 @@ import {
 } from '../src/rmwZenoh/keyexpr';
 import { ByteReader } from '../src/zenoh/codec';
 import { readExtensions } from '../src/zenoh/extensions';
-import { readNetworkMessage } from '../src/zenoh/network';
+import { readNetworkMessage, readPushBody } from '../src/zenoh/network';
 import { readTransportMessage } from '../src/zenoh/transport';
 import type { ProtocolClientOptions } from '../src/types';
 import {
@@ -118,10 +118,15 @@ interface SentRequest {
   attachment: Uint8Array | null;
 }
 
-/** Every REQUEST in the client's frames, and the keys of the tokens it declared. */
-function sent(ws: MockWebSocket): { requests: SentRequest[]; tokens: string[] } {
+/** Every REQUEST and PUT in the client's frames, and the keys of the tokens it declared. */
+function sent(ws: MockWebSocket): {
+  requests: SentRequest[];
+  tokens: string[];
+  puts: { key: string; payload: Uint8Array }[];
+} {
   const requests: SentRequest[] = [];
   const tokens: string[] = [];
+  const puts: { key: string; payload: Uint8Array }[] = [];
   for (const buf of ws.sentBinary) {
     const r = new ByteReader(new Uint8Array(buf));
     let t: ReturnType<typeof readTransportMessage>;
@@ -137,10 +142,11 @@ function sent(ws: MockWebSocket): { requests: SentRequest[]; tokens: string[] } 
         continue;
       }
       const m = readNetworkMessage(r);
+      if (m.kind === 'push') puts.push({ key: m.wire.suffix, payload: readPushBody(r).payload });
       if (m.kind === 'declare' && m.decl.kind === 'd-token') tokens.push(m.decl.wire.suffix);
     }
   }
-  return { requests, tokens };
+  return { requests, tokens, puts };
 }
 
 /** A REQUEST carrying a QUERY, as `encodeQuery` writes it. */
@@ -1006,6 +1012,196 @@ describe("the robot's own description", () => {
     const dock = cdrPayloadCodec(parseRosMsgDef('string name\nuint32 bay', { ros2: true }));
     router.put(`${DOMAIN}/dock_cam/${DOCK_DDS}/${DOCK_HASH}`, dock.encode({ name: 'a', bay: 4 }));
     expect(got).toEqual([{ name: 'a', bay: 4 }]);
+  });
+
+  describe('publishing', () => {
+    const DOCK = 'my_robot/msg/Dock';
+    const DOCK_DDS = 'my_robot::msg::dds_::Dock_';
+    const DOCK_HASH = typeHash(DOCK, 'string name\nuint32 bay', new Map())!;
+    const DOCK_KEY = `${DOMAIN}/dock/${DOCK_DDS}/${DOCK_HASH}`;
+    const DOCK_CODEC = cdrPayloadCodec(parseRosMsgDef('string name\nuint32 bay', { ros2: true }));
+    const DOCK_DESCRIPTION = described({
+      type_name: DOCK,
+      fields: [f('name', ft(17)), f('bay', ft(7))],
+    });
+    /** The node `server` listens on /dock. */
+    const DOCK_LISTENER = endpoint('subscriber', '/dock', DOCK_DDS, DOCK_HASH);
+    const refusal = (reason: string) =>
+      TD_RESPONSE.encode({
+        successful: false,
+        failure_reason: reason,
+        type_description: {
+          type_description: { type_name: '', fields: [] },
+          referenced_type_descriptions: [],
+        },
+        type_sources: [],
+        extra_information: [],
+      });
+    const dockPublishers = (router: Router) =>
+      sent(router.ws)
+        .tokens.map(parseLivelinessToken)
+        .filter((t) => t?.kind === 'publisher' && t.name === '/dock');
+
+    it("drops a publish while the listener's node is asked, then publishes with its description", async () => {
+      const { c, warnings } = client({ schemaTexts: {} });
+      const router = await connected(c, TD_SERVER, DOCK_LISTENER);
+      c.publish('/dock', DOCK, { name: 'early', bay: 1 });
+      const [ask] = requestsTo(router, TD_KEY);
+      expect(TD_REQUEST.decode(ask!.payload!)).toMatchObject({
+        message: { type_name: DOCK, type_hash: DOCK_HASH },
+      });
+      expect(sent(router.ws).puts).toEqual([]);
+      expect(warnings.filter((w) => w.includes('/dock'))).toHaveLength(1);
+      expect(warnings.find((w) => w.includes('/dock'))).toMatch(/asked for its definition/);
+      router.answer(ask!.rid, DOCK_DESCRIPTION);
+      await settle();
+      // The publish dropped while asking is never sent late.
+      expect(sent(router.ws).puts).toEqual([]);
+      c.publish('/dock', DOCK, { name: 'a', bay: 4 });
+      const { puts } = sent(router.ws);
+      expect(puts.map((p) => p.key)).toEqual([DOCK_KEY]);
+      expect(DOCK_CODEC.decode(puts[0]!.payload)).toEqual({
+        ok: true,
+        message: { name: 'a', bay: 4 },
+      });
+      expect(dockPublishers(router)).toHaveLength(1);
+      expect(requestsTo(router, TD_KEY)).toHaveLength(1);
+    });
+
+    it('ensureAdvertised starts the ask with no warning and declares the token on the answer', async () => {
+      const { c, warnings } = client({ schemaTexts: {} });
+      const router = await connected(c, TD_SERVER, DOCK_LISTENER);
+      c.ensureAdvertised('/dock', DOCK);
+      const [ask] = requestsTo(router, TD_KEY);
+      expect(ask).toBeDefined();
+      expect(warnings).toEqual([]);
+      expect(dockPublishers(router)).toEqual([]);
+      router.answer(ask!.rid, DOCK_DESCRIPTION);
+      await settle();
+      expect(dockPublishers(router)).toHaveLength(1);
+      expect(dockPublishers(router)[0]).toMatchObject({ hashSegment: DOCK_HASH });
+      c.publish('/dock', DOCK, { name: 'a', bay: 4 });
+      expect(sent(router.ws).puts.map((p) => p.key)).toEqual([DOCK_KEY]);
+      expect(warnings).toEqual([]);
+    });
+
+    it('asks a node that uses the type on another topic when nobody listens on the topic', async () => {
+      const { c } = client({ schemaTexts: {} });
+      const router = await connected(
+        c,
+        TD_SERVER,
+        endpoint('publisher', '/dock_state', DOCK_DDS, DOCK_HASH),
+      );
+      c.ensureAdvertised('/dock', DOCK);
+      router.answer(requestsTo(router, TD_KEY)[0]!.rid, DOCK_DESCRIPTION);
+      await settle();
+      c.publish('/dock', DOCK, { name: 'a', bay: 4 });
+      expect(sent(router.ws).puts.map((p) => p.key)).toEqual([DOCK_KEY]);
+    });
+
+    it("a supplied text the robot's hash refuses gives way to the robot's description", async () => {
+      const { c, warnings } = client({ schemaTexts: { [DOCK]: 'string name' } });
+      const router = await connected(c, TD_SERVER, DOCK_LISTENER);
+      c.publish('/dock', DOCK, { name: 'early' });
+      // The warning while asking says why the text held does not serve.
+      const asking = warnings.find((w) => w.includes('/dock'));
+      expect(asking).not.toMatch(/not known/);
+      expect(asking).toContain(typeHash(DOCK, 'string name', new Map())!);
+      router.answer(requestsTo(router, TD_KEY)[0]!.rid, DOCK_DESCRIPTION);
+      await settle();
+      c.publish('/dock', DOCK, { name: 'a', bay: 4 });
+      expect(sent(router.ws).puts.map((p) => p.key)).toEqual([DOCK_KEY]);
+    });
+
+    it("never publishes under a hash only another topic's node uses: the topic's listener would not hear it", async () => {
+      const OLD_HASH = typeHash(DOCK, 'string name', new Map())!;
+      const CAM_ZID = 'ab'.repeat(16);
+      const onCam = (kind: EndpointKind, name: string, ddsType: string, hash: string) =>
+        endpointToken({
+          node: node(CAM_ZID, 'cam'),
+          entityId: '1',
+          kind,
+          name,
+          ddsType,
+          hashSegment: hash,
+          qos: { ...DEFAULT_QOS },
+        });
+      const camKey = `${DOMAIN}/cam/get_type_description/${TD_DDS}/${TD_HASH}`;
+      const { c } = client({ schemaTexts: {} });
+      // `cam` runs an older build of Dock on another topic.
+      const router = await connected(
+        c,
+        TD_SERVER,
+        DOCK_LISTENER,
+        onCam('service-server', '/cam/get_type_description', TD_DDS, TD_HASH),
+        onCam('publisher', '/dock_state', DOCK_DDS, OLD_HASH),
+      );
+      c.ensureAdvertised('/dock', DOCK);
+      for (const ask of requestsTo(router, camKey)) {
+        router.answer(ask.rid, described({ type_name: DOCK, fields: [f('name', ft(17))] }));
+      }
+      router.answer(requestsTo(router, TD_KEY)[0]!.rid, refusal('Type not in use'));
+      await settle();
+      c.publish('/dock', DOCK, { name: 'a' });
+      expect(sent(router.ws).puts).toEqual([]);
+      expect(dockPublishers(router)).toEqual([]);
+    });
+
+    it('logs both errors when acting on an answer fails for subscriptions and for publishers', async () => {
+      const { c, errors } = client({ schemaTexts: {} });
+      const router = await connected(c, TD_SERVER, DOCK_LISTENER);
+      c.ensureAdvertised('/dock', DOCK);
+      const inner = c as unknown as {
+        refreshSubscriptions(): void;
+        routeWaitingPublishers(): void;
+      };
+      vi.spyOn(inner, 'refreshSubscriptions').mockImplementationOnce(() => {
+        throw new Error('subscriptions broke');
+      });
+      vi.spyOn(inner, 'routeWaitingPublishers').mockImplementationOnce(() => {
+        throw new Error('publishers broke');
+      });
+      router.answer(requestsTo(router, TD_KEY)[0]!.rid, DOCK_DESCRIPTION);
+      await settle();
+      expect(errors.join('\n')).toMatch(/subscriptions broke/);
+      expect(errors.join('\n')).toMatch(/publishers broke/);
+    });
+
+    it("drops publishes with one warning naming the robot's reason when no node can describe the type", async () => {
+      const { c, warnings } = client({ schemaTexts: {} });
+      const router = await connected(c, TD_SERVER, DOCK_LISTENER);
+      c.ensureAdvertised('/dock', DOCK);
+      router.answer(requestsTo(router, TD_KEY)[0]!.rid, refusal('Type not in use'));
+      await settle();
+      c.publish('/dock', DOCK, { name: 'a', bay: 4 });
+      c.publish('/dock', DOCK, { name: 'b', bay: 5 });
+      expect(sent(router.ws).puts).toEqual([]);
+      const named = warnings.filter((w) => w.includes('/dock'));
+      expect(named).toHaveLength(1);
+      expect(named[0]).toMatch(/schemaTexts/);
+      expect(named[0]).toMatch(/\/server: Type not in use/);
+      expect(requestsTo(router, TD_KEY)).toHaveLength(1);
+    });
+
+    it('asks a node that timed out again when the app advertises the topic again, never on its own', async () => {
+      const { c, warnings } = client({ schemaTexts: {} });
+      const router = await connected(c, TD_SERVER, DOCK_LISTENER);
+      c.ensureAdvertised('/dock', DOCK);
+      await vi.advanceTimersByTimeAsync(5_000);
+      c.publish('/dock', DOCK, { name: 'a', bay: 4 });
+      expect(warnings.find((w) => w.includes('/dock'))).toMatch(/timed out after 5000ms/);
+      await vi.advanceTimersByTimeAsync(10_000);
+      c.publish('/dock', DOCK, { name: 'a', bay: 4 });
+      expect(requestsTo(router, TD_KEY)).toHaveLength(1);
+      c.unadvertise('/dock');
+      c.ensureAdvertised('/dock', DOCK);
+      const asks = requestsTo(router, TD_KEY);
+      expect(asks).toHaveLength(2);
+      router.answer(asks[1]!.rid, DOCK_DESCRIPTION);
+      await settle();
+      c.publish('/dock', DOCK, { name: 'a', bay: 4 });
+      expect(sent(router.ws).puts.map((p) => p.key)).toEqual([DOCK_KEY]);
+    });
   });
 });
 

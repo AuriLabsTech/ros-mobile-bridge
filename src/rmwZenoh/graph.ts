@@ -196,6 +196,42 @@ export class RosGraph {
   }
 
   /**
+   * The type hashes a publisher of `ddsType` on `topic` may publish under:
+   * those the topic's own endpoints carry for the type, since a subscriber
+   * hears only the key with its exact hash; with none on the topic, every
+   * hash the robot carries for the type (`typeHashes`).
+   */
+  publishHashes(ddsType: string, topic: string): Set<string> {
+    const onTopic = new Set<string>();
+    for (const e of this.inDomain()) {
+      if (
+        (e.kind === 'publisher' || e.kind === 'subscriber') &&
+        e.name === topic &&
+        e.ddsType === ddsType &&
+        e.hashForm === 'rihs01'
+      ) {
+        onTopic.add(e.hashSegment);
+      }
+    }
+    return onTopic.size > 0 ? onTopic : this.typeHashes(ddsType);
+  }
+
+  /**
+   * The nodes on the domain in use with an endpoint of `ddsType` under
+   * `hashSegment`, on any topic or service, as fully qualified names, once
+   * each, sorted: the nodes that can describe the type.
+   */
+  typeUsers(ddsType: string, hashSegment: string): string[] {
+    const out = new Set<string>();
+    for (const e of this.inDomain()) {
+      if (e.kind !== 'node' && e.ddsType === ddsType && e.hashSegment === hashSegment) {
+        out.add(qualifiedNodeName(e.node.namespace, e.node.name));
+      }
+    }
+    return [...out].sort();
+  }
+
+  /**
    * Which clock the robot runs on. rclcpp and rclpy subscribe a node to
    * `/clock` exactly while its `use_sim_time` is true (research 2026-12-06),
    * so any robot node with a `/clock` subscriber makes the whole robot

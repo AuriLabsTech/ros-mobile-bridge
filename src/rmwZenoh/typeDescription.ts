@@ -221,7 +221,7 @@ export class RobotDefinitions {
 
   /**
    * Forget every node's timeout, so the next lookup that names the node asks
-   * it again. The client calls this on the app's own subscribe and call,
+   * it again. The client calls this on the app's own subscribe, advertise and call,
    * never on a timer: a timeout is no answer, but the library does not poll
    * a node that gave none. A refusal or an unusable description stays kept.
    */
