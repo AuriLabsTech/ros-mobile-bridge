@@ -24,7 +24,7 @@
 import type { MessageDefinition } from '@foxglove/message-definition';
 import { parse as parseRosMsgDef } from '@foxglove/rosmsg';
 import { getBundledServiceSchema } from './builtinSchemas';
-import { type ReachedText, typeHash } from './rmwZenoh/typeHash';
+import { type ReachedText, serviceTypeHash, typeHash } from './rmwZenoh/typeHash';
 import { stripInterfaceKind } from './schemaName';
 import { HUMBLE_VARIANTS, STANDARD_DEFINITIONS } from './standardDefinitions';
 
@@ -65,6 +65,14 @@ export interface LocalDefinitions {
    * (`rmwZenoh/typeHash.ts`).
    */
   typeHash?: () => string | null;
+  /**
+   * For a service side read from a text that holds the whole service (a
+   * supplied or standard `.srv` or `.action` file): the REP-2011 type hash
+   * of the service it belongs to, which its servers' `SS` tokens carry,
+   * computed at the first call. Absent on the parameter and action service
+   * sides of `builtinSchemas.ts`, whose texts are not the `.srv` files.
+   */
+  serviceTypeHash?: () => string | null;
 }
 
 type Kind = LocalDefinitions['kind'];
@@ -76,6 +84,8 @@ interface Unit {
   key: string;
   pkg: string;
   body: string;
+  /** For a service side: the service's 3-part name and both its sides. */
+  service?: { name: string; request: string; response: string };
 }
 
 /** A type another may refer to, under the 2-part name `MSG:` blocks use. */
@@ -152,6 +162,7 @@ const UUID: Block = {
 export class SchemaSources {
   private readonly parsed = new Map<string, LocalDefinitions>();
   private readonly supplied = new Map<string, LocalDefinitions | Missing>();
+  private readonly suppliedUnits = new Map<string, Unit>();
   private readonly warned = new Set<string>();
   private readonly standard = new Map<StandardVariant, StandardSet>();
   /** The supplied types others may refer to. */
@@ -172,6 +183,7 @@ export class SchemaSources {
     this.suppliedBlocks = blocksOf(units);
     for (const unit of units) {
       this.supplied.set(unit.name, parseUnit(unit, this.suppliedBlocks, 'supplied'));
+      this.suppliedUnits.set(unit.name, unit);
     }
   }
 
@@ -197,10 +209,15 @@ export class SchemaSources {
   ): LocalDefinitions | null {
     const fromSupplied = this.fromSupplied(schemaName, standard);
     if (fromSupplied && accept(fromSupplied)) return fromSupplied;
-    let found = this.parsed.get(schemaName) ?? bundledServiceSide(schemaName);
-    if (found) this.parsed.set(schemaName, found);
-    else if (standard) found = this.fromStandard(schemaName, standard);
-    return found && accept(found) ? found : null;
+    const serviceSide = this.parsed.get(schemaName) ?? bundledServiceSide(schemaName);
+    if (serviceSide) {
+      this.parsed.set(schemaName, serviceSide);
+      if (accept(serviceSide)) return serviceSide;
+    }
+    // The standard text of a parameter or action service holds the whole
+    // `.srv` file, so it can pass a type hash check the side above fails.
+    const fromStandard = standard ? this.fromStandard(schemaName, standard) : null;
+    return fromStandard && accept(fromStandard) ? fromStandard : null;
   }
 
   private standardSet(variant: StandardVariant): StandardSet {
@@ -257,6 +274,24 @@ export class SchemaSources {
     return found;
   }
 
+  /**
+   * A supplied type as read with the standard texts of `variant` where it
+   * needs them: when it refers to a type no supplied text defines, or when
+   * it is a service side that reads alone but whose other side needs a
+   * standard type for the service to be hashed.
+   */
+  private withStandardIfNeeded(
+    name: string,
+    stored: LocalDefinitions | Missing,
+    variant: StandardVariant,
+  ): LocalDefinitions | Missing {
+    if (!('defs' in stored)) return this.suppliedWithStandard(stored, variant);
+    if (stored.serviceTypeHash?.() !== null) return stored;
+    const unit = this.suppliedUnits.get(name)!;
+    const again = this.suppliedWithStandard({ missing: '', kind: unit.kind, unit }, variant);
+    return 'defs' in again ? again : stored;
+  }
+
   private fromSupplied(schemaName: string, standard?: StandardVariant): LocalDefinitions | null {
     let name = schemaName;
     if (schemaName.split('/').length === 2) {
@@ -270,8 +305,7 @@ export class SchemaSources {
     }
     const stored = this.supplied.get(name);
     if (!stored) return null;
-    const entry =
-      standard && !('defs' in stored) ? this.suppliedWithStandard(stored, standard) : stored;
+    const entry = standard ? this.withStandardIfNeeded(name, stored, standard) : stored;
     if ('defs' in entry) return entry;
     if (!this.warned.has(name)) {
       this.warned.add(name);
@@ -316,30 +350,42 @@ function unitsOf(key: string, raw: string, check = true): Unit[] {
     if (parts.length !== 2) {
       throw new TypeError(`schemaTexts: "${key}" is a service; its text needs one "---" line.`);
     }
+    const service = { name: key, request: parts[0]!, response: parts[1]! };
     return [
-      { name: `${key}_Request`, kind, key, pkg, body: parts[0]! },
-      { name: `${key}_Response`, kind, key, pkg, body: parts[1]! },
+      { name: `${key}_Request`, kind, key, pkg, body: parts[0]!, service },
+      { name: `${key}_Response`, kind, key, pkg, body: parts[1]!, service },
     ];
   }
   if (parts.length !== 3) {
     throw new TypeError(`schemaTexts: "${key}" is an action; its text needs two "---" lines.`);
   }
   const short = `${pkg}/${key.split('/')[2]!}`;
-  const unit = (suffix: string, body: string): Unit => ({
+  const unit = (suffix: string, body: string, service?: Unit['service']): Unit => ({
     name: `${key}${suffix}`,
     kind,
     key,
     pkg,
     body,
+    ...(service && { service }),
   });
+  const sendGoal = {
+    name: `${key}_SendGoal`,
+    request: `unique_identifier_msgs/UUID goal_id\n${short}_Goal goal`,
+    response: 'bool accepted\nbuiltin_interfaces/Time stamp',
+  };
+  const getResult = {
+    name: `${key}_GetResult`,
+    request: 'unique_identifier_msgs/UUID goal_id',
+    response: `int8 status\n${short}_Result result`,
+  };
   return [
     unit('_Goal', parts[0]!),
     unit('_Result', parts[1]!),
     unit('_Feedback', parts[2]!),
-    unit('_SendGoal_Request', `unique_identifier_msgs/UUID goal_id\n${short}_Goal goal`),
-    unit('_SendGoal_Response', 'bool accepted\nbuiltin_interfaces/Time stamp'),
-    unit('_GetResult_Request', 'unique_identifier_msgs/UUID goal_id'),
-    unit('_GetResult_Response', `int8 status\n${short}_Result result`),
+    unit('_SendGoal_Request', sendGoal.request, sendGoal),
+    unit('_SendGoal_Response', sendGoal.response, sendGoal),
+    unit('_GetResult_Request', getResult.request, getResult),
+    unit('_GetResult_Response', getResult.response, getResult),
     unit('_FeedbackMessage', `unique_identifier_msgs/UUID goal_id\n${short}_Feedback feedback`),
   ];
 }
@@ -442,15 +488,8 @@ function parseUnit(
   source: LocalSource,
 ): LocalDefinitions | Missing {
   const own = qualify(unit.body, unit.pkg);
-  const reached = new Map<string, Block>();
-  const queue = [...own.refs];
-  for (let ref = queue.shift(); ref; ref = queue.shift()) {
-    if (reached.has(ref.name)) continue;
-    const block = blocks.get(ref.name);
-    if (!block) return { missing: ref.written, kind: unit.kind, unit };
-    reached.set(ref.name, block);
-    queue.push(...block.refs);
-  }
+  const reached = reach(own.refs, blocks);
+  if ('missing' in reached) return { missing: reached.missing, kind: unit.kind, unit };
   const text = [own.body, ...[...reached.values()].map((b) => `MSG: ${b.name}\n${b.body}`)].join(
     SEP,
   );
@@ -460,7 +499,10 @@ function parseUnit(
       name: unit.name,
       kind: unit.kind,
       source,
-      ...(HASHED.test(unit.name) && { typeHash: hashOnce(unit, own.body, reached) }),
+      ...(HASHED.test(unit.name) && {
+        typeHash: once(() => typeHash(unit.name, own.body, reachedTexts(reached))),
+      }),
+      ...(unit.service && { serviceTypeHash: serviceHashOnce(unit.service, unit.pkg, blocks) }),
     };
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
@@ -468,25 +510,56 @@ function parseUnit(
   }
 }
 
-/** The type hash of a message read from these texts, computed at the first call. */
-function hashOnce(
-  unit: Unit,
-  body: string,
-  reached: ReadonlyMap<string, Block>,
+/** Every block `refs` reach, or the first reference no block defines, as written. */
+function reach(
+  refs: Qualified['refs'],
+  blocks: ReadonlyMap<string, Block>,
+): Map<string, Block> | { missing: string } {
+  const reached = new Map<string, Block>();
+  const queue = [...refs];
+  for (let ref = queue.shift(); ref; ref = queue.shift()) {
+    if (reached.has(ref.name)) continue;
+    const block = blocks.get(ref.name);
+    if (!block) return { missing: ref.written };
+    reached.set(ref.name, block);
+    queue.push(...block.refs);
+  }
+  return reached;
+}
+
+/** The reached blocks as the type hash reads them. */
+function reachedTexts(reached: ReadonlyMap<string, Block>): Map<string, ReachedText> {
+  return new Map(
+    [...reached].map(([name, block]): [string, ReachedText] => [
+      name,
+      { body: block.body, kind: KEY.exec(block.key)?.[1] === 'action' ? 'action' : 'msg' },
+    ]),
+  );
+}
+
+/** `compute`, run at the first call only. */
+function once(compute: () => string | null): () => string | null {
+  let value: string | null | undefined;
+  return () => (value === undefined ? (value = compute()) : value);
+}
+
+/**
+ * The type hash of the service a side belongs to, from both its sides,
+ * computed at the first call: `null` when either side reaches a type no
+ * block defines.
+ */
+function serviceHashOnce(
+  service: NonNullable<Unit['service']>,
+  pkg: string,
+  blocks: ReadonlyMap<string, Block>,
 ): () => string | null {
-  let hash: string | null | undefined;
-  return () => {
-    if (hash === undefined) {
-      const refs = new Map(
-        [...reached].map(([name, block]): [string, ReachedText] => [
-          name,
-          { body: block.body, kind: KEY.exec(block.key)?.[1] === 'action' ? 'action' : 'msg' },
-        ]),
-      );
-      hash = typeHash(unit.name, body, refs);
-    }
-    return hash;
-  };
+  return once(() => {
+    const request = qualify(service.request, pkg);
+    const response = qualify(service.response, pkg);
+    const reached = reach([...request.refs, ...response.refs], blocks);
+    if ('missing' in reached) return null;
+    return serviceTypeHash(service.name, request.body, response.body, reachedTexts(reached));
+  });
 }
 
 function bundledServiceSide(schemaName: string): LocalDefinitions | null {

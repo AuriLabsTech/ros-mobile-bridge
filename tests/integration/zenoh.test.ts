@@ -1244,6 +1244,71 @@ describe.runIf(RMW === 'rmw_zenoh_cpp')('ZenohClient services against rmw_zenohd
     });
   }, 60_000);
 
+  // Humble keys carry no type hash, so there is nothing to compute or check.
+  it.skipIf(ROS_DISTRO === 'humble')(
+    "computes the hash in the robot's SS tokens for SetBool and the parameter services",
+    async () => {
+      const client = await connected(SET_BOOL_TEXT);
+      await setBoolServer(client);
+      // Every type the server node serves, with the hash its SS token carries.
+      const robot = new Map<string, string>();
+      const live = await openLiveSession(inject('zenohUrl')!);
+      try {
+        const interest = live.session.interest('@ros2_lv/17/**', 'current');
+        await waitFor(() => live.finals.includes(interest), 5_000, 'the liveliness view');
+        for (const t of live.tokens) {
+          const e = parseLivelinessToken(t.key);
+          if (e?.kind === 'service-server' && e.node.name === 'zenoh_set_bool_server') {
+            robot.set(e.rosType, e.hashSegment);
+          }
+        }
+      } finally {
+        await live.shutdown();
+      }
+      const checked = [
+        'std_srvs/srv/SetBool',
+        'rcl_interfaces/srv/DescribeParameters',
+        'rcl_interfaces/srv/GetParameterTypes',
+        'rcl_interfaces/srv/GetParameters',
+        'rcl_interfaces/srv/ListParameters',
+        'rcl_interfaces/srv/SetParameters',
+        'rcl_interfaces/srv/SetParametersAtomically',
+      ];
+      expect(checked.filter((t) => !/^RIHS01_/.test(robot.get(t) ?? ''))).toEqual([]);
+
+      // The lookup a call makes, keeping every hash it weighed.
+      const sources = new SchemaSources(SET_BOOL_TEXT);
+      const wrong: Record<string, { computed: (string | null)[]; robot: string }> = {};
+      for (const type of checked) {
+        const hash = robot.get(type)!;
+        const computed: (string | null)[] = [];
+        const found = sources.local(`${type}_Request`, 'current', (f) => {
+          computed.push(f.serviceTypeHash?.() ?? null);
+          return f.serviceTypeHash?.() === hash;
+        });
+        if (!found) wrong[type] = { computed, robot: hash };
+      }
+      expect(wrong).toEqual({});
+    },
+    60_000,
+  );
+
+  // On Humble the text goes out as written, and the server it would reach
+  // is the fixture's /params/demo, which dies on a request it cannot read.
+  it.skipIf(ROS_DISTRO === 'humble')(
+    "a supplied text the robot's hash refuses gives way to the bundled one",
+    async () => {
+      // A GetParameters text the robot does not serve: sent as written, the
+      // server could not read it and the call would end with no answer.
+      const client = await connected({
+        'rcl_interfaces/srv/GetParameters': 'uint8 x\n---\nuint8 y',
+      });
+      await expect(
+        client.callService('/params/demo/get_parameters', { names: ['ro'] }),
+      ).resolves.toEqual({ values: [expect.objectContaining({ type: 2, integer_value: 7n })] });
+    },
+  );
+
   it('a call made right after connect() waits for the graph and goes out', async () => {
     const client = await connected();
     await expect(client.callService('/params/demo/list_parameters', {})).resolves.toHaveProperty(
@@ -1260,23 +1325,21 @@ describe.runIf(RMW === 'rmw_zenoh_cpp')('ZenohClient services against rmw_zenohd
     expect(Date.now() - started).toBeLessThan(10_000);
   });
 
-  it('a request the server cannot read ends in "no answer" at once, not at the timeout', async () => {
-    // A wrong request layout, one byte where GetParameters wants a string
-    // sequence: the server cannot deserialize it and sends no reply; the
-    // router ends the query (research 2026-10-20, round 2). Its own server
-    // process: an rclpy server dies on a request it cannot take (seen
-    // 2026-12-06 on Jazzy, RCLError "could not deserialize ROS message"),
-    // and the fixture's nodes must outlive this test.
-    const client = await connected({
-      'rcl_interfaces/srv/GetParameters': 'uint8 x\n---\nuint8 y',
-    });
+  it('a server that ends the call without a reply gives "no answer" at once, not at the timeout', async () => {
+    // A server that cannot read a request sends no reply, and the router
+    // ends the query (research 2026-10-20, round 2). On Jazzy and later the
+    // client no longer sends a text the server's type hash refuses, so this
+    // uses a server whose process exits on the request: no reply either.
+    // A request the server cannot read has no integration test any more. Its own
+    // server process, since the fixture's nodes must outlive this test.
+    const client = await connected();
     const waitForNode = await runScript('zenoh_fragile_server', [
-      'import rclpy',
+      'import os, rclpy',
       'from rclpy.node import Node',
       'from rcl_interfaces.srv import GetParameters',
       'rclpy.init()',
       "n = Node('zenoh_fragile_server')",
-      "n.create_service(GetParameters, '/zenoh_fragile', lambda req, resp: resp)",
+      "n.create_service(GetParameters, '/zenoh_fragile', lambda req, resp: os._exit(0))",
       'rclpy.spin(n)',
     ]);
     try {
@@ -1287,7 +1350,9 @@ describe.runIf(RMW === 'rmw_zenoh_cpp')('ZenohClient services against rmw_zenohd
         200,
       );
       const started = Date.now();
-      await expect(client.callService('/zenoh_fragile', { x: 1 })).rejects.toThrow(/no answer/);
+      await expect(client.callService('/zenoh_fragile', { names: ['x'] })).rejects.toThrow(
+        /no answer/,
+      );
       expect(Date.now() - started).toBeLessThan(5_000);
     } finally {
       await stopInBridge('zenoh_fragile_server');

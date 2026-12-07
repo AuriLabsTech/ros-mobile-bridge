@@ -15,6 +15,9 @@
  *
  * It reads the text, not the parsed definition, because the message parser
  * reads `byte` as `uint8` and the hash tells them apart.
+ *
+ * A service's hash ({@link serviceTypeHash}) is the one in its servers'
+ * `SS` tokens, so a call can be checked the same way.
  */
 
 import { sha256 } from './sha256';
@@ -66,8 +69,57 @@ interface Field {
 /** The text of a type another reaches, and the kind of file it is in. */
 export interface ReachedText {
   body: string;
-  /** `action` for an action's parts (`pkg/action/Nav_Goal`), else `msg`. */
-  kind: 'msg' | 'action';
+  /**
+   * `action` for an action's parts (`pkg/action/Nav_Goal`), `srv` for a
+   * service's, else `msg`.
+   */
+  kind: 'msg' | 'srv' | 'action';
+}
+
+/**
+ * `service_msgs/msg/ServiceEventInfo`, which every service's event message
+ * holds, as Jazzy defines it (its constants left out, as the hash leaves
+ * them out).
+ */
+const SERVICE_EVENT_INFO =
+  'uint8 event_type\nbuiltin_interfaces/Time stamp\nchar[16] client_gid\nint64 sequence_number';
+
+/**
+ * The type hash of service `name` (3-part: `pkg/srv/Type`, or
+ * `pkg/action/Type_SendGoal` for an action's service) from the texts of
+ * its request and response sides. ROS hashes a service as a type of three
+ * nested parts: the request, the response, and the event message
+ * `rosidl` generates for it (a `ServiceEventInfo` and at most one of each
+ * side). `refs` is as for {@link typeHash}, holding what either side
+ * reaches.
+ *
+ * @returns the hash, or `null` when a reached type is in neither `refs`
+ * nor the built-in time types.
+ */
+export function serviceTypeHash(
+  name: string,
+  request: string,
+  response: string,
+  refs: ReadonlyMap<string, ReachedText>,
+): string | null {
+  const [pkg, kind, type] = name.split('/') as [string, 'srv' | 'action', string];
+  const part = `${pkg}/${type}`;
+  const parts = new Map(refs);
+  parts.set(`${part}_Request`, { body: request, kind });
+  parts.set(`${part}_Response`, { body: response, kind });
+  parts.set(`${part}_Event`, {
+    body:
+      'service_msgs/ServiceEventInfo info\n' +
+      `${part}_Request[<=1] request\n${part}_Response[<=1] response`,
+    kind,
+  });
+  parts.set('service_msgs/ServiceEventInfo', { body: SERVICE_EVENT_INFO, kind: 'msg' });
+  return typeHash(
+    name,
+    `${part}_Request request_message\n${part}_Response response_message\n` +
+      `${part}_Event event_message`,
+    parts,
+  );
 }
 
 /**

@@ -19,7 +19,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
-import { type ReachedText, typeHash } from '../../src/rmwZenoh/typeHash';
+import { type ReachedText, serviceTypeHash, typeHash } from '../../src/rmwZenoh/typeHash';
 import { SchemaSources } from '../../src/schemaSources';
 
 const JAZZY: Record<string, string> = JSON.parse(
@@ -127,5 +127,100 @@ describe('typeHash', () => {
 
   it('returns null for a type that refers to one it was not given', () => {
     expect(typeHash('my_robot/msg/Dock', 'geometry_msgs/Pose pose', NONE)).toBeNull();
+  });
+});
+
+/**
+ * `jazzy-service-hashes.json` holds the hash ROS's own generator wrote for
+ * every bundled service type and the two `std_srvs` types the integration
+ * robot serves, read from the `.json` files a Jazzy install carries
+ * (`share/<pkg>/srv/<Type>.json`). The integration suite checks the same
+ * rules against the hashes in a Jazzy robot's `SS` tokens.
+ */
+const JAZZY_SERVICES: Record<string, string> = JSON.parse(
+  readFileSync(
+    fileURLToPath(new URL('../fixtures/rmw-zenoh/jazzy-service-hashes.json', import.meta.url)),
+    'utf8',
+  ),
+);
+
+describe('serviceTypeHash', () => {
+  it("gives ROS's hash of a service from its two sides", () => {
+    expect(
+      serviceTypeHash('std_srvs/srv/SetBool', 'bool data', 'bool success\nstring message', NONE),
+    ).toBe(JAZZY_SERVICES['std_srvs/srv/SetBool']);
+    expect(serviceTypeHash('std_srvs/srv/Trigger', '', 'bool success\nstring message', NONE)).toBe(
+      JAZZY_SERVICES['std_srvs/srv/Trigger'],
+    );
+  });
+
+  it('counts both sides: a change in the response changes the hash', () => {
+    expect(
+      serviceTypeHash('std_srvs/srv/SetBool', 'bool data', 'bool success\nstring note', NONE),
+    ).not.toBe(JAZZY_SERVICES['std_srvs/srv/SetBool']);
+  });
+
+  it('returns null for a side that refers to a type it was not given', () => {
+    expect(serviceTypeHash('my_robot/srv/Go', 'geometry_msgs/Pose pose', '', NONE)).toBeNull();
+  });
+
+  it('gives the Jazzy hash of every bundled service, through the lookup a call makes', () => {
+    const sources = new SchemaSources();
+    const bundled = Object.keys(JAZZY_SERVICES).filter((n) => !n.startsWith('std_srvs/'));
+    expect(bundled).toHaveLength(17);
+    for (const name of bundled) {
+      for (const side of ['Request', 'Response']) {
+        const hash = JAZZY_SERVICES[name]!;
+        const found = sources.local(
+          `${name}_${side}`,
+          'current',
+          (f) => f.serviceTypeHash?.() === hash,
+        );
+        expect(found?.serviceTypeHash?.(), `${name}_${side}`).toBe(hash);
+      }
+    }
+  });
+
+  it('gives a supplied service the hash of its text, on both sides', () => {
+    const sources = new SchemaSources({
+      'std_srvs/srv/SetBool': '# set it\nbool data # the value\n---\nbool success\nstring message',
+    });
+    for (const side of ['Request', 'Response']) {
+      expect(sources.local(`std_srvs/srv/SetBool_${side}`)?.serviceTypeHash?.()).toBe(
+        JAZZY_SERVICES['std_srvs/srv/SetBool'],
+      );
+    }
+  });
+
+  it('hashes a supplied service whose other side refers to a standard type', () => {
+    const sources = new SchemaSources({
+      'my_robot/srv/Go': 'string name\n---\ngeometry_msgs/Pose pose',
+      'my_robot/action/Nav': 'geometry_msgs/Pose target\n---\nbool ok\n---\nfloat32 progress',
+    });
+    for (const [request, response] of [
+      ['my_robot/srv/Go_Request', 'my_robot/srv/Go_Response'],
+      ['my_robot/action/Nav_SendGoal_Request', 'my_robot/action/Nav_SendGoal_Response'],
+    ] as const) {
+      const fromResponse = sources.local(response, 'current')?.serviceTypeHash?.();
+      expect(fromResponse, response).toMatch(/^RIHS01_[0-9a-f]{64}$/);
+      expect(sources.local(request, 'current')?.serviceTypeHash?.(), request).toBe(fromResponse);
+    }
+    // Without the standard texts (Foxglove, rosbridge) the side still reads.
+    expect(sources.local('my_robot/srv/Go_Request')?.defs).toBeDefined();
+  });
+
+  it('reads the types a supplied service refers to from the other supplied texts', () => {
+    const sources = new SchemaSources({
+      'my_robot/msg/Mode': 'uint8 id',
+      'my_robot/srv/Set': 'Mode mode\n---\nbool ok',
+    });
+    expect(sources.local('my_robot/srv/Set_Response')?.serviceTypeHash?.()).toBe(
+      serviceTypeHash(
+        'my_robot/srv/Set',
+        'my_robot/Mode mode',
+        'bool ok',
+        new Map([['my_robot/Mode', { body: 'uint8 id', kind: 'msg' as const }]]),
+      ),
+    );
   });
 });

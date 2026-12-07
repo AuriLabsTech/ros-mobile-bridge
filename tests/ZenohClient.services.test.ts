@@ -17,6 +17,7 @@ import { cdrPayloadCodec } from '../src/cdrPayload';
 import { ParameterServiceError, ServiceResponseDecodeError } from '../src/errors';
 import { ROBOT_NOW } from '../src/robotTime';
 import { readAttachment } from '../src/rmwZenoh/attachment';
+import { serviceTypeHash } from '../src/rmwZenoh/typeHash';
 import {
   DEFAULT_QOS,
   TYPE_HASH_NOT_SUPPORTED,
@@ -53,8 +54,16 @@ const URL = 'ws://robot.local:7448';
 const DOMAIN = 3;
 const GRAPH_INTEREST = 1;
 const ADD_DDS = 'example_interfaces::srv::dds_::AddTwoInts_';
-const ADD_HASH = `RIHS01_${'e1'.repeat(32)}`;
+/** The hash of the AddTwoInts text below, which a server of it carries. */
+const ADD_HASH = serviceTypeHash(
+  'example_interfaces/srv/AddTwoInts',
+  'int64 a\nint64 b',
+  'int64 sum',
+  new Map(),
+)!;
 const OTHER_HASH = `RIHS01_${'a'.repeat(64)}`;
+/** `rcl_interfaces/srv/ListParameters` on Jazzy (`fixtures/rmw-zenoh/jazzy-service-hashes.json`). */
+const LIST_HASH = 'RIHS01_3e6062bfbb27bfb8730d4cef2558221f51a11646d78e7bb30a1e83afac3aad9d';
 const TRIGGER_DDS = 'std_srvs::srv::dds_::Trigger_';
 const ADD_KEY = `${DOMAIN}/add_two_ints/${ADD_DDS}/${ADD_HASH}`;
 const SCHEMA_TEXTS = { 'example_interfaces/srv/AddTwoInts': 'int64 a\nint64 b\n---\nint64 sum' };
@@ -456,6 +465,74 @@ describe('callService: refusals before anything is sent', () => {
     await expect(call).resolves.toEqual({ sum: 3n });
   });
 
+  it("rejects naming both hashes when the definition held is not the server's type", async () => {
+    const { c } = client();
+    const router = await connected(
+      c,
+      endpoint('service-server', '/add_two_ints', ADD_DDS, OTHER_HASH),
+    );
+    const err: unknown = await c
+      .callService('/add_two_ints', { a: 1n, b: 2n })
+      .catch((e: unknown) => e);
+    expect(String(err)).toContain(`the robot's type hash for example_interfaces/srv/AddTwoInts`);
+    expect(String(err)).toContain(OTHER_HASH);
+    expect(String(err)).toContain(ADD_HASH);
+    expect(sent(router.ws).requests).toHaveLength(0);
+  });
+
+  it('rejects an empty request too when the definition held is not the server type', async () => {
+    const { c } = client();
+    const router = await connected(
+      c,
+      endpoint('service-server', '/add_two_ints', ADD_DDS, OTHER_HASH),
+    );
+    await expect(c.callService('/add_two_ints', {})).rejects.toThrow(OTHER_HASH);
+    expect(sent(router.ws).requests).toHaveLength(0);
+  });
+
+  it('names the hash the bundled text gives when the server carries another', async () => {
+    const LIST_DDS = 'rcl_interfaces::srv::dds_::ListParameters_';
+    const { c } = client();
+    await connected(c, endpoint('service-server', '/arm/list_parameters', LIST_DDS, OTHER_HASH));
+    const err: unknown = await c.callService('/arm/list_parameters', {}).catch((e: unknown) => e);
+    expect(String(err)).toContain(
+      `${OTHER_HASH}, and the definition this client holds has ${LIST_HASH}`,
+    );
+  });
+
+  it('says a hash could not be computed, not that it differs, when a referenced type is missing', async () => {
+    const GO_DDS = 'my_robot::srv::dds_::Go_';
+    const { c } = client({
+      schemaTexts: { 'my_robot/srv/Go': 'my_robot/Mode mode\n---\nbool ok' },
+    });
+    const router = await connected(c, endpoint('service-server', '/go', GO_DDS, OTHER_HASH));
+    const err: unknown = await c.callService('/go', {}).catch((e: unknown) => e);
+    expect(String(err)).toContain('the type hash of my_robot/srv/Go could not be computed');
+    expect(sent(router.ws).requests).toHaveLength(0);
+  });
+
+  it("a supplied text the server's hash refuses gives way to the bundled one", async () => {
+    const LIST_DDS = 'rcl_interfaces::srv::dds_::ListParameters_';
+    const { c } = client({
+      // depth read as uint32: not the type the robot serves.
+      schemaTexts: {
+        'rcl_interfaces/srv/ListParameters': 'string[] prefixes\nuint32 depth\n---\nbool ok',
+      },
+    });
+    const router = await connected(
+      c,
+      endpoint('service-server', '/controller/list_parameters', LIST_DDS, LIST_HASH),
+    );
+    void c
+      .callService('/controller/list_parameters', { prefixes: ['a'], depth: 1n })
+      .catch(() => {});
+    const req = lastRequest(router);
+    const bundled = cdrPayloadCodec(
+      parseRosMsgDef('string[] prefixes\nuint64 depth', { ros2: true }),
+    );
+    expect(hex(req.payload!)).toBe(hex(bundled.encode({ prefixes: ['a'], depth: 1n })));
+  });
+
   it('rejects a non-empty request when no definition of the type is known', async () => {
     const { c } = client({ schemaTexts: {} });
     const router = await connected(c, ADD_SERVER);
@@ -644,10 +721,10 @@ describe('parameters over callService (ADR 0021)', () => {
 
   it('listParameters queries the node list_parameters service and reads the names', async () => {
     const { c } = client();
-    const listKey = `${DOMAIN}/controller/list_parameters/${DESCRIBE_DDS}/${OTHER_HASH}`;
+    const listKey = `${DOMAIN}/controller/list_parameters/${DESCRIBE_DDS}/${LIST_HASH}`;
     const router = await connected(
       c,
-      endpoint('service-server', '/controller/list_parameters', DESCRIBE_DDS, OTHER_HASH),
+      endpoint('service-server', '/controller/list_parameters', DESCRIBE_DDS, LIST_HASH),
     );
     const names = c.listParameters('/controller');
     await settle();

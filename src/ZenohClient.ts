@@ -1938,11 +1938,14 @@ export class ZenohClient implements IProtocolClient {
       fail(target);
       return;
     }
-    const variant = hashForm(target.hashSegment) === 'unsupported' ? 'humble' : 'current';
-    const requestDefs = this.schemaSources.local(`${target.rosType}_Request`, variant)?.defs;
+    const sides = this.serviceDefinitions(target);
+    if (sides instanceof Error) {
+      fail(new Error(`Service "${call.service}" was not called: ${sides.message}`));
+      return;
+    }
     let payload: Uint8Array;
     try {
-      payload = encodeServiceRequest(call.service, target.rosType, requestDefs, request);
+      payload = encodeServiceRequest(call.service, target.rosType, sides.request, request);
     } catch (err) {
       fail(
         new Error(
@@ -1972,10 +1975,62 @@ export class ZenohClient implements IProtocolClient {
     // A send that throws (a socket refusing the write) fails this call alone:
     // the graph-ready pass that sent it goes on to the next waiting call.
     try {
-      call.rid = this.queryService(session, target, payload, client, callId, call, answeredWith);
+      call.rid = this.queryService(
+        session,
+        target,
+        payload,
+        sides.response,
+        client,
+        callId,
+        call,
+        answeredWith,
+      );
     } catch (err) {
       fail(err instanceof Error ? err : new Error(String(err)));
     }
+  }
+
+  /**
+   * The definitions of a service's two sides, each `undefined` when none
+   * is known. On Jazzy and later a definition is used only if the hash of
+   * its service is the one in the server's `SS` key, as for a topic (ADR
+   * 0030 decision 7); one that fails gives way to the next in the order.
+   * An `Error` when every definition found fails: the call would go out in
+   * a type the server does not serve.
+   */
+  private serviceDefinitions(
+    target: ServiceTarget,
+  ):
+    | { request: MessageDefinition[] | undefined; response: MessageDefinition[] | undefined }
+    | Error {
+    const form = hashForm(target.hashSegment);
+    const UNCOMPUTED = '';
+    let unmatched: string | null = null;
+    const accept =
+      form === 'rihs01'
+        ? (found: LocalDefinitions): boolean => {
+            // A text that is not the whole `.srv` file has no hash to weigh.
+            if (!found.serviceTypeHash) return false;
+            const hash = found.serviceTypeHash();
+            if (hash === target.hashSegment) return true;
+            unmatched ??= hash ?? UNCOMPUTED;
+            return false;
+          }
+        : undefined;
+    const variant = form === 'unsupported' ? 'humble' : 'current';
+    const request = this.schemaSources.local(`${target.rosType}_Request`, variant, accept);
+    const response = this.schemaSources.local(`${target.rosType}_Response`, variant, accept);
+    if (unmatched !== null && (!request || !response)) {
+      return new Error(
+        unmatched === UNCOMPUTED
+          ? `the type hash of ${target.rosType} could not be computed: its text refers to a ` +
+              'type no schema text defines. Supply that type in schemaTexts.'
+          : `the robot's type hash for ${target.rosType} is ${target.hashSegment}, and the ` +
+              `definition this client holds has ${unmatched}. Supply the text the robot's ` +
+              'server was built from in schemaTexts.',
+      );
+    }
+    return { request: request?.defs, response: response?.defs };
   }
 
   /** The query of one service call, its answers settling `call`. Returns its request id. */
@@ -1983,12 +2038,12 @@ export class ZenohClient implements IProtocolClient {
     session: ZenohSession,
     target: ServiceTarget,
     payload: Uint8Array,
+    responseDefs: MessageDefinition[] | undefined,
     client: ZenohServiceClient,
     callId: number,
     call: ZenohServiceCall,
     answeredWith: (error: Error) => void,
   ): number {
-    const variant = hashForm(target.hashSegment) === 'unsupported' ? 'humble' : 'current';
     return session.query(
       target.key,
       {
@@ -2004,10 +2059,6 @@ export class ZenohClient implements IProtocolClient {
         onReply: (_key, sample) => {
           if (!this.pendingServiceCalls.take(callId)) return;
           this.reportLatency(call.startedAt!);
-          const responseDefs = this.schemaSources.local(
-            `${target.rosType}_Response`,
-            variant,
-          )?.defs;
           try {
             call.resolve(decodeServiceResponse(call.service, responseDefs, sample.payload));
           } catch (err) {
