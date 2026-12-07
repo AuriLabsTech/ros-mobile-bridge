@@ -62,6 +62,14 @@ describe('background interval options', () => {
           expect(() => construct({ [field]: Number.POSITIVE_INFINITY })).toThrow();
         });
 
+        it(`${name} throws above the longest delay a timer can hold for ${field}`, () => {
+          // setInterval runs a delay above 2^31 - 1 ms about every 1 ms: a
+          // 30-day "almost never" would call the robot back to back.
+          expect(() => construct({ [field]: 2_147_483_648 })).toThrow(/no more than 2147483647/);
+          expect(() => construct({ [field]: 30 * 86_400_000 })).toThrow(/no more than/);
+          expect(() => construct({ [field]: 2_147_483_647 })).not.toThrow();
+        });
+
         it(`${name} accepts 0 (disabled) and any value at or above 1000 for ${field}`, () => {
           expect(() => construct({ [field]: 0 })).not.toThrow();
           expect(() => construct({ [field]: 1000 })).not.toThrow();

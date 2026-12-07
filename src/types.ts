@@ -459,6 +459,11 @@ export interface CallServiceOptions {
    * When omitted, the library's default timeout (30 s) applies. Foxglove
    * WebSocket and rosbridge send no wire field for it; Zenoh sends the 30 s,
    * plus the same 1 s, as the query's timeout.
+   *
+   * The value must be greater than zero and no more than `2147482647` ms
+   * (about 24.8 days: the longest delay a JavaScript timer holds, less the
+   * 1 s added above); any other value throws synchronously and nothing is
+   * sent.
    */
   timeoutMs?: number;
 }
@@ -1213,7 +1218,9 @@ export interface ProtocolClientOptions {
    *
    * A value above `0` but below `1000` throws synchronously at construction:
    * this timer issues service calls to the robot, and a sub-second interval
-   * is refused rather than clamped.
+   * is refused rather than clamped. So does a value above `2147483647`
+   * (about 24.8 days), which a JavaScript timer runs about every
+   * millisecond.
    */
   discoveryRefreshMs?: number;
 
@@ -1238,8 +1245,9 @@ export interface ProtocolClientOptions {
    * This governs only the idle probe. {@link ProtocolClientOptions.onLatency}
    * still fires for real round trips on every transport with this set to `0`.
    *
-   * A value above `0` but below `1000` throws synchronously at construction,
-   * on the same reasoning as {@link ProtocolClientOptions.discoveryRefreshMs}.
+   * A value above `0` but below `1000`, or above `2147483647`, throws
+   * synchronously at construction, on the same reasoning as
+   * {@link ProtocolClientOptions.discoveryRefreshMs}.
    */
   latencyProbeMs?: number;
 

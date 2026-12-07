@@ -56,24 +56,43 @@ export function connectAbortReason(
 }
 
 /**
+ * Internal: the longest delay `setTimeout` honours in browsers, Node and
+ * React Native, 2^31 - 1 ms (about 24.8 days). A longer delay does not wait
+ * longer: it fires after about 1 ms.
+ */
+export const LONGEST_TIMER_DELAY_MS = 2_147_483_647;
+
+/**
+ * Internal: the longest `timeoutMs` a request accepts, 1000 ms under
+ * {@link LONGEST_TIMER_DELAY_MS}. Both rosbridge's local backstop and Zenoh's
+ * router deadline add 1000 ms to the caller's value, and the sum must still
+ * fit one timer. One limit for every transport, so a value that works on
+ * one robot works on all of them.
+ */
+export const LONGEST_CALL_TIMEOUT_MS = LONGEST_TIMER_DELAY_MS - 1_000;
+
+/**
  * Internal: validate a caller-supplied `CallServiceOptions.timeoutMs`. The
  * contract (pinned in the changelog) is a synchronous throw for zero or
  * below: on rosbridge a non-positive wire `timeout` means an unbounded
  * server-side wait whose worker survives the client's disconnect — a
  * remotely triggerable leak — so the value must never reach the wire.
  * Non-finite values (NaN, Infinity) are rejected for the same reason: they
- * do not survive JSON serialization as numbers.
+ * do not survive JSON serialization as numbers. A value above
+ * {@link LONGEST_CALL_TIMEOUT_MS} is rejected because no timer can hold it:
+ * it would fire after about 1 ms instead of waiting longer.
  *
  * Not exported from the package entry point.
  */
 export function validateCallServiceTimeoutMs(timeoutMs: number | undefined): void {
   if (timeoutMs === undefined) return;
-  if (Number.isFinite(timeoutMs) && timeoutMs > 0) return;
+  if (Number.isFinite(timeoutMs) && timeoutMs > 0 && timeoutMs <= LONGEST_CALL_TIMEOUT_MS) return;
   throw new Error(
-    `callService options.timeoutMs must be a finite number of milliseconds ` +
-      `greater than zero; got ${timeoutMs}. On rosbridge a non-positive wire ` +
-      `timeout means an unbounded server-side wait that survives disconnect, ` +
-      `so it is never forwarded.`,
+    `options.timeoutMs must be a finite number of milliseconds ` +
+      `greater than zero and no more than ${LONGEST_CALL_TIMEOUT_MS} (about 24.8 days); ` +
+      `got ${timeoutMs}. On rosbridge a non-positive wire timeout means an unbounded ` +
+      `server-side wait that survives disconnect, so it is never forwarded; a longer ` +
+      `value does not fit a timer and would fire at once.`,
   );
 }
 
@@ -437,11 +456,15 @@ export function validateBackgroundIntervalMs(
 ): void {
   if (intervalMs === undefined) return;
   if (intervalMs === 0) return;
-  if (Number.isFinite(intervalMs) && intervalMs >= 1000) return;
+  if (Number.isFinite(intervalMs) && intervalMs >= 1000 && intervalMs <= LONGEST_TIMER_DELAY_MS) {
+    return;
+  }
   throw new Error(
     `ProtocolClientOptions.${optionName} must be 0 (disabled) or a finite ` +
-      `number of milliseconds of at least 1000; got ${intervalMs}. These ` +
+      `number of milliseconds of at least 1000 and no more than ` +
+      `${LONGEST_TIMER_DELAY_MS} (about 24.8 days); got ${intervalMs}. These ` +
       `timers issue service calls to the robot, so a sub-second interval is ` +
-      `refused rather than clamped.`,
+      `refused rather than clamped, and so is a longer one, which a timer ` +
+      `runs about every millisecond.`,
   );
 }

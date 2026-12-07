@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { FoxgloveClient } from '../src/FoxgloveClient';
 import { RosbridgeClient } from '../src/RosbridgeClient';
+import { LONGEST_CALL_TIMEOUT_MS } from '../src/errors';
 import {
   installMockWebSocket,
   withFakeTimers,
@@ -33,8 +34,12 @@ describe('RosbridgeClient callService per-call timeout', () => {
   it('forwards timeoutMs as the wire `timeout` field in seconds; omits the field without it', async () => {
     const { client, socket } = await connectedClient();
 
-    void client.callService('/with/timeout', {}, { timeoutMs: 2000 });
-    void client.callService('/without/timeout', {});
+    // Real timers: end both calls with the disconnect below, so the 3 s
+    // backstop never fires into a later test.
+    const calls = [
+      client.callService('/with/timeout', {}, { timeoutMs: 2000 }),
+      client.callService('/without/timeout', {}),
+    ].map((call) => call.catch(() => undefined));
 
     const withTimeout = socket.sentJson.find(
       (m) => m.op === 'call_service' && m.service === '/with/timeout',
@@ -47,6 +52,8 @@ describe('RosbridgeClient callService per-call timeout', () => {
     expect(withTimeout?.timeout).toBe(2);
     // Omitting the option preserves the pre-0.1.10 wire frame exactly.
     expect(withoutTimeout && 'timeout' in withoutTimeout).toBe(false);
+    await client.disconnect();
+    await Promise.all(calls);
   });
 
   it('arms a local backstop after the wire deadline plus a margin when no frame ever arrives', async () => {
@@ -122,6 +129,38 @@ describe('RosbridgeClient callService per-call timeout', () => {
     const framesAfter = socket.sentJson.filter((m) => m.op === 'call_service').length;
     expect(framesAfter).toBe(framesBefore);
   });
+
+  it('throws synchronously above the longest timeout a timer can hold, and never sends the frame', async () => {
+    const { client, socket } = await connectedClient();
+    const framesBefore = socket.sentJson.filter((m) => m.op === 'call_service').length;
+
+    // setTimeout runs any delay above 2^31 - 1 ms after about 1 ms, so a
+    // 30-day "wait as long as it takes" would reject almost at once.
+    expect(() => client.callService('/s', {}, { timeoutMs: LONGEST_CALL_TIMEOUT_MS + 1 })).toThrow(
+      `no more than ${LONGEST_CALL_TIMEOUT_MS}`,
+    );
+    expect(() => client.callService('/s', {}, { timeoutMs: 30 * 24 * 3_600_000 })).toThrow(
+      /timeoutMs/,
+    );
+
+    const framesAfter = socket.sentJson.filter((m) => m.op === 'call_service').length;
+    expect(framesAfter).toBe(framesBefore);
+    await client.disconnect();
+  });
+
+  it('keeps waiting at the longest accepted timeout, backstop margin included', async () => {
+    const { client } = await connectedClient();
+    let settled = false;
+    const call = client.callService('/s', {}, { timeoutMs: LONGEST_CALL_TIMEOUT_MS }).then(
+      () => (settled = true),
+      () => (settled = true),
+    );
+    // Real timers: an overflowing backstop would fire within about 1 ms.
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(settled).toBe(false);
+    await client.disconnect();
+    await call;
+  });
 });
 
 describe('FoxgloveClient callService per-call timeout', () => {
@@ -184,7 +223,23 @@ describe('FoxgloveClient callService per-call timeout', () => {
 
     expect(() => client.callService('/svc', {}, { timeoutMs: 0 })).toThrow(/timeoutMs/);
     expect(() => client.callService('/svc', {}, { timeoutMs: -1 })).toThrow(/timeoutMs/);
+    expect(() =>
+      client.callService('/svc', {}, { timeoutMs: LONGEST_CALL_TIMEOUT_MS + 1 }),
+    ).toThrow(`no more than ${LONGEST_CALL_TIMEOUT_MS}`);
 
     expect(socket.sentMessages.length).toBe(framesBefore);
+  });
+
+  it('keeps waiting at the longest accepted timeout', async () => {
+    const { client } = await connectedClient();
+    let settled = false;
+    const call = client.callService('/svc', {}, { timeoutMs: LONGEST_CALL_TIMEOUT_MS }).then(
+      () => (settled = true),
+      () => (settled = true),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(settled).toBe(false);
+    await client.disconnect();
+    await call;
   });
 });

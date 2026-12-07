@@ -15,6 +15,7 @@
  * disconnect()), because those depend on its protocol's handshake.
  */
 
+import { LONGEST_TIMER_DELAY_MS } from './errors';
 import type { ProtocolLogger } from './types';
 
 /** Attempts in one cycle before the client gives up, unless the app sets its own. */
@@ -25,9 +26,6 @@ const BASE_RECONNECT_DELAY_MS = 1_000;
 
 /** Longest delay between two attempts, unless the app sets its own. */
 const MAX_RECONNECT_DELAY_MS = 16_000;
-
-/** Longest delay setTimeout honours in browsers, Node and React Native: 2^31 - 1 ms. */
-const LONGEST_TIMER_DELAY_MS = 2_147_483_647;
 
 export interface ReconnectCycleOptions {
   /** Client name for the logger lines, such as `'FoxgloveClient'`. */

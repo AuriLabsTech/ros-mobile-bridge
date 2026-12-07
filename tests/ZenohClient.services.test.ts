@@ -16,7 +16,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { parse as parseRosMsgDef } from '@foxglove/rosmsg';
 import { ZenohClient } from '../src/ZenohClient';
 import { cdrPayloadCodec } from '../src/cdrPayload';
-import { ParameterServiceError, ServiceResponseDecodeError } from '../src/errors';
+import {
+  LONGEST_CALL_TIMEOUT_MS,
+  ParameterServiceError,
+  ServiceResponseDecodeError,
+} from '../src/errors';
 import { ROBOT_NOW } from '../src/robotTime';
 import { readAttachment } from '../src/rmwZenoh/attachment';
 import { serviceTypeHash, typeHash } from '../src/rmwZenoh/typeHash';
@@ -581,6 +585,9 @@ describe('callService: refusals before anything is sent', () => {
     const { c } = client();
     await connected(c, ADD_SERVER);
     expect(() => c.callService('/add_two_ints', {}, { timeoutMs: 0 })).toThrow();
+    expect(() => c.callService('/add_two_ints', {}, { timeoutMs: 2_147_483_648 })).toThrow(
+      /no more than/,
+    );
     expect(() => c.callService('/add_two_ints', { stamp: ROBOT_NOW })).toThrow(/ROBOT_NOW/);
   });
 
@@ -661,6 +668,26 @@ describe('callService: answers', () => {
     await vi.advanceTimersByTimeAsync(29_999);
     await vi.advanceTimersByTimeAsync(1);
     expect(String(await caught)).toContain('timed out after 30s');
+  });
+
+  it('keeps waiting at the longest accepted timeout, and gives the router 1 s more', async () => {
+    // Real timers: the fake ones do not fire an overflowing delay early.
+    vi.useRealTimers();
+    const { c } = client();
+    const router = await connected(c, ADD_SERVER);
+    let settled = false;
+    const call = c
+      .callService('/add_two_ints', { a: 1n, b: 2n }, { timeoutMs: LONGEST_CALL_TIMEOUT_MS })
+      .then(
+        () => (settled = true),
+        () => (settled = true),
+      );
+    // A delay above 2^31 - 1 ms would fire after about 1 ms.
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(lastRequest(router).timeoutMs).toBe(BigInt(LONGEST_CALL_TIMEOUT_MS + 1000));
+    expect(settled).toBe(false);
+    await c.disconnect();
+    await call;
   });
 
   it('disconnect() rejects a pending call', async () => {

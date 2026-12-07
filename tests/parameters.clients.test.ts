@@ -217,6 +217,9 @@ describe('parameter service lists', () => {
         'timeoutMs must be',
       );
       expect(() => client.setParameters('/n', [], { timeoutMs: 0 })).toThrow('timeoutMs must be');
+      expect(() => client.getParameterNodes({ timeoutMs: 2_147_483_648 })).toThrow(
+        /^options\.timeoutMs must be/,
+      );
       expect(() => client.listParameters('/n', { depth: -1 })).toThrow(RangeError);
     }
     await fox.client.disconnect();
