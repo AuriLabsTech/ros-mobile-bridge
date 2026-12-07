@@ -247,7 +247,7 @@ export class RosGraph {
 }
 
 /** `/ns/node`, or `/node` in the root namespace. */
-function qualifiedNodeName(namespace: string, name: string): string {
+export function qualifiedNodeName(namespace: string, name: string): string {
   return namespace === '/' ? `/${name}` : `${namespace}/${name}`;
 }
 

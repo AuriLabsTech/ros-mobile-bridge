@@ -485,6 +485,91 @@ describe.runIf(RMW === 'rmw_zenoh_cpp')('ZenohClient subscribe against rmw_zenoh
     expect(warnings.filter((w) => w.includes('type hash'))).toEqual([]);
   }, 40_000);
 
+  // ADR 0030 decision 7, step 3: a type neither supplied nor bundled
+  // (lifecycle_msgs is not one of the 14 packages) is read from the
+  // publishing node's own `~/get_type_description`. Humble has none.
+  it.skipIf(ROS_DISTRO === 'humble')(
+    "decodes a type no text covers from the publishing node's own description",
+    async () => {
+      const warnings: string[] = [];
+      const client = new ZenohClient({
+        latencyProbeMs: 0,
+        logger: {
+          log: () => {},
+          warn: (...args: unknown[]) => warnings.push(args.map(String).join(' ')),
+          error: () => {},
+        },
+      });
+      clients.push(client);
+      await client.connect(inject('zenohUrl')!);
+      const received: RosMessage[] = [];
+      client.subscribe('/zenoh_sub_described', (m) => received.push(m), {
+        disableAdaptive: true,
+      });
+      await startPublisher(
+        '/zenoh_sub_described',
+        'lifecycle_msgs/msg/State',
+        '{id: 3, label: active}',
+        5,
+      );
+      await waitFor(() => received.length >= 1, 20_000, 'delivery on the described topic');
+      expect(received[0]).toMatchObject({
+        schemaName: 'lifecycle_msgs/msg/State',
+        data: { id: 3, label: 'active' },
+      });
+      expect(warnings).toEqual([]);
+    },
+    40_000,
+  );
+
+  // The same type from a node started with its description service off:
+  // raw bytes, and the one warning says why the robot could not help.
+  it.skipIf(ROS_DISTRO === 'humble')(
+    'delivers raw bytes, naming why, from a node whose description service is off',
+    async () => {
+      const warnings: string[] = [];
+      const client = new ZenohClient({
+        latencyProbeMs: 0,
+        logger: {
+          log: () => {},
+          warn: (...args: unknown[]) => warnings.push(args.map(String).join(' ')),
+          error: () => {},
+        },
+      });
+      clients.push(client);
+      await client.connect(inject('zenohUrl')!);
+      const received: RosMessage[] = [];
+      client.subscribe('/zenoh_sub_nodesc', (m) => received.push(m), { disableAdaptive: true });
+      const waitForNode = await runScript('zenoh_sub_nodesc', [
+        'import rclpy',
+        'from rclpy.node import Node',
+        'from rclpy.parameter import Parameter',
+        'from lifecycle_msgs.msg import State',
+        'rclpy.init()',
+        "n = Node('zenoh_sub_nodesc', parameter_overrides=[",
+        "    Parameter('start_type_description_service', Parameter.Type.BOOL, False)])",
+        "p = n.create_publisher(State, '/zenoh_sub_nodesc', 10)",
+        'def tick():',
+        '    p.publish(State(id=3, label="active"))',
+        'n.create_timer(0.2, tick)',
+        'rclpy.spin(n)',
+      ]);
+      try {
+        await waitForNode(() => received.length >= 1, 20_000, 'delivery on the topic', 200);
+        expect(received[0]!.data).toBeInstanceOf(Uint8Array);
+        const named = warnings.filter((w) => w.includes('/zenoh_sub_nodesc'));
+        expect(named).toHaveLength(1);
+        expect(named[0]).toContain(
+          `the robot's own description could not be used: /zenoh_sub_nodesc: ` +
+            'Service "/zenoh_sub_nodesc/get_type_description" not available',
+        );
+      } finally {
+        await stopInBridge('zenoh_sub_nodesc');
+      }
+    },
+    40_000,
+  );
+
   it('turns a subscription made before the publisher active when it starts', async () => {
     const client = await connected();
     const received: RosMessage[] = [];
@@ -1359,13 +1444,61 @@ describe.runIf(RMW === 'rmw_zenoh_cpp')('ZenohClient services against rmw_zenohd
     }
   }, 60_000);
 
+  // ADR 0030 decision 7, step 3: std_srvs is not bundled, so with no text
+  // the definition comes from the server node's own description.
+  it.skipIf(ROS_DISTRO === 'humble')(
+    "calls a service no text covers, with data both ways, through its node's own description",
+    async () => {
+      const client = await connected();
+      await setBoolServer(client);
+      await expect(client.callService(SERVICE, { data: true })).resolves.toEqual({
+        success: false,
+        message: 'got True',
+      });
+    },
+    60_000,
+  );
+
+  it.skipIf(ROS_DISTRO === 'humble')(
+    "with no text, the fieldless /fixture/empty resolves {} from its node's own description",
+    async () => {
+      const client = await connected();
+      await expect(client.callService('/fixture/empty', {})).resolves.toEqual({});
+    },
+  );
+
   it("with no definition of the response, the server's reply rejects as 'no-schema' with its bytes", async () => {
+    // A server whose node has its description service off (Humble has
+    // none), so no step of the order finds std_srvs/Empty.
     const client = await connected();
-    const err: unknown = await client.callService('/fixture/empty', {}).catch((e: unknown) => e);
-    expect(err).toMatchObject({ name: 'ServiceResponseDecodeError', reason: 'no-schema' });
-    // A fieldless response: the CDR header and rosidl's one placeholder byte.
-    expect((err as { bytes: Uint8Array }).bytes.byteLength).toBeGreaterThanOrEqual(5);
-  });
+    const waitForNode = await runScript('zenoh_empty_nodesc', [
+      'import rclpy',
+      'from rclpy.node import Node',
+      'from rclpy.parameter import Parameter',
+      'from std_srvs.srv import Empty',
+      'rclpy.init()',
+      "n = Node('zenoh_empty_nodesc', parameter_overrides=[",
+      "    Parameter('start_type_description_service', Parameter.Type.BOOL, False)])",
+      "n.create_service(Empty, '/zenoh_empty_nodesc', lambda req, resp: resp)",
+      'rclpy.spin(n)',
+    ]);
+    try {
+      await waitForNode(
+        () => client.getAvailableServices().some((s) => s.name === '/zenoh_empty_nodesc'),
+        30_000,
+        'the Empty server in the graph',
+        200,
+      );
+      const err: unknown = await client
+        .callService('/zenoh_empty_nodesc', {})
+        .catch((e: unknown) => e);
+      expect(err).toMatchObject({ name: 'ServiceResponseDecodeError', reason: 'no-schema' });
+      // A fieldless response: the CDR header and rosidl's one placeholder byte.
+      expect((err as { bytes: Uint8Array }).bytes.byteLength).toBeGreaterThanOrEqual(5);
+    } finally {
+      await stopInBridge('zenoh_empty_nodesc');
+    }
+  }, 60_000);
 
   it('with a supplied definition, the fieldless /fixture/empty resolves {}', async () => {
     const client = await connected({ 'std_srvs/srv/Empty': '---' });

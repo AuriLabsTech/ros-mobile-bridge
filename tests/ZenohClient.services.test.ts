@@ -17,7 +17,8 @@ import { cdrPayloadCodec } from '../src/cdrPayload';
 import { ParameterServiceError, ServiceResponseDecodeError } from '../src/errors';
 import { ROBOT_NOW } from '../src/robotTime';
 import { readAttachment } from '../src/rmwZenoh/attachment';
-import { serviceTypeHash } from '../src/rmwZenoh/typeHash';
+import { serviceTypeHash, typeHash } from '../src/rmwZenoh/typeHash';
+import { SchemaSources } from '../src/schemaSources';
 import {
   DEFAULT_QOS,
   TYPE_HASH_NOT_SUPPORTED,
@@ -47,6 +48,7 @@ import {
   reply,
   replyErr,
   responseFinal,
+  scopedPut,
   uToken,
 } from './zenoh/routerFrames';
 
@@ -210,6 +212,10 @@ class Router {
     this.send(responseFinal(rid));
   }
 
+  put(key: string, payload: Uint8Array): void {
+    this.send(scopedPut(0, key, payload));
+  }
+
   private send(...messages: Uint8Array[]): void {
     this.raw(frame(true, this.sn++, ...messages));
   }
@@ -223,6 +229,7 @@ class Router {
 
 function client(options: ProtocolClientOptions = {}) {
   const warnings: string[] = [];
+  const errors: string[] = [];
   const c = new ZenohClient({
     latencyProbeMs: 0,
     schemaTexts: SCHEMA_TEXTS,
@@ -230,10 +237,10 @@ function client(options: ProtocolClientOptions = {}) {
     logger: {
       log: () => {},
       warn: (...args: unknown[]) => warnings.push(args.map(String).join(' ')),
-      error: () => {},
+      error: (...args: unknown[]) => errors.push(args.map(String).join(' ')),
     },
   });
-  return { c, warnings };
+  return { c, warnings, errors };
 }
 
 /** Connected, with no graph view yet. */
@@ -588,6 +595,8 @@ describe('callService: answers', () => {
     const { c } = client({ schemaTexts: {} });
     const router = await connected(c, ADD_SERVER);
     const call = c.callService('/add_two_ints', {});
+    // The server's node is asked for its description first; it has no such service.
+    await settle();
     const req = lastRequest(router);
     expect(hex(req.payload!)).toBe('0001000000');
     router.answer(req.rid, sum(0n));
@@ -671,6 +680,332 @@ describe('callService: answers', () => {
     await vi.advanceTimersByTimeAsync(50);
     await timedOut;
     expect(samples).toEqual([10, 20]);
+  });
+});
+
+/**
+ * ADR 0030 decision 7, step 3: with no supplied or bundled text for a type,
+ * the client asks the node behind it, through that node's
+ * `~/get_type_description`, and uses the answer once it hashes to the type.
+ */
+describe("the robot's own description", () => {
+  const TD = 'type_description_interfaces/srv/GetTypeDescription';
+  const TD_DDS = 'type_description_interfaces::srv::dds_::GetTypeDescription_';
+  const bundled = new SchemaSources();
+  const TD_HASH = bundled.local(`${TD}_Request`, 'current')!.serviceTypeHash!()!;
+  const TD_REQUEST = cdrPayloadCodec(bundled.local(`${TD}_Request`, 'current')!.defs);
+  const TD_RESPONSE = cdrPayloadCodec(bundled.local(`${TD}_Response`, 'current')!.defs);
+  const TD_KEY = `${DOMAIN}/server/get_type_description/${TD_DDS}/${TD_HASH}`;
+  /** The node `server`'s description service, as rmw_zenoh declares it. */
+  const TD_SERVER = endpoint('service-server', '/server/get_type_description', TD_DDS, TD_HASH);
+
+  const ft = (typeId: number, capacity = 0, nested = '') => ({
+    type_id: typeId,
+    capacity: BigInt(capacity),
+    string_capacity: 0n,
+    nested_type_name: nested,
+  });
+  const f = (name: string, type: ReturnType<typeof ft>) => ({ name, type, default_value: '' });
+  const described = (root: unknown, referenced: unknown[] = []) =>
+    TD_RESPONSE.encode({
+      successful: true,
+      failure_reason: '',
+      type_description: { type_description: root, referenced_type_descriptions: referenced },
+      type_sources: [],
+      extra_information: [],
+    });
+  /** AddTwoInts as a Jazzy node describes it: the service, its three parts and their types. */
+  const ADD_DESCRIPTION = described(
+    {
+      type_name: 'example_interfaces/srv/AddTwoInts',
+      fields: [
+        f('request_message', ft(1, 0, 'example_interfaces/srv/AddTwoInts_Request')),
+        f('response_message', ft(1, 0, 'example_interfaces/srv/AddTwoInts_Response')),
+        f('event_message', ft(1, 0, 'example_interfaces/srv/AddTwoInts_Event')),
+      ],
+    },
+    [
+      { type_name: 'builtin_interfaces/msg/Time', fields: [f('sec', ft(6)), f('nanosec', ft(7))] },
+      {
+        type_name: 'example_interfaces/srv/AddTwoInts_Event',
+        fields: [
+          f('info', ft(1, 0, 'service_msgs/msg/ServiceEventInfo')),
+          f('request', ft(97, 1, 'example_interfaces/srv/AddTwoInts_Request')),
+          f('response', ft(97, 1, 'example_interfaces/srv/AddTwoInts_Response')),
+        ],
+      },
+      {
+        type_name: 'example_interfaces/srv/AddTwoInts_Request',
+        fields: [f('a', ft(8)), f('b', ft(8))],
+      },
+      { type_name: 'example_interfaces/srv/AddTwoInts_Response', fields: [f('sum', ft(8))] },
+      {
+        type_name: 'service_msgs/msg/ServiceEventInfo',
+        fields: [
+          f('event_type', ft(3)),
+          f('stamp', ft(1, 0, 'builtin_interfaces/msg/Time')),
+          f('client_gid', ft(51, 16)),
+          f('sequence_number', ft(8)),
+        ],
+      },
+    ],
+  );
+  const requestsTo = (router: Router, key: string) =>
+    sent(router.ws).requests.filter((r) => r.key === key);
+
+  it("asks the server's node, by the type and the server's hash, then calls with the answer", async () => {
+    const { c } = client({ schemaTexts: {} });
+    const router = await connected(c, ADD_SERVER, TD_SERVER);
+    const call = c.callService('/add_two_ints', { a: 2n, b: 3n });
+    const [ask] = requestsTo(router, TD_KEY);
+    expect(ask).toBeDefined();
+    expect(TD_REQUEST.decode(ask!.payload!)).toEqual({
+      ok: true,
+      message: {
+        type_name: 'example_interfaces/srv/AddTwoInts',
+        type_hash: ADD_HASH,
+        include_type_sources: false,
+      },
+    });
+    expect(requestsTo(router, ADD_KEY)).toHaveLength(0);
+    router.answer(ask!.rid, ADD_DESCRIPTION);
+    await settle();
+    const [req] = requestsTo(router, ADD_KEY);
+    expect(hex(req!.payload!)).toBe(hex(REQUEST_CODEC.encode({ a: 2n, b: 3n })));
+    router.answer(req!.rid, sum(5n));
+    await expect(call).resolves.toEqual({ sum: 5n });
+  });
+
+  it('sends the call when the refresh after the answer throws, and logs it', async () => {
+    const { c, errors } = client({ schemaTexts: {} });
+    const router = await connected(c, ADD_SERVER, TD_SERVER);
+    const call = c.callService('/add_two_ints', { a: 2n, b: 3n });
+    vi.spyOn(
+      c as unknown as { refreshSubscriptions(): void },
+      'refreshSubscriptions',
+    ).mockImplementationOnce(() => {
+      throw new Error('socket refused the write');
+    });
+    router.answer(requestsTo(router, TD_KEY)[0]!.rid, ADD_DESCRIPTION);
+    await settle();
+    const [req] = requestsTo(router, ADD_KEY);
+    expect(req).toBeDefined();
+    router.answer(req!.rid, sum(5n));
+    await expect(call).resolves.toEqual({ sum: 5n });
+    expect(errors.join('\n')).toMatch(/socket refused the write/);
+  });
+
+  it('asks once per type and hash on a link', async () => {
+    const { c } = client({ schemaTexts: {} });
+    const router = await connected(c, ADD_SERVER, TD_SERVER);
+    const first = c.callService('/add_two_ints', { a: 1n, b: 1n });
+    router.answer(requestsTo(router, TD_KEY)[0]!.rid, ADD_DESCRIPTION);
+    await settle();
+    router.answer(requestsTo(router, ADD_KEY)[0]!.rid, sum(2n));
+    await first;
+    const second = c.callService('/add_two_ints', { a: 2n, b: 2n });
+    expect(requestsTo(router, TD_KEY)).toHaveLength(1);
+    router.answer(requestsTo(router, ADD_KEY)[1]!.rid, sum(4n));
+    await expect(second).resolves.toEqual({ sum: 4n });
+  });
+
+  it("a supplied text the server's hash refuses gives way to the robot's description", async () => {
+    const { c } = client({
+      schemaTexts: { 'example_interfaces/srv/AddTwoInts': 'int32 a\nint32 b\n---\nint32 sum' },
+    });
+    const router = await connected(c, ADD_SERVER, TD_SERVER);
+    const call = c.callService('/add_two_ints', { a: 2n, b: 3n });
+    router.answer(requestsTo(router, TD_KEY)[0]!.rid, ADD_DESCRIPTION);
+    await settle();
+    router.answer(requestsTo(router, ADD_KEY)[0]!.rid, sum(5n));
+    await expect(call).resolves.toEqual({ sum: 5n });
+  });
+
+  it("refuses the call, naming the robot's reason, when the text held is refused and the robot has no description", async () => {
+    const { c } = client({
+      schemaTexts: { 'example_interfaces/srv/AddTwoInts': 'int32 a\nint32 b\n---\nint32 sum' },
+    });
+    const router = await connected(c, ADD_SERVER, TD_SERVER);
+    const call = c.callService('/add_two_ints', { a: 2n, b: 3n });
+    router.answer(
+      requestsTo(router, TD_KEY)[0]!.rid,
+      TD_RESPONSE.encode({
+        successful: false,
+        failure_reason: 'Type not currently in use by this node',
+        type_description: {
+          type_description: { type_name: '', fields: [] },
+          referenced_type_descriptions: [],
+        },
+        type_sources: [],
+        extra_information: [],
+      }),
+    );
+    await expect(call).rejects.toThrow(
+      /definition this client holds has RIHS01_[0-9a-f]{64}\..*The robot's own description could not be used: \/server: Type not currently in use by this node\./s,
+    );
+    expect(requestsTo(router, ADD_KEY)).toHaveLength(0);
+  });
+
+  it('on Humble, asks no node: Humble has no description service', async () => {
+    const { c } = client({ schemaTexts: {} });
+    const humble = endpoint('service-server', '/add_two_ints', ADD_DDS, TYPE_HASH_NOT_SUPPORTED);
+    const router = await connected(c, humble, TD_SERVER);
+    void c.callService('/add_two_ints', {}).catch(() => {});
+    await settle();
+    expect(requestsTo(router, TD_KEY)).toHaveLength(0);
+    expect(lastRequest(router).key).toBe(
+      `${DOMAIN}/add_two_ints/${ADD_DDS}/${TYPE_HASH_NOT_SUPPORTED}`,
+    );
+  });
+
+  it("a subscription waits pending for the publisher's node to answer, then decodes", async () => {
+    const DOCK = 'my_robot/msg/Dock';
+    const DOCK_DDS = 'my_robot::msg::dds_::Dock_';
+    const DOCK_HASH = typeHash(DOCK, 'string name\nuint32 bay', new Map())!;
+    const { c, warnings } = client({ schemaTexts: {} });
+    const router = await connected(
+      c,
+      TD_SERVER,
+      endpoint('publisher', '/dock', DOCK_DDS, DOCK_HASH),
+    );
+    const got: unknown[] = [];
+    c.subscribe('/dock', (m) => got.push(m.data));
+    expect(c.getSubscriptionState('/dock')).toBe('pending');
+    const [ask] = requestsTo(router, TD_KEY);
+    expect(TD_REQUEST.decode(ask!.payload!)).toMatchObject({
+      message: { type_name: DOCK, type_hash: DOCK_HASH },
+    });
+    router.answer(
+      ask!.rid,
+      described({ type_name: DOCK, fields: [f('name', ft(17)), f('bay', ft(7))] }),
+    );
+    await settle();
+    expect(c.getSubscriptionState('/dock')).toBe('active');
+    const dock = cdrPayloadCodec(parseRosMsgDef('string name\nuint32 bay', { ros2: true }));
+    router.put(`${DOMAIN}/dock/${DOCK_DDS}/${DOCK_HASH}`, dock.encode({ name: 'a', bay: 4 }));
+    expect(got).toEqual([{ name: 'a', bay: 4 }]);
+    expect(warnings.filter((w) => w.includes('Dock'))).toEqual([]);
+  });
+
+  it('asks a node that timed out again when the app subscribes again, never on its own', async () => {
+    const DOCK = 'my_robot/msg/Dock';
+    const DOCK_DDS = 'my_robot::msg::dds_::Dock_';
+    const DOCK_HASH = typeHash(DOCK, 'string name\nuint32 bay', new Map())!;
+    const { c, warnings } = client({ schemaTexts: {} });
+    const router = await connected(
+      c,
+      TD_SERVER,
+      endpoint('publisher', '/dock', DOCK_DDS, DOCK_HASH),
+    );
+    const stop = c.subscribe('/dock', () => {});
+    await settle();
+    expect(requestsTo(router, TD_KEY)).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(c.getSubscriptionState('/dock')).toBe('active');
+    router.put(`${DOMAIN}/dock/${DOCK_DDS}/${DOCK_HASH}`, new Uint8Array([0, 1, 0, 0]));
+    expect(warnings.find((w) => w.includes('/dock'))).toMatch(/timed out after 5000ms/);
+    // Nothing the app does: the node is not asked again.
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(requestsTo(router, TD_KEY)).toHaveLength(1);
+    stop();
+    const got: unknown[] = [];
+    c.subscribe('/dock', (m) => got.push(m.data));
+    await settle();
+    const asks = requestsTo(router, TD_KEY);
+    expect(asks).toHaveLength(2);
+    router.answer(
+      asks[1]!.rid,
+      described({ type_name: DOCK, fields: [f('name', ft(17)), f('bay', ft(7))] }),
+    );
+    await settle();
+    const dock = cdrPayloadCodec(parseRosMsgDef('string name\nuint32 bay', { ros2: true }));
+    router.put(`${DOMAIN}/dock/${DOCK_DDS}/${DOCK_HASH}`, dock.encode({ name: 'a', bay: 4 }));
+    expect(got).toEqual([{ name: 'a', bay: 4 }]);
+  });
+
+  it('a raw topic asks a publisher node that joins it later', async () => {
+    const DOCK = 'my_robot/msg/Dock';
+    const DOCK_DDS = 'my_robot::msg::dds_::Dock_';
+    const DOCK_HASH = typeHash(DOCK, 'string name\nuint32 bay', new Map())!;
+    const { c } = client({ schemaTexts: {} });
+    // `server` runs with its description service off.
+    const router = await connected(c, endpoint('publisher', '/dock', DOCK_DDS, DOCK_HASH));
+    const got: unknown[] = [];
+    c.subscribe('/dock', (m) => got.push(m.data));
+    await settle();
+    const camKey = `${DOMAIN}/cam/get_type_description/${TD_DDS}/${TD_HASH}`;
+    const onCam = (kind: EndpointKind, name: string, ddsType: string, hash: string) =>
+      endpointToken({
+        node: node('ab'.repeat(16), 'cam'),
+        entityId: '1',
+        kind,
+        name,
+        ddsType,
+        hashSegment: hash,
+        qos: { ...DEFAULT_QOS },
+      });
+    router.declare(91, onCam('service-server', '/cam/get_type_description', TD_DDS, TD_HASH));
+    router.declare(92, onCam('publisher', '/dock', DOCK_DDS, DOCK_HASH));
+    await settle();
+    const [ask] = requestsTo(router, camKey);
+    expect(ask).toBeDefined();
+    // While cam is asked, the topic goes on delivering raw, as before.
+    expect(c.getSubscriptionState('/dock')).toBe('active');
+    router.put(`${DOMAIN}/dock/${DOCK_DDS}/${DOCK_HASH}`, new Uint8Array([0, 1, 0, 0]));
+    expect(got).toEqual([new Uint8Array([0, 1, 0, 0])]);
+    got.length = 0;
+    // Past the delivery throttle's interval, so the next sample is not dropped as a burst.
+    await vi.advanceTimersByTimeAsync(1_000);
+    router.answer(
+      ask!.rid,
+      described({ type_name: DOCK, fields: [f('name', ft(17)), f('bay', ft(7))] }),
+    );
+    await settle();
+    const dock = cdrPayloadCodec(parseRosMsgDef('string name\nuint32 bay', { ros2: true }));
+    router.put(`${DOMAIN}/dock/${DOCK_DDS}/${DOCK_HASH}`, dock.encode({ name: 'a', bay: 4 }));
+    expect(got).toEqual([{ name: 'a', bay: 4 }]);
+  });
+
+  it("a topic of a type another topic's node could not describe asks its own publisher's node", async () => {
+    const DOCK = 'my_robot/msg/Dock';
+    const DOCK_DDS = 'my_robot::msg::dds_::Dock_';
+    const DOCK_HASH = typeHash(DOCK, 'string name\nuint32 bay', new Map())!;
+    const CAM_ZID = 'ab'.repeat(16);
+    const onCam = (kind: EndpointKind, name: string, ddsType: string, hash: string) =>
+      endpointToken({
+        node: node(CAM_ZID, 'cam'),
+        entityId: '1',
+        kind,
+        name,
+        ddsType,
+        hashSegment: hash,
+        qos: { ...DEFAULT_QOS },
+      });
+    const { c } = client({ schemaTexts: {} });
+    // `server` runs with its description service off; `cam` has one.
+    const router = await connected(
+      c,
+      endpoint('publisher', '/dock', DOCK_DDS, DOCK_HASH),
+      onCam('service-server', '/cam/get_type_description', TD_DDS, TD_HASH),
+      onCam('publisher', '/dock_cam', DOCK_DDS, DOCK_HASH),
+    );
+    c.subscribe('/dock', () => {});
+    await settle();
+    expect(c.getSubscriptionState('/dock')).toBe('active');
+    const got: unknown[] = [];
+    c.subscribe('/dock_cam', (m) => got.push(m.data));
+    await settle();
+    const camKey = `${DOMAIN}/cam/get_type_description/${TD_DDS}/${TD_HASH}`;
+    const [ask] = requestsTo(router, camKey);
+    expect(ask).toBeDefined();
+    router.answer(
+      ask!.rid,
+      described({ type_name: DOCK, fields: [f('name', ft(17)), f('bay', ft(7))] }),
+    );
+    await settle();
+    const dock = cdrPayloadCodec(parseRosMsgDef('string name\nuint32 bay', { ros2: true }));
+    router.put(`${DOMAIN}/dock_cam/${DOCK_DDS}/${DOCK_HASH}`, dock.encode({ name: 'a', bay: 4 }));
+    expect(got).toEqual([{ name: 'a', bay: 4 }]);
   });
 });
 

@@ -1,0 +1,1864 @@
+{
+  "composition_interfaces/srv/ListNodes": {
+    "description": {
+      "referenced_type_descriptions": [
+        {
+          "fields": [
+            {
+              "default_value": "",
+              "name": "sec",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "",
+                "string_capacity": 0,
+                "type_id": 6
+              }
+            },
+            {
+              "default_value": "",
+              "name": "nanosec",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "",
+                "string_capacity": 0,
+                "type_id": 7
+              }
+            }
+          ],
+          "type_name": "builtin_interfaces/msg/Time"
+        },
+        {
+          "fields": [
+            {
+              "default_value": "",
+              "name": "info",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "service_msgs/msg/ServiceEventInfo",
+                "string_capacity": 0,
+                "type_id": 1
+              }
+            },
+            {
+              "default_value": "",
+              "name": "request",
+              "type": {
+                "capacity": 1,
+                "nested_type_name": "composition_interfaces/srv/ListNodes_Request",
+                "string_capacity": 0,
+                "type_id": 97
+              }
+            },
+            {
+              "default_value": "",
+              "name": "response",
+              "type": {
+                "capacity": 1,
+                "nested_type_name": "composition_interfaces/srv/ListNodes_Response",
+                "string_capacity": 0,
+                "type_id": 97
+              }
+            }
+          ],
+          "type_name": "composition_interfaces/srv/ListNodes_Event"
+        },
+        {
+          "fields": [
+            {
+              "default_value": "",
+              "name": "structure_needs_at_least_one_member",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "",
+                "string_capacity": 0,
+                "type_id": 3
+              }
+            }
+          ],
+          "type_name": "composition_interfaces/srv/ListNodes_Request"
+        },
+        {
+          "fields": [
+            {
+              "default_value": "",
+              "name": "full_node_names",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "",
+                "string_capacity": 0,
+                "type_id": 161
+              }
+            },
+            {
+              "default_value": "",
+              "name": "unique_ids",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "",
+                "string_capacity": 0,
+                "type_id": 153
+              }
+            }
+          ],
+          "type_name": "composition_interfaces/srv/ListNodes_Response"
+        },
+        {
+          "fields": [
+            {
+              "default_value": "",
+              "name": "event_type",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "",
+                "string_capacity": 0,
+                "type_id": 3
+              }
+            },
+            {
+              "default_value": "",
+              "name": "stamp",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "builtin_interfaces/msg/Time",
+                "string_capacity": 0,
+                "type_id": 1
+              }
+            },
+            {
+              "default_value": "",
+              "name": "client_gid",
+              "type": {
+                "capacity": 16,
+                "nested_type_name": "",
+                "string_capacity": 0,
+                "type_id": 51
+              }
+            },
+            {
+              "default_value": "",
+              "name": "sequence_number",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "",
+                "string_capacity": 0,
+                "type_id": 8
+              }
+            }
+          ],
+          "type_name": "service_msgs/msg/ServiceEventInfo"
+        }
+      ],
+      "type_description": {
+        "fields": [
+          {
+            "default_value": "",
+            "name": "request_message",
+            "type": {
+              "capacity": 0,
+              "nested_type_name": "composition_interfaces/srv/ListNodes_Request",
+              "string_capacity": 0,
+              "type_id": 1
+            }
+          },
+          {
+            "default_value": "",
+            "name": "response_message",
+            "type": {
+              "capacity": 0,
+              "nested_type_name": "composition_interfaces/srv/ListNodes_Response",
+              "string_capacity": 0,
+              "type_id": 1
+            }
+          },
+          {
+            "default_value": "",
+            "name": "event_message",
+            "type": {
+              "capacity": 0,
+              "nested_type_name": "composition_interfaces/srv/ListNodes_Event",
+              "string_capacity": 0,
+              "type_id": 1
+            }
+          }
+        ],
+        "type_name": "composition_interfaces/srv/ListNodes"
+      }
+    },
+    "hash": "RIHS01_13f30d73a74c844ee4bacf78f3680f08777cad137f10fbd6a648544cc7b59d2a"
+  },
+  "geometry_msgs/msg/PoseStamped": {
+    "description": {
+      "referenced_type_descriptions": [
+        {
+          "fields": [
+            {
+              "default_value": "",
+              "name": "sec",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "",
+                "string_capacity": 0,
+                "type_id": 6
+              }
+            },
+            {
+              "default_value": "",
+              "name": "nanosec",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "",
+                "string_capacity": 0,
+                "type_id": 7
+              }
+            }
+          ],
+          "type_name": "builtin_interfaces/msg/Time"
+        },
+        {
+          "fields": [
+            {
+              "default_value": "",
+              "name": "x",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "",
+                "string_capacity": 0,
+                "type_id": 11
+              }
+            },
+            {
+              "default_value": "",
+              "name": "y",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "",
+                "string_capacity": 0,
+                "type_id": 11
+              }
+            },
+            {
+              "default_value": "",
+              "name": "z",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "",
+                "string_capacity": 0,
+                "type_id": 11
+              }
+            }
+          ],
+          "type_name": "geometry_msgs/msg/Point"
+        },
+        {
+          "fields": [
+            {
+              "default_value": "",
+              "name": "position",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "geometry_msgs/msg/Point",
+                "string_capacity": 0,
+                "type_id": 1
+              }
+            },
+            {
+              "default_value": "",
+              "name": "orientation",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "geometry_msgs/msg/Quaternion",
+                "string_capacity": 0,
+                "type_id": 1
+              }
+            }
+          ],
+          "type_name": "geometry_msgs/msg/Pose"
+        },
+        {
+          "fields": [
+            {
+              "default_value": "0.0",
+              "name": "x",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "",
+                "string_capacity": 0,
+                "type_id": 11
+              }
+            },
+            {
+              "default_value": "0.0",
+              "name": "y",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "",
+                "string_capacity": 0,
+                "type_id": 11
+              }
+            },
+            {
+              "default_value": "0.0",
+              "name": "z",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "",
+                "string_capacity": 0,
+                "type_id": 11
+              }
+            },
+            {
+              "default_value": "1.0",
+              "name": "w",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "",
+                "string_capacity": 0,
+                "type_id": 11
+              }
+            }
+          ],
+          "type_name": "geometry_msgs/msg/Quaternion"
+        },
+        {
+          "fields": [
+            {
+              "default_value": "",
+              "name": "stamp",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "builtin_interfaces/msg/Time",
+                "string_capacity": 0,
+                "type_id": 1
+              }
+            },
+            {
+              "default_value": "",
+              "name": "frame_id",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "",
+                "string_capacity": 0,
+                "type_id": 17
+              }
+            }
+          ],
+          "type_name": "std_msgs/msg/Header"
+        }
+      ],
+      "type_description": {
+        "fields": [
+          {
+            "default_value": "",
+            "name": "header",
+            "type": {
+              "capacity": 0,
+              "nested_type_name": "std_msgs/msg/Header",
+              "string_capacity": 0,
+              "type_id": 1
+            }
+          },
+          {
+            "default_value": "",
+            "name": "pose",
+            "type": {
+              "capacity": 0,
+              "nested_type_name": "geometry_msgs/msg/Pose",
+              "string_capacity": 0,
+              "type_id": 1
+            }
+          }
+        ],
+        "type_name": "geometry_msgs/msg/PoseStamped"
+      }
+    },
+    "hash": "RIHS01_10f3786d7d40fd2b54367835614bff85d4ad3b5dab62bf8bca0cc232d73b4cd8"
+  },
+  "rcl_interfaces/msg/ParameterDescriptor": {
+    "description": {
+      "referenced_type_descriptions": [
+        {
+          "fields": [
+            {
+              "default_value": "",
+              "name": "from_value",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "",
+                "string_capacity": 0,
+                "type_id": 11
+              }
+            },
+            {
+              "default_value": "",
+              "name": "to_value",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "",
+                "string_capacity": 0,
+                "type_id": 11
+              }
+            },
+            {
+              "default_value": "",
+              "name": "step",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "",
+                "string_capacity": 0,
+                "type_id": 11
+              }
+            }
+          ],
+          "type_name": "rcl_interfaces/msg/FloatingPointRange"
+        },
+        {
+          "fields": [
+            {
+              "default_value": "",
+              "name": "from_value",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "",
+                "string_capacity": 0,
+                "type_id": 8
+              }
+            },
+            {
+              "default_value": "",
+              "name": "to_value",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "",
+                "string_capacity": 0,
+                "type_id": 8
+              }
+            },
+            {
+              "default_value": "",
+              "name": "step",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "",
+                "string_capacity": 0,
+                "type_id": 9
+              }
+            }
+          ],
+          "type_name": "rcl_interfaces/msg/IntegerRange"
+        }
+      ],
+      "type_description": {
+        "fields": [
+          {
+            "default_value": "",
+            "name": "name",
+            "type": {
+              "capacity": 0,
+              "nested_type_name": "",
+              "string_capacity": 0,
+              "type_id": 17
+            }
+          },
+          {
+            "default_value": "",
+            "name": "type",
+            "type": {
+              "capacity": 0,
+              "nested_type_name": "",
+              "string_capacity": 0,
+              "type_id": 3
+            }
+          },
+          {
+            "default_value": "",
+            "name": "description",
+            "type": {
+              "capacity": 0,
+              "nested_type_name": "",
+              "string_capacity": 0,
+              "type_id": 17
+            }
+          },
+          {
+            "default_value": "",
+            "name": "additional_constraints",
+            "type": {
+              "capacity": 0,
+              "nested_type_name": "",
+              "string_capacity": 0,
+              "type_id": 17
+            }
+          },
+          {
+            "default_value": "False",
+            "name": "read_only",
+            "type": {
+              "capacity": 0,
+              "nested_type_name": "",
+              "string_capacity": 0,
+              "type_id": 15
+            }
+          },
+          {
+            "default_value": "False",
+            "name": "dynamic_typing",
+            "type": {
+              "capacity": 0,
+              "nested_type_name": "",
+              "string_capacity": 0,
+              "type_id": 15
+            }
+          },
+          {
+            "default_value": "",
+            "name": "floating_point_range",
+            "type": {
+              "capacity": 1,
+              "nested_type_name": "rcl_interfaces/msg/FloatingPointRange",
+              "string_capacity": 0,
+              "type_id": 97
+            }
+          },
+          {
+            "default_value": "",
+            "name": "integer_range",
+            "type": {
+              "capacity": 1,
+              "nested_type_name": "rcl_interfaces/msg/IntegerRange",
+              "string_capacity": 0,
+              "type_id": 97
+            }
+          }
+        ],
+        "type_name": "rcl_interfaces/msg/ParameterDescriptor"
+      }
+    },
+    "hash": "RIHS01_52175dbfda6c51153101d33d2a9da05743f66f02d5ab2ca9ec4709b46b73d704"
+  },
+  "sensor_msgs/msg/CameraInfo": {
+    "description": {
+      "referenced_type_descriptions": [
+        {
+          "fields": [
+            {
+              "default_value": "",
+              "name": "sec",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "",
+                "string_capacity": 0,
+                "type_id": 6
+              }
+            },
+            {
+              "default_value": "",
+              "name": "nanosec",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "",
+                "string_capacity": 0,
+                "type_id": 7
+              }
+            }
+          ],
+          "type_name": "builtin_interfaces/msg/Time"
+        },
+        {
+          "fields": [
+            {
+              "default_value": "",
+              "name": "x_offset",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "",
+                "string_capacity": 0,
+                "type_id": 7
+              }
+            },
+            {
+              "default_value": "",
+              "name": "y_offset",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "",
+                "string_capacity": 0,
+                "type_id": 7
+              }
+            },
+            {
+              "default_value": "",
+              "name": "height",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "",
+                "string_capacity": 0,
+                "type_id": 7
+              }
+            },
+            {
+              "default_value": "",
+              "name": "width",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "",
+                "string_capacity": 0,
+                "type_id": 7
+              }
+            },
+            {
+              "default_value": "",
+              "name": "do_rectify",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "",
+                "string_capacity": 0,
+                "type_id": 15
+              }
+            }
+          ],
+          "type_name": "sensor_msgs/msg/RegionOfInterest"
+        },
+        {
+          "fields": [
+            {
+              "default_value": "",
+              "name": "stamp",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "builtin_interfaces/msg/Time",
+                "string_capacity": 0,
+                "type_id": 1
+              }
+            },
+            {
+              "default_value": "",
+              "name": "frame_id",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "",
+                "string_capacity": 0,
+                "type_id": 17
+              }
+            }
+          ],
+          "type_name": "std_msgs/msg/Header"
+        }
+      ],
+      "type_description": {
+        "fields": [
+          {
+            "default_value": "",
+            "name": "header",
+            "type": {
+              "capacity": 0,
+              "nested_type_name": "std_msgs/msg/Header",
+              "string_capacity": 0,
+              "type_id": 1
+            }
+          },
+          {
+            "default_value": "",
+            "name": "height",
+            "type": {
+              "capacity": 0,
+              "nested_type_name": "",
+              "string_capacity": 0,
+              "type_id": 7
+            }
+          },
+          {
+            "default_value": "",
+            "name": "width",
+            "type": {
+              "capacity": 0,
+              "nested_type_name": "",
+              "string_capacity": 0,
+              "type_id": 7
+            }
+          },
+          {
+            "default_value": "",
+            "name": "distortion_model",
+            "type": {
+              "capacity": 0,
+              "nested_type_name": "",
+              "string_capacity": 0,
+              "type_id": 17
+            }
+          },
+          {
+            "default_value": "",
+            "name": "d",
+            "type": {
+              "capacity": 0,
+              "nested_type_name": "",
+              "string_capacity": 0,
+              "type_id": 155
+            }
+          },
+          {
+            "default_value": "",
+            "name": "k",
+            "type": {
+              "capacity": 9,
+              "nested_type_name": "",
+              "string_capacity": 0,
+              "type_id": 59
+            }
+          },
+          {
+            "default_value": "",
+            "name": "r",
+            "type": {
+              "capacity": 9,
+              "nested_type_name": "",
+              "string_capacity": 0,
+              "type_id": 59
+            }
+          },
+          {
+            "default_value": "",
+            "name": "p",
+            "type": {
+              "capacity": 12,
+              "nested_type_name": "",
+              "string_capacity": 0,
+              "type_id": 59
+            }
+          },
+          {
+            "default_value": "",
+            "name": "binning_x",
+            "type": {
+              "capacity": 0,
+              "nested_type_name": "",
+              "string_capacity": 0,
+              "type_id": 7
+            }
+          },
+          {
+            "default_value": "",
+            "name": "binning_y",
+            "type": {
+              "capacity": 0,
+              "nested_type_name": "",
+              "string_capacity": 0,
+              "type_id": 7
+            }
+          },
+          {
+            "default_value": "",
+            "name": "roi",
+            "type": {
+              "capacity": 0,
+              "nested_type_name": "sensor_msgs/msg/RegionOfInterest",
+              "string_capacity": 0,
+              "type_id": 1
+            }
+          }
+        ],
+        "type_name": "sensor_msgs/msg/CameraInfo"
+      }
+    },
+    "hash": "RIHS01_b3dfd68ff46c9d56c80fd3bd4ed22c7a4ddce8c8348f2f59c299e73118e7e275"
+  },
+  "shape_msgs/msg/Mesh": {
+    "description": {
+      "referenced_type_descriptions": [
+        {
+          "fields": [
+            {
+              "default_value": "",
+              "name": "x",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "",
+                "string_capacity": 0,
+                "type_id": 11
+              }
+            },
+            {
+              "default_value": "",
+              "name": "y",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "",
+                "string_capacity": 0,
+                "type_id": 11
+              }
+            },
+            {
+              "default_value": "",
+              "name": "z",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "",
+                "string_capacity": 0,
+                "type_id": 11
+              }
+            }
+          ],
+          "type_name": "geometry_msgs/msg/Point"
+        },
+        {
+          "fields": [
+            {
+              "default_value": "",
+              "name": "vertex_indices",
+              "type": {
+                "capacity": 3,
+                "nested_type_name": "",
+                "string_capacity": 0,
+                "type_id": 55
+              }
+            }
+          ],
+          "type_name": "shape_msgs/msg/MeshTriangle"
+        }
+      ],
+      "type_description": {
+        "fields": [
+          {
+            "default_value": "",
+            "name": "triangles",
+            "type": {
+              "capacity": 0,
+              "nested_type_name": "shape_msgs/msg/MeshTriangle",
+              "string_capacity": 0,
+              "type_id": 145
+            }
+          },
+          {
+            "default_value": "",
+            "name": "vertices",
+            "type": {
+              "capacity": 0,
+              "nested_type_name": "geometry_msgs/msg/Point",
+              "string_capacity": 0,
+              "type_id": 145
+            }
+          }
+        ],
+        "type_name": "shape_msgs/msg/Mesh"
+      }
+    },
+    "hash": "RIHS01_f2150b82d8ee7e8bc3f396a2b158aefb4b9a5510a474be271ba1268aebb55289"
+  },
+  "shape_msgs/msg/SolidPrimitive": {
+    "description": {
+      "referenced_type_descriptions": [
+        {
+          "fields": [
+            {
+              "default_value": "",
+              "name": "x",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "",
+                "string_capacity": 0,
+                "type_id": 10
+              }
+            },
+            {
+              "default_value": "",
+              "name": "y",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "",
+                "string_capacity": 0,
+                "type_id": 10
+              }
+            },
+            {
+              "default_value": "",
+              "name": "z",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "",
+                "string_capacity": 0,
+                "type_id": 10
+              }
+            }
+          ],
+          "type_name": "geometry_msgs/msg/Point32"
+        },
+        {
+          "fields": [
+            {
+              "default_value": "",
+              "name": "points",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "geometry_msgs/msg/Point32",
+                "string_capacity": 0,
+                "type_id": 145
+              }
+            }
+          ],
+          "type_name": "geometry_msgs/msg/Polygon"
+        }
+      ],
+      "type_description": {
+        "fields": [
+          {
+            "default_value": "",
+            "name": "type",
+            "type": {
+              "capacity": 0,
+              "nested_type_name": "",
+              "string_capacity": 0,
+              "type_id": 3
+            }
+          },
+          {
+            "default_value": "",
+            "name": "dimensions",
+            "type": {
+              "capacity": 3,
+              "nested_type_name": "",
+              "string_capacity": 0,
+              "type_id": 107
+            }
+          },
+          {
+            "default_value": "",
+            "name": "polygon",
+            "type": {
+              "capacity": 0,
+              "nested_type_name": "geometry_msgs/msg/Polygon",
+              "string_capacity": 0,
+              "type_id": 1
+            }
+          }
+        ],
+        "type_name": "shape_msgs/msg/SolidPrimitive"
+      }
+    },
+    "hash": "RIHS01_2802a15190aadc3f496584df4b0b4c5824d8a0b31aaef839faa75bc34dda38ac"
+  },
+  "std_msgs/msg/ByteMultiArray": {
+    "description": {
+      "referenced_type_descriptions": [
+        {
+          "fields": [
+            {
+              "default_value": "",
+              "name": "label",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "",
+                "string_capacity": 0,
+                "type_id": 17
+              }
+            },
+            {
+              "default_value": "",
+              "name": "size",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "",
+                "string_capacity": 0,
+                "type_id": 7
+              }
+            },
+            {
+              "default_value": "",
+              "name": "stride",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "",
+                "string_capacity": 0,
+                "type_id": 7
+              }
+            }
+          ],
+          "type_name": "std_msgs/msg/MultiArrayDimension"
+        },
+        {
+          "fields": [
+            {
+              "default_value": "",
+              "name": "dim",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "std_msgs/msg/MultiArrayDimension",
+                "string_capacity": 0,
+                "type_id": 145
+              }
+            },
+            {
+              "default_value": "",
+              "name": "data_offset",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "",
+                "string_capacity": 0,
+                "type_id": 7
+              }
+            }
+          ],
+          "type_name": "std_msgs/msg/MultiArrayLayout"
+        }
+      ],
+      "type_description": {
+        "fields": [
+          {
+            "default_value": "",
+            "name": "layout",
+            "type": {
+              "capacity": 0,
+              "nested_type_name": "std_msgs/msg/MultiArrayLayout",
+              "string_capacity": 0,
+              "type_id": 1
+            }
+          },
+          {
+            "default_value": "",
+            "name": "data",
+            "type": {
+              "capacity": 0,
+              "nested_type_name": "",
+              "string_capacity": 0,
+              "type_id": 160
+            }
+          }
+        ],
+        "type_name": "std_msgs/msg/ByteMultiArray"
+      }
+    },
+    "hash": "RIHS01_972fec7f50ab3c1d06783c228e79e8a9a509021708c511c059926261ada901d4"
+  },
+  "std_msgs/msg/Char": {
+    "description": {
+      "referenced_type_descriptions": [],
+      "type_description": {
+        "fields": [
+          {
+            "default_value": "",
+            "name": "data",
+            "type": {
+              "capacity": 0,
+              "nested_type_name": "",
+              "string_capacity": 0,
+              "type_id": 3
+            }
+          }
+        ],
+        "type_name": "std_msgs/msg/Char"
+      }
+    },
+    "hash": "RIHS01_3ad2d04dd29ba19d04b16659afa3ccaedd691914b02a64e82e252f2fa6a586a9"
+  },
+  "std_msgs/msg/Empty": {
+    "description": {
+      "referenced_type_descriptions": [],
+      "type_description": {
+        "fields": [
+          {
+            "default_value": "",
+            "name": "structure_needs_at_least_one_member",
+            "type": {
+              "capacity": 0,
+              "nested_type_name": "",
+              "string_capacity": 0,
+              "type_id": 3
+            }
+          }
+        ],
+        "type_name": "std_msgs/msg/Empty"
+      }
+    },
+    "hash": "RIHS01_20b625256f32d5dbc0d04fee44f43c41e51c70d3502f84b4a08e7a9c26a96312"
+  },
+  "std_srvs/srv/Empty": {
+    "description": {
+      "referenced_type_descriptions": [
+        {
+          "fields": [
+            {
+              "default_value": "",
+              "name": "sec",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "",
+                "string_capacity": 0,
+                "type_id": 6
+              }
+            },
+            {
+              "default_value": "",
+              "name": "nanosec",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "",
+                "string_capacity": 0,
+                "type_id": 7
+              }
+            }
+          ],
+          "type_name": "builtin_interfaces/msg/Time"
+        },
+        {
+          "fields": [
+            {
+              "default_value": "",
+              "name": "event_type",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "",
+                "string_capacity": 0,
+                "type_id": 3
+              }
+            },
+            {
+              "default_value": "",
+              "name": "stamp",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "builtin_interfaces/msg/Time",
+                "string_capacity": 0,
+                "type_id": 1
+              }
+            },
+            {
+              "default_value": "",
+              "name": "client_gid",
+              "type": {
+                "capacity": 16,
+                "nested_type_name": "",
+                "string_capacity": 0,
+                "type_id": 51
+              }
+            },
+            {
+              "default_value": "",
+              "name": "sequence_number",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "",
+                "string_capacity": 0,
+                "type_id": 8
+              }
+            }
+          ],
+          "type_name": "service_msgs/msg/ServiceEventInfo"
+        },
+        {
+          "fields": [
+            {
+              "default_value": "",
+              "name": "info",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "service_msgs/msg/ServiceEventInfo",
+                "string_capacity": 0,
+                "type_id": 1
+              }
+            },
+            {
+              "default_value": "",
+              "name": "request",
+              "type": {
+                "capacity": 1,
+                "nested_type_name": "std_srvs/srv/Empty_Request",
+                "string_capacity": 0,
+                "type_id": 97
+              }
+            },
+            {
+              "default_value": "",
+              "name": "response",
+              "type": {
+                "capacity": 1,
+                "nested_type_name": "std_srvs/srv/Empty_Response",
+                "string_capacity": 0,
+                "type_id": 97
+              }
+            }
+          ],
+          "type_name": "std_srvs/srv/Empty_Event"
+        },
+        {
+          "fields": [
+            {
+              "default_value": "",
+              "name": "structure_needs_at_least_one_member",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "",
+                "string_capacity": 0,
+                "type_id": 3
+              }
+            }
+          ],
+          "type_name": "std_srvs/srv/Empty_Request"
+        },
+        {
+          "fields": [
+            {
+              "default_value": "",
+              "name": "structure_needs_at_least_one_member",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "",
+                "string_capacity": 0,
+                "type_id": 3
+              }
+            }
+          ],
+          "type_name": "std_srvs/srv/Empty_Response"
+        }
+      ],
+      "type_description": {
+        "fields": [
+          {
+            "default_value": "",
+            "name": "request_message",
+            "type": {
+              "capacity": 0,
+              "nested_type_name": "std_srvs/srv/Empty_Request",
+              "string_capacity": 0,
+              "type_id": 1
+            }
+          },
+          {
+            "default_value": "",
+            "name": "response_message",
+            "type": {
+              "capacity": 0,
+              "nested_type_name": "std_srvs/srv/Empty_Response",
+              "string_capacity": 0,
+              "type_id": 1
+            }
+          },
+          {
+            "default_value": "",
+            "name": "event_message",
+            "type": {
+              "capacity": 0,
+              "nested_type_name": "std_srvs/srv/Empty_Event",
+              "string_capacity": 0,
+              "type_id": 1
+            }
+          }
+        ],
+        "type_name": "std_srvs/srv/Empty"
+      }
+    },
+    "hash": "RIHS01_5888399dedec5ccc85ea6451949fd2c9f97bfdf963f9a588821639fcd31b5d19"
+  },
+  "std_srvs/srv/SetBool": {
+    "description": {
+      "referenced_type_descriptions": [
+        {
+          "fields": [
+            {
+              "default_value": "",
+              "name": "sec",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "",
+                "string_capacity": 0,
+                "type_id": 6
+              }
+            },
+            {
+              "default_value": "",
+              "name": "nanosec",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "",
+                "string_capacity": 0,
+                "type_id": 7
+              }
+            }
+          ],
+          "type_name": "builtin_interfaces/msg/Time"
+        },
+        {
+          "fields": [
+            {
+              "default_value": "",
+              "name": "event_type",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "",
+                "string_capacity": 0,
+                "type_id": 3
+              }
+            },
+            {
+              "default_value": "",
+              "name": "stamp",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "builtin_interfaces/msg/Time",
+                "string_capacity": 0,
+                "type_id": 1
+              }
+            },
+            {
+              "default_value": "",
+              "name": "client_gid",
+              "type": {
+                "capacity": 16,
+                "nested_type_name": "",
+                "string_capacity": 0,
+                "type_id": 51
+              }
+            },
+            {
+              "default_value": "",
+              "name": "sequence_number",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "",
+                "string_capacity": 0,
+                "type_id": 8
+              }
+            }
+          ],
+          "type_name": "service_msgs/msg/ServiceEventInfo"
+        },
+        {
+          "fields": [
+            {
+              "default_value": "",
+              "name": "info",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "service_msgs/msg/ServiceEventInfo",
+                "string_capacity": 0,
+                "type_id": 1
+              }
+            },
+            {
+              "default_value": "",
+              "name": "request",
+              "type": {
+                "capacity": 1,
+                "nested_type_name": "std_srvs/srv/SetBool_Request",
+                "string_capacity": 0,
+                "type_id": 97
+              }
+            },
+            {
+              "default_value": "",
+              "name": "response",
+              "type": {
+                "capacity": 1,
+                "nested_type_name": "std_srvs/srv/SetBool_Response",
+                "string_capacity": 0,
+                "type_id": 97
+              }
+            }
+          ],
+          "type_name": "std_srvs/srv/SetBool_Event"
+        },
+        {
+          "fields": [
+            {
+              "default_value": "",
+              "name": "data",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "",
+                "string_capacity": 0,
+                "type_id": 15
+              }
+            }
+          ],
+          "type_name": "std_srvs/srv/SetBool_Request"
+        },
+        {
+          "fields": [
+            {
+              "default_value": "",
+              "name": "success",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "",
+                "string_capacity": 0,
+                "type_id": 15
+              }
+            },
+            {
+              "default_value": "",
+              "name": "message",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "",
+                "string_capacity": 0,
+                "type_id": 17
+              }
+            }
+          ],
+          "type_name": "std_srvs/srv/SetBool_Response"
+        }
+      ],
+      "type_description": {
+        "fields": [
+          {
+            "default_value": "",
+            "name": "request_message",
+            "type": {
+              "capacity": 0,
+              "nested_type_name": "std_srvs/srv/SetBool_Request",
+              "string_capacity": 0,
+              "type_id": 1
+            }
+          },
+          {
+            "default_value": "",
+            "name": "response_message",
+            "type": {
+              "capacity": 0,
+              "nested_type_name": "std_srvs/srv/SetBool_Response",
+              "string_capacity": 0,
+              "type_id": 1
+            }
+          },
+          {
+            "default_value": "",
+            "name": "event_message",
+            "type": {
+              "capacity": 0,
+              "nested_type_name": "std_srvs/srv/SetBool_Event",
+              "string_capacity": 0,
+              "type_id": 1
+            }
+          }
+        ],
+        "type_name": "std_srvs/srv/SetBool"
+      }
+    },
+    "hash": "RIHS01_abe9e4bb6b41b40e6789712c00ec8871923e089af3f667a79992a428cff2da0a"
+  },
+  "type_description_interfaces/srv/GetTypeDescription": {
+    "description": {
+      "referenced_type_descriptions": [
+        {
+          "fields": [
+            {
+              "default_value": "",
+              "name": "sec",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "",
+                "string_capacity": 0,
+                "type_id": 6
+              }
+            },
+            {
+              "default_value": "",
+              "name": "nanosec",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "",
+                "string_capacity": 0,
+                "type_id": 7
+              }
+            }
+          ],
+          "type_name": "builtin_interfaces/msg/Time"
+        },
+        {
+          "fields": [
+            {
+              "default_value": "",
+              "name": "event_type",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "",
+                "string_capacity": 0,
+                "type_id": 3
+              }
+            },
+            {
+              "default_value": "",
+              "name": "stamp",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "builtin_interfaces/msg/Time",
+                "string_capacity": 0,
+                "type_id": 1
+              }
+            },
+            {
+              "default_value": "",
+              "name": "client_gid",
+              "type": {
+                "capacity": 16,
+                "nested_type_name": "",
+                "string_capacity": 0,
+                "type_id": 51
+              }
+            },
+            {
+              "default_value": "",
+              "name": "sequence_number",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "",
+                "string_capacity": 0,
+                "type_id": 8
+              }
+            }
+          ],
+          "type_name": "service_msgs/msg/ServiceEventInfo"
+        },
+        {
+          "fields": [
+            {
+              "default_value": "",
+              "name": "name",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "",
+                "string_capacity": 0,
+                "type_id": 17
+              }
+            },
+            {
+              "default_value": "",
+              "name": "type",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "type_description_interfaces/msg/FieldType",
+                "string_capacity": 0,
+                "type_id": 1
+              }
+            },
+            {
+              "default_value": "",
+              "name": "default_value",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "",
+                "string_capacity": 0,
+                "type_id": 17
+              }
+            }
+          ],
+          "type_name": "type_description_interfaces/msg/Field"
+        },
+        {
+          "fields": [
+            {
+              "default_value": "0",
+              "name": "type_id",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "",
+                "string_capacity": 0,
+                "type_id": 3
+              }
+            },
+            {
+              "default_value": "",
+              "name": "capacity",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "",
+                "string_capacity": 0,
+                "type_id": 9
+              }
+            },
+            {
+              "default_value": "",
+              "name": "string_capacity",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "",
+                "string_capacity": 0,
+                "type_id": 9
+              }
+            },
+            {
+              "default_value": "",
+              "name": "nested_type_name",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "",
+                "string_capacity": 255,
+                "type_id": 21
+              }
+            }
+          ],
+          "type_name": "type_description_interfaces/msg/FieldType"
+        },
+        {
+          "fields": [
+            {
+              "default_value": "",
+              "name": "type_name",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "",
+                "string_capacity": 255,
+                "type_id": 21
+              }
+            },
+            {
+              "default_value": "",
+              "name": "fields",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "type_description_interfaces/msg/Field",
+                "string_capacity": 0,
+                "type_id": 145
+              }
+            }
+          ],
+          "type_name": "type_description_interfaces/msg/IndividualTypeDescription"
+        },
+        {
+          "fields": [
+            {
+              "default_value": "",
+              "name": "key",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "",
+                "string_capacity": 0,
+                "type_id": 17
+              }
+            },
+            {
+              "default_value": "",
+              "name": "value",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "",
+                "string_capacity": 0,
+                "type_id": 17
+              }
+            }
+          ],
+          "type_name": "type_description_interfaces/msg/KeyValue"
+        },
+        {
+          "fields": [
+            {
+              "default_value": "",
+              "name": "type_description",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "type_description_interfaces/msg/IndividualTypeDescription",
+                "string_capacity": 0,
+                "type_id": 1
+              }
+            },
+            {
+              "default_value": "",
+              "name": "referenced_type_descriptions",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "type_description_interfaces/msg/IndividualTypeDescription",
+                "string_capacity": 0,
+                "type_id": 145
+              }
+            }
+          ],
+          "type_name": "type_description_interfaces/msg/TypeDescription"
+        },
+        {
+          "fields": [
+            {
+              "default_value": "",
+              "name": "type_name",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "",
+                "string_capacity": 0,
+                "type_id": 17
+              }
+            },
+            {
+              "default_value": "",
+              "name": "encoding",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "",
+                "string_capacity": 0,
+                "type_id": 17
+              }
+            },
+            {
+              "default_value": "",
+              "name": "raw_file_contents",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "",
+                "string_capacity": 0,
+                "type_id": 17
+              }
+            }
+          ],
+          "type_name": "type_description_interfaces/msg/TypeSource"
+        },
+        {
+          "fields": [
+            {
+              "default_value": "",
+              "name": "info",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "service_msgs/msg/ServiceEventInfo",
+                "string_capacity": 0,
+                "type_id": 1
+              }
+            },
+            {
+              "default_value": "",
+              "name": "request",
+              "type": {
+                "capacity": 1,
+                "nested_type_name": "type_description_interfaces/srv/GetTypeDescription_Request",
+                "string_capacity": 0,
+                "type_id": 97
+              }
+            },
+            {
+              "default_value": "",
+              "name": "response",
+              "type": {
+                "capacity": 1,
+                "nested_type_name": "type_description_interfaces/srv/GetTypeDescription_Response",
+                "string_capacity": 0,
+                "type_id": 97
+              }
+            }
+          ],
+          "type_name": "type_description_interfaces/srv/GetTypeDescription_Event"
+        },
+        {
+          "fields": [
+            {
+              "default_value": "",
+              "name": "type_name",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "",
+                "string_capacity": 0,
+                "type_id": 17
+              }
+            },
+            {
+              "default_value": "",
+              "name": "type_hash",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "",
+                "string_capacity": 0,
+                "type_id": 17
+              }
+            },
+            {
+              "default_value": "True",
+              "name": "include_type_sources",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "",
+                "string_capacity": 0,
+                "type_id": 15
+              }
+            }
+          ],
+          "type_name": "type_description_interfaces/srv/GetTypeDescription_Request"
+        },
+        {
+          "fields": [
+            {
+              "default_value": "",
+              "name": "successful",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "",
+                "string_capacity": 0,
+                "type_id": 15
+              }
+            },
+            {
+              "default_value": "",
+              "name": "failure_reason",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "",
+                "string_capacity": 0,
+                "type_id": 17
+              }
+            },
+            {
+              "default_value": "",
+              "name": "type_description",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "type_description_interfaces/msg/TypeDescription",
+                "string_capacity": 0,
+                "type_id": 1
+              }
+            },
+            {
+              "default_value": "",
+              "name": "type_sources",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "type_description_interfaces/msg/TypeSource",
+                "string_capacity": 0,
+                "type_id": 145
+              }
+            },
+            {
+              "default_value": "",
+              "name": "extra_information",
+              "type": {
+                "capacity": 0,
+                "nested_type_name": "type_description_interfaces/msg/KeyValue",
+                "string_capacity": 0,
+                "type_id": 145
+              }
+            }
+          ],
+          "type_name": "type_description_interfaces/srv/GetTypeDescription_Response"
+        }
+      ],
+      "type_description": {
+        "fields": [
+          {
+            "default_value": "",
+            "name": "request_message",
+            "type": {
+              "capacity": 0,
+              "nested_type_name": "type_description_interfaces/srv/GetTypeDescription_Request",
+              "string_capacity": 0,
+              "type_id": 1
+            }
+          },
+          {
+            "default_value": "",
+            "name": "response_message",
+            "type": {
+              "capacity": 0,
+              "nested_type_name": "type_description_interfaces/srv/GetTypeDescription_Response",
+              "string_capacity": 0,
+              "type_id": 1
+            }
+          },
+          {
+            "default_value": "",
+            "name": "event_message",
+            "type": {
+              "capacity": 0,
+              "nested_type_name": "type_description_interfaces/srv/GetTypeDescription_Event",
+              "string_capacity": 0,
+              "type_id": 1
+            }
+          }
+        ],
+        "type_name": "type_description_interfaces/srv/GetTypeDescription"
+      }
+    },
+    "hash": "RIHS01_69b9c19c1021405984cc60dbbb1edceb147a6538b411d812ba6afabeed962cd5"
+  }
+}

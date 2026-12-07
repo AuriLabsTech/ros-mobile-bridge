@@ -76,7 +76,7 @@ import { PendingCalls } from './PendingCalls';
 import { randomBytes } from './randomBytes';
 import { ReconnectCycle } from './ReconnectCycle';
 import { encodeAttachment, readAttachment } from './rmwZenoh/attachment';
-import { RosGraph } from './rmwZenoh/graph';
+import { RosGraph, qualifiedNodeName } from './rmwZenoh/graph';
 import {
   DEFAULT_QOS,
   TYPE_HASH_NOT_SUPPORTED,
@@ -94,6 +94,7 @@ import {
   type NodeInfo,
 } from './rmwZenoh/keyexpr';
 import { ZenohRobotClock } from './rmwZenoh/robotClock';
+import { RobotAskTimeout, RobotDefinitions } from './rmwZenoh/typeDescription';
 import { refuseRobotNow } from './robotTime';
 import { safeLogger } from './safeLogger';
 import { SchemaSources, type LocalDefinitions } from './schemaSources';
@@ -134,6 +135,8 @@ interface ZenohLabel extends DeliveryLabel {
    * under another segment may need another codec.
    */
   readonly hashSegment: string;
+  /** With no codec: why the robot's own description could not be used, if it was asked. */
+  readonly robotSaid: string | null;
 }
 
 /**
@@ -226,10 +229,20 @@ interface ServiceTarget {
   ddsType: string;
   rosType: string;
   hashSegment: string;
+  /** The servers' nodes, fully qualified: the robot's description is asked of them. */
+  nodes: string[];
 }
 
 /** The default local timeout of a call, as on the other clients. */
 const DEFAULT_CALL_TIMEOUT_MS = 30_000;
+
+/**
+ * How long a node's `~/get_type_description` may take. The nodes behind a
+ * type are asked at once, so this is the longest a subscription waits
+ * pending for the robot's answer: a node that holds the call (a busy
+ * single-threaded executor) does not hold it for a whole call timeout.
+ */
+const ROBOT_DESCRIPTION_TIMEOUT_MS = 5_000;
 
 const TEXT_DECODER = new TextDecoder();
 
@@ -259,6 +272,49 @@ function encodeServiceRequest(
       'of the type is known, so a non-empty request cannot be encoded. Supply it in ' +
       'schemaTexts; an empty request still goes out as the empty message.',
   );
+}
+
+/** A request's CDR, or the error that says why it could not be written. */
+function encodedRequest(
+  service: string,
+  rosType: string,
+  defs: MessageDefinition[] | undefined,
+  request: Record<string, unknown>,
+): Uint8Array | Error {
+  try {
+    return encodeServiceRequest(service, rosType, defs, request);
+  } catch (err) {
+    return new Error(
+      `Failed to encode request for "${service}": ` +
+        (err instanceof Error ? err.message : String(err)),
+    );
+  }
+}
+
+/** A type hash that could not be computed, as `serviceDefinitions` records it. */
+const UNCOMPUTED = '';
+
+/**
+ * Why a call to `target` is refused: the definition held has hash
+ * `unmatched` (or `UNCOMPUTED`), not the server's, and the robot's own
+ * description could not stand in, for the reason `robotSaid` when it was
+ * asked.
+ */
+function serviceHashRefusal(
+  target: ServiceTarget,
+  unmatched: string,
+  robotSaid: string | null,
+): Error {
+  const held =
+    unmatched === UNCOMPUTED
+      ? `the type hash of ${target.rosType} could not be computed: its text refers to a ` +
+        'type no schema text defines. Supply that type in schemaTexts.'
+      : `the robot's type hash for ${target.rosType} is ${target.hashSegment}, and the ` +
+        `definition this client holds has ${unmatched}. Supply the text the robot's ` +
+        'server was built from in schemaTexts.';
+  const robot =
+    robotSaid === null ? '' : ` The robot's own description could not be used: ${robotSaid}.`;
+  return new Error(held + robot);
 }
 
 /**
@@ -414,6 +470,20 @@ function sessionEndError(cause: SessionEnd): Error {
   }
 }
 
+/**
+ * {@link IProtocolClient} over a Zenoh router that carries a ROS 2 graph
+ * (rmw_zenoh), with no bridge node on the robot.
+ *
+ * With no bridge, the client encodes and decodes messages itself, so it
+ * needs each type's definition: a text from `schemaTexts`, the bundled
+ * standard types, or, on Jazzy and later, the robot's own description of
+ * the type. That last one is asked of the nodes that publish the topic or
+ * serve the service, all at once, and each may take up to 5 s to answer.
+ * Meanwhile a `subscribe()` stays `'pending'` and delivers nothing, and a
+ * `callService()` waits inside its own `timeoutMs`. Supplying the type in
+ * `schemaTexts` skips the wait. When no node can describe the type, the
+ * subscription delivers raw bytes and warns once with the robot's reason.
+ */
 export class ZenohClient implements IProtocolClient {
   private readonly logger: ProtocolLogger;
   private readonly reconnect: ReconnectCycle;
@@ -512,6 +582,30 @@ export class ZenohClient implements IProtocolClient {
   private readonly subscriptions = new Map<string, ZenohSubscription>();
   /** Labels by ROS type for the current link, so each type's codec is compiled once. */
   private readonly labels = new Map<string, ZenohLabel>();
+  /** The definitions a type hash refused that a warning already named, for the current link. */
+  private readonly hashWarned = new Set<string>();
+  /**
+   * The robot's own descriptions of types no supplied or bundled text
+   * covers, asked of its nodes (ADR 0030 decision 7, step 3) and kept for
+   * the link. An answer lets the subscriptions waiting on it look again.
+   */
+  private readonly robotDefinitions = new RobotDefinitions(
+    // Not through callService: the client's own ask is not the app acting,
+    // so it must not let a node that timed out be asked again.
+    (service, request) =>
+      this.startServiceCall(
+        service,
+        request,
+        ROBOT_DESCRIPTION_TIMEOUT_MS,
+        (message) => new RobotAskTimeout(message),
+      ),
+    () => this.refreshSubscriptions(),
+    (err) =>
+      this.logger.error(
+        "[ZenohClient] Refreshing subscriptions after the robot's description answer failed:",
+        err,
+      ),
+  );
   /** The next entity id within this client's node, for its endpoint tokens. */
   private nextEntityId = 1;
   private readonly breakerListeners = new KeyedListenerSets<string, CircuitBreakerState>(
@@ -878,7 +972,7 @@ export class ZenohClient implements IProtocolClient {
     }
     // Before the listeners: a listener that reads a subscription's state
     // after a publisher appeared finds it active.
-    for (const sub of this.subscriptions.values()) this.refreshSubscription(sub, session, domain);
+    this.refreshSubscriptions();
     this.rerouteStalePublishers(session);
     // Calls made before the graph was read go out now; each settles its
     // promise later, so no listener runs here.
@@ -930,10 +1024,19 @@ export class ZenohClient implements IProtocolClient {
     };
   }
 
+  /** Bring every subscription in line with the graph and with what is known of its type. */
+  private refreshSubscriptions(): void {
+    const session = this.session;
+    const domain = this.graph.domainId();
+    if (!session || domain === undefined || !this.graphViewComplete) return;
+    for (const sub of this.subscriptions.values()) this.refreshSubscription(sub, session, domain);
+  }
+
   /**
    * Bring one subscription in line with the graph: active once its
    * publishers agree on one type, pending with one warning while they
-   * disagree, pending while there are none. The first time it turns active
+   * disagree, pending while there are none, and pending while the robot is
+   * asked for the type's description. The first time it turns active
    * its Zenoh subscriber and MS token are declared; a later change of type,
    * type hash or QoS redeclares the token. ADR 0033 decision 3: when every
    * publisher is transient local, the token says so and their history is
@@ -961,7 +1064,9 @@ export class ZenohClient implements IProtocolClient {
     // Settled: a disagreement that comes back is news again.
     sub.warnedTypes = null;
     const publisher = publishers[0]!;
-    this.settleLabel(sub, publisher);
+    // Nothing is declared before the definition is known: a sample, or a
+    // latched one the history query brings, would arrive with none.
+    if (!this.settleLabel(sub, publishers)) return;
     if (sub.subscriberIds.length === 0 && !sub.delivery.paused) {
       sub.subscriberIds = [
         session.declareSubscriber(topicSubscriptionKeyExpr(domain, sub.topic)),
@@ -1061,55 +1166,91 @@ export class ZenohClient implements IProtocolClient {
     }
   }
 
-  /** Give `sub` the label for `publisher`'s type and type hash. */
-  private settleLabel(sub: ZenohSubscription, publisher: GraphEndpoint): void {
-    const { rosType, hashSegment } = publisher;
-    if (sub.label?.schemaName !== rosType || sub.label.hashSegment !== hashSegment) {
-      sub.label = this.labelFor(rosType, hashSegment);
-    }
+  /**
+   * Give `sub` the label for the type and type hash its publishers agree
+   * on. `false` while the robot is asked for the type's description: `sub`
+   * has no label until the answer.
+   */
+  private settleLabel(sub: ZenohSubscription, publishers: readonly GraphEndpoint[]): boolean {
+    const { rosType, hashSegment } = publishers[0]!;
+    // A label the robot could not describe is looked at again: a publisher
+    // node that joined since may describe the type (the lookup asks only
+    // nodes it has not asked).
+    const same = sub.label?.schemaName === rosType && sub.label.hashSegment === hashSegment;
+    if (same && sub.label!.robotSaid === null) return true;
+    const next = this.labelFor(rosType, hashSegment, publishers);
+    // A raw subscription stays raw while the robot is asked again.
+    if (same && next === null) return true;
+    sub.label = next;
+    return sub.label !== null;
   }
 
   /**
-   * The label and codec for `rosType` under `hashSegment`, from a supplied
-   * schema text or the bundle. Humble's keys carry no hash, and its
-   * publishers send Humble's layout of the standard types. On Jazzy and
-   * later a definition is used only if its type hash is the key's; one
-   * that is not warns, once per connection and type hash (the label cache
-   * is cleared on each drop), and gives way to the next (ADR 0030
-   * decision 7).
-   * The robot's `~/get_type_description` is not asked yet, so after the
-   * bundle comes raw delivery.
+   * The label and codec for `rosType` under `hashSegment`, in ADR 0030
+   * decision 7's order: a supplied schema text, the bundle, then the robot's
+   * own description, asked of the publishers' nodes. Humble's keys carry no
+   * hash, and its publishers send Humble's layout of the standard types;
+   * Humble nodes have no description service, so after the bundle comes raw
+   * delivery. On Jazzy and later a supplied or bundled definition is used
+   * only if its type hash is the key's; one that is not warns, once per
+   * connection and type hash (`hashMatches`), and gives way to the next. The robot's description is checked against the
+   * hash too (`rmwZenoh/typeDescription.ts`).
+   *
+   * `null` while the robot is asked: the answer refreshes the subscriptions.
    */
-  private labelFor(rosType: string, hashSegment: string): ZenohLabel {
+  private labelFor(
+    rosType: string,
+    hashSegment: string,
+    publishers: readonly GraphEndpoint[],
+  ): ZenohLabel | null {
     const cacheKey = `${rosType} ${hashSegment}`;
-    let label = this.labels.get(cacheKey);
-    if (!label) {
-      const form = hashForm(hashSegment);
-      const local = this.schemaSources.local(
-        rosType,
-        form === 'unsupported' ? 'humble' : 'current',
-        form === 'rihs01' ? (found) => this.hashMatches(found, hashSegment) : undefined,
-      );
-      const defs = local?.defs;
-      const codec = !defs
-        ? null
-        : (defs[0]?.definitions.length ?? 0) === 0
-          ? fieldlessCdrPayloadCodec()
-          : cdrPayloadCodec(defs);
-      label = { schemaName: rosType, encoding: 'cdr', codec, hashSegment };
-      this.labels.set(cacheKey, label);
+    const cached = this.labels.get(cacheKey);
+    if (cached) return cached;
+    const form = hashForm(hashSegment);
+    const local = this.schemaSources.local(
+      rosType,
+      form === 'unsupported' ? 'humble' : 'current',
+      form === 'rihs01' ? (found) => this.hashMatches(found, hashSegment) : undefined,
+    );
+    let defs = local?.defs;
+    let robotSaid: string | null = null;
+    if (!defs && form === 'rihs01') {
+      const nodes = [
+        ...new Set(publishers.map((p) => qualifiedNodeName(p.node.namespace, p.node.name))),
+      ];
+      const answer = this.robotDefinitions.settled(rosType, hashSegment, nodes);
+      if (answer === undefined) {
+        void this.robotDefinitions.lookup(rosType, hashSegment, nodes);
+        return null;
+      }
+      if ('sources' in answer) defs = answer.sources.local(rosType)?.defs;
+      else robotSaid = answer.unreadable;
     }
+    const label: ZenohLabel = {
+      schemaName: rosType,
+      encoding: 'cdr',
+      codec: defs ? codecFor(defs) : null,
+      hashSegment,
+      robotSaid,
+    };
+    // A failed robot lookup covers only the nodes it asked: another topic of
+    // this type, behind other nodes, looks again.
+    if (robotSaid === null) this.labels.set(cacheKey, label);
     return label;
   }
 
   /**
-   * Whether `found`'s type hash is `hashSegment`, warning when not. Only
-   * messages and an action's message parts carry one; anything else found
-   * here is not checked.
+   * Whether `found`'s type hash is `hashSegment`, warning when not, once per
+   * connection, definition and hash: a type is looked up again once the
+   * robot answers for it. Only messages and an action's message parts carry
+   * one; anything else found here is not checked.
    */
   private hashMatches(found: LocalDefinitions, hashSegment: string): boolean {
     const hash = found.typeHash?.();
     if (hash === undefined || hash === hashSegment) return true;
+    const warning = `${found.source} ${found.name} ${hashSegment}`;
+    if (this.hashWarned.has(warning)) return false;
+    this.hashWarned.add(warning);
     const what =
       found.source === 'supplied' ? 'the supplied schema text' : "the library's bundled definition";
     this.logger.warn(
@@ -1290,6 +1431,9 @@ export class ZenohClient implements IProtocolClient {
     for (const sub of this.subscriptions.values()) sub.delivery.dispose();
     this.subscriptions.clear();
     this.labels.clear();
+    this.hashWarned.clear();
+    // A restarted robot may run other builds of its types.
+    this.robotDefinitions.clear();
     // Publishers end with the link too, as on Foxglove and rosbridge; their
     // tokens died with the session.
     this.publishers.clear();
@@ -1452,6 +1596,8 @@ export class ZenohClient implements IProtocolClient {
     }
     let sub = this.subscriptions.get(topic);
     if (!sub) {
+      // The app acting is what lets a node that timed out be asked again.
+      this.robotDefinitions.forgetTimeouts();
       sub = this.newSubscription(topic, session);
       this.subscriptions.set(topic, sub);
       const domain = this.graph.domainId();
@@ -1509,8 +1655,11 @@ export class ZenohClient implements IProtocolClient {
         result
           ? `[ZenohClient] ${sub.topic}: a ${label.schemaName} message did not decode ` +
               `(${result.detail}); delivering raw bytes.`
-          : `[ZenohClient] ${sub.topic}: no definition of ${label.schemaName} is known; ` +
-              'delivering raw bytes. Supply it in schemaTexts to decode it.',
+          : `[ZenohClient] ${sub.topic}: no definition of ${label.schemaName} is known` +
+              (label.robotSaid === null
+                ? ''
+                : ` (the robot's own description could not be used: ${label.robotSaid})`) +
+              '; delivering raw bytes. Supply it in schemaTexts to decode it.',
       );
     }
     return payload;
@@ -1872,6 +2021,22 @@ export class ZenohClient implements IProtocolClient {
     refuseRobotNow(request, 'callService');
     const timeoutMs = options?.timeoutMs;
     validateCallServiceTimeoutMs(timeoutMs);
+    // The app acting is what lets a node that timed out be asked again.
+    this.robotDefinitions.forgetTimeouts();
+    return this.startServiceCall(service, request, timeoutMs, (message) => new Error(message));
+  }
+
+  /**
+   * One service call, as `callService` makes it for the app and as the
+   * client makes its own robot description asks; `timedOut` builds the
+   * error a timeout rejects with.
+   */
+  private startServiceCall(
+    service: string,
+    request: Record<string, unknown>,
+    timeoutMs: number | undefined,
+    timedOut: (message: string) => Error,
+  ): Promise<Record<string, unknown>> {
     if (!this.session || this.status !== 'connected') {
       return Promise.reject(new Error('Not connected'));
     }
@@ -1902,7 +2067,7 @@ export class ZenohClient implements IProtocolClient {
         if (call.rid !== null) this.session?.forgetQuery(call.rid);
         this.graphWaiters.delete(waiter);
         call.reject(
-          new Error(
+          timedOut(
             timeoutMs !== undefined
               ? `Service call "${service}" timed out after ${timeoutMs}ms`
               : `Service call "${service}" timed out after 30s`,
@@ -1939,20 +2104,17 @@ export class ZenohClient implements IProtocolClient {
       return;
     }
     const sides = this.serviceDefinitions(target);
+    if (sides === 'ask robot') {
+      this.askServersThenSend(session, target, callId, call, request);
+      return;
+    }
     if (sides instanceof Error) {
       fail(new Error(`Service "${call.service}" was not called: ${sides.message}`));
       return;
     }
-    let payload: Uint8Array;
-    try {
-      payload = encodeServiceRequest(call.service, target.rosType, sides.request, request);
-    } catch (err) {
-      fail(
-        new Error(
-          `Failed to encode request for "${call.service}": ` +
-            (err instanceof Error ? err.message : String(err)),
-        ),
-      );
+    const payload = encodedRequest(call.service, target.rosType, sides.request, request);
+    if (payload instanceof Error) {
+      fail(payload);
       return;
     }
     let client: ZenohServiceClient;
@@ -1991,20 +2153,39 @@ export class ZenohClient implements IProtocolClient {
   }
 
   /**
+   * Ask the nodes serving `target` for its description, then send call
+   * `callId` again: inside the call's own timeout, and once, since the
+   * answer is kept for the link.
+   */
+  private askServersThenSend(
+    session: ZenohSession,
+    target: ServiceTarget,
+    callId: number,
+    call: ZenohServiceCall,
+    request: Record<string, unknown>,
+  ): void {
+    void this.robotDefinitions.lookup(target.rosType, target.hashSegment, target.nodes).then(() => {
+      if (!call.settled && this.session === session) this.sendServiceCall(callId, call, request);
+    });
+  }
+
+  /**
    * The definitions of a service's two sides, each `undefined` when none
    * is known. On Jazzy and later a definition is used only if the hash of
    * its service is the one in the server's `SS` key, as for a topic (ADR
-   * 0030 decision 7); one that fails gives way to the next in the order.
-   * An `Error` when every definition found fails: the call would go out in
-   * a type the server does not serve.
+   * 0030 decision 7); one that fails gives way to the next in the order,
+   * whose last step is the robot's own description, asked of the server's
+   * node: `'ask robot'` until its answer is in. An `Error` when every
+   * definition found fails: the call would go out in a type the server does
+   * not serve.
    */
   private serviceDefinitions(
     target: ServiceTarget,
   ):
     | { request: MessageDefinition[] | undefined; response: MessageDefinition[] | undefined }
+    | 'ask robot'
     | Error {
     const form = hashForm(target.hashSegment);
-    const UNCOMPUTED = '';
     let unmatched: string | null = null;
     const accept =
       form === 'rihs01'
@@ -2020,17 +2201,34 @@ export class ZenohClient implements IProtocolClient {
     const variant = form === 'unsupported' ? 'humble' : 'current';
     const request = this.schemaSources.local(`${target.rosType}_Request`, variant, accept);
     const response = this.schemaSources.local(`${target.rosType}_Response`, variant, accept);
-    if (unmatched !== null && (!request || !response)) {
-      return new Error(
-        unmatched === UNCOMPUTED
-          ? `the type hash of ${target.rosType} could not be computed: its text refers to a ` +
-              'type no schema text defines. Supply that type in schemaTexts.'
-          : `the robot's type hash for ${target.rosType} is ${target.hashSegment}, and the ` +
-              `definition this client holds has ${unmatched}. Supply the text the robot's ` +
-              'server was built from in schemaTexts.',
-      );
+    if (request && response) return { request: request.defs, response: response.defs };
+    const robot = form === 'rihs01' ? this.robotServiceSides(target) : { robotSaid: null };
+    if (robot === 'ask robot' || 'request' in robot) return robot;
+    if (unmatched !== null) {
+      return serviceHashRefusal(target, unmatched, robot.robotSaid);
     }
     return { request: request?.defs, response: response?.defs };
+  }
+
+  /**
+   * Both sides of a service from the robot's description of the server's
+   * type, which was checked against its hash; `'ask robot'` until the
+   * server's node answered; else why the answer could not be used.
+   */
+  private robotServiceSides(
+    target: ServiceTarget,
+  ):
+    | { request: MessageDefinition[]; response: MessageDefinition[] }
+    | 'ask robot'
+    | { robotSaid: string | null } {
+    const answer = this.robotDefinitions.settled(target.rosType, target.hashSegment, target.nodes);
+    if (answer === undefined) return 'ask robot';
+    if (!('sources' in answer)) return { robotSaid: answer.unreadable };
+    const request = answer.sources.local(`${target.rosType}_Request`);
+    const response = answer.sources.local(`${target.rosType}_Response`);
+    return request && response
+      ? { request: request.defs, response: response.defs }
+      : { robotSaid: null };
   }
 
   /** The query of one service call, its answers settling `call`. Returns its request id. */
@@ -2103,12 +2301,16 @@ export class ZenohClient implements IProtocolClient {
       } catch {
         continue; // a token this module would not name a key for
       }
-      targets.set(key, {
+      const target = targets.get(key) ?? {
         key,
         ddsType: e.ddsType,
         rosType: e.rosType,
         hashSegment: e.hashSegment,
-      });
+        nodes: [],
+      };
+      const node = qualifiedNodeName(e.node.namespace, e.node.name);
+      if (!target.nodes.includes(node)) target.nodes.push(node);
+      targets.set(key, target);
     }
     if (targets.size === 0) return new Error(`Service "${service}" not available`);
     if (targets.size > 1) {

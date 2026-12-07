@@ -28,8 +28,12 @@ import { type ReachedText, serviceTypeHash, typeHash } from './rmwZenoh/typeHash
 import { stripInterfaceKind } from './schemaName';
 import { HUMBLE_VARIANTS, STANDARD_DEFINITIONS } from './standardDefinitions';
 
-/** Where {@link SchemaSources.local} found a definition. */
-export type LocalSource = 'supplied' | 'bundled';
+/**
+ * Where {@link SchemaSources.local} found a definition: a supplied schema
+ * text, the bundle, or (Zenoh) the texts read from a node's
+ * `~/get_type_description`, held in a `SchemaSources` of their own.
+ */
+export type LocalSource = 'supplied' | 'bundled' | 'robot';
 
 /**
  * Which texts of the 14 standard packages a lookup may use: `'humble'` for
@@ -171,18 +175,20 @@ export class SchemaSources {
   /**
    * @param schemaTexts the app's `schemaTexts` option.
    * @param warn where the one warning per type supplied nowhere goes.
+   * @param source what the texts are: the app's, or a robot's description.
    * @throws TypeError for a key that is not a 3-part `msg`, `srv` or
    * `action` name, or a text that does not parse.
    */
   constructor(
     schemaTexts?: Readonly<Record<string, string>>,
     private readonly warn: (line: string) => void = () => {},
+    source: 'supplied' | 'robot' = 'supplied',
   ) {
     if (!schemaTexts) return;
     const units = Object.entries(schemaTexts).flatMap(([key, text]) => unitsOf(key, text));
     this.suppliedBlocks = blocksOf(units);
     for (const unit of units) {
-      this.supplied.set(unit.name, parseUnit(unit, this.suppliedBlocks, 'supplied'));
+      this.supplied.set(unit.name, parseUnit(unit, this.suppliedBlocks, source));
       this.suppliedUnits.set(unit.name, unit);
     }
   }
@@ -195,8 +201,9 @@ export class SchemaSources {
    * `<Service>_Response`), so a 3-part name whose kind is not `srv` never
    * matches it.
    *
-   * With `standard`, the bundle also holds the 14 standard packages, under
-   * their 3-part names, in the texts of that variant.
+   * With `standard`, the bundle also holds the 14 standard packages and
+   * `type_description_interfaces`, under their 3-part names, in the texts
+   * of that variant.
    *
    * `accept` may refuse a definition found; the search then goes on down
    * the order (ADR 0030 decision 7: on Zenoh, a definition whose type hash

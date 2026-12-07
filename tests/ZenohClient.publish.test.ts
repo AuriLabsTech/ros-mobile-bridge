@@ -771,6 +771,8 @@ describe('publish: robot time under sim time', () => {
     const { c } = client();
     const router = await connected(c, clockPublisher, ...listener('aa', 'servo', '/cmd', true));
     c.subscribe('/clock', () => {});
+    // Clock is not bundled: the simulator's node is asked for it first.
+    await vi.advanceTimersByTimeAsync(0);
     router.put(CLOCK_KEY, clockSample(120, 500_000_000));
     expect(c.getRobotTimeStatus()).toMatchObject({ source: 'estimate', simTime: true });
     c.publish('/cmd', 'std_msgs/msg/Header', { stamp: ROBOT_NOW, frame_id: 'base_link' });
@@ -807,6 +809,7 @@ describe('publish: robot time under sim time', () => {
       ...listener('bb', 'echo', '/cmd', false),
     );
     c.subscribe('/clock', () => {});
+    await vi.advanceTimersByTimeAsync(0);
     router.put(CLOCK_KEY, clockSample(120, 0));
     c.publish('/cmd', 'std_msgs/msg/Header', { stamp: ROBOT_NOW, frame_id: 'base_link' });
     expect(stampOf(puts(router.ws)[0]!.payload)).toEqual({ sec: 120, nanosec: 0 });
@@ -864,6 +867,7 @@ describe('publish: robot time under sim time', () => {
     );
     c.subscribe('/clock', () => {});
     const offBag = c.subscribe('/bag/clock', () => {});
+    await vi.advanceTimersByTimeAsync(0);
     router.put(BAG_CLOCK_KEY, clockSample(999, 0));
     expect(c.getRobotTimeStatus()).toEqual({ source: 'unknown', simTime: true, sampleAgeMs: null });
     router.put(CLOCK_KEY, clockSample(120, 0));
@@ -891,6 +895,7 @@ describe('publish: robot time under sim time', () => {
     const { c } = client();
     const router = await connected(c, clockPublisher, ...listener('aa', 'servo', '/cmd', true));
     const off = c.subscribe('/clock', () => {});
+    await vi.advanceTimersByTimeAsync(0);
     router.put(CLOCK_KEY, clockSample(120, 0));
     expect(c.getRobotTimeStatus().source).toBe('estimate');
     off();

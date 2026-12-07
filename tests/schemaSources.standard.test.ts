@@ -105,8 +105,11 @@ describe('SchemaSources.local with the standard definitions', () => {
     expect(failed).toEqual([]);
   });
 
-  it('holds the 162 Jazzy files of the 14 packages and the five Humble variants', () => {
-    expect(Object.keys(STANDARD_DEFINITIONS)).toHaveLength(162);
+  it('holds the 162 Jazzy files of the 14 packages, the 7 of the description service, and the five Humble variants', () => {
+    expect(Object.keys(STANDARD_DEFINITIONS)).toHaveLength(169);
+    expect(
+      Object.keys(STANDARD_DEFINITIONS).filter((k) => k.startsWith('type_description_interfaces/')),
+    ).toHaveLength(7);
     expect(Object.keys(HUMBLE_VARIANTS).sort()).toEqual([
       'rcl_interfaces/msg/Log',
       'sensor_msgs/msg/BatteryState',

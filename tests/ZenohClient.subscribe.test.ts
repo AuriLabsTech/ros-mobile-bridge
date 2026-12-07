@@ -183,6 +183,9 @@ async function connected(c: ZenohClient): Promise<Router> {
 
 const hello = (text: string): Uint8Array => STRING_CODEC.encode({ data: text });
 
+/** Let the promise callbacks run; the timers are fake. */
+const settle = () => vi.advanceTimersByTimeAsync(0);
+
 describe('subscribe: pending until the graph shows a publisher', () => {
   it('ignores a subscribe while not connected, with a warning', () => {
     const { c, warnings } = client();
@@ -240,6 +243,9 @@ describe('subscribe: pending until the graph shows a publisher', () => {
     const otherHash = `RIHS01_${'a'.repeat(64)}`;
     router.undeclare(101);
     router.declare(9, endpoint('publisher', '/chatter', STRING_DDS, otherHash));
+    // No text matches that hash: the publisher's node is asked first, and
+    // has no description service here.
+    await settle();
     expect(c.getSubscriptionState('/chatter')).toBe('active');
     expect(router.sentText()).toContain(`${STRING_DDS}/${otherHash}/`);
   });
@@ -533,11 +539,17 @@ describe('subscribe: delivery', () => {
     const got: RosMessage[] = [];
     // The adaptive cap starts at 5 Hz; two frames in a row need it off.
     c.subscribe('/dock', (m) => got.push(m), { disableAdaptive: true });
+    // The publisher's node is asked first; it has no description service.
+    await settle();
     router.put(`${DOMAIN}/dock/${dds}/${STRING_HASH}`, hello('a'));
     router.put(`${DOMAIN}/dock/${dds}/${STRING_HASH}`, hello('b'));
     expect(got).toHaveLength(2);
     expect(got[0]!.data).toBeInstanceOf(Uint8Array);
-    expect(warnings.filter((w) => w.includes('/dock'))).toHaveLength(1);
+    const named = warnings.filter((w) => w.includes('/dock'));
+    expect(named).toHaveLength(1);
+    expect(named[0]).toContain(
+      `the robot's own description could not be used: /talker: Service "/talker/get_type_description" not available`,
+    );
   });
 
   it('decodes a standard type with no schema text, from the bundled definitions', async () => {
@@ -685,6 +697,7 @@ describe('subscribe: delivery', () => {
     router.snapshot(nodeToken(node()), endpoint('publisher', '/chatter', STRING_DDS, otherHash));
     const got: RosMessage[] = [];
     c.subscribe('/chatter', (m) => got.push(m));
+    await settle(); // the node asked first has no description service
     router.put(`${DOMAIN}/chatter/${STRING_DDS}/${otherHash}`, hello('hi'));
     expect(got[0]?.data).toBeInstanceOf(Uint8Array);
     const named = warnings.filter((w) => w.includes('type hash'));
