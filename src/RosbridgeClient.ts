@@ -38,8 +38,6 @@
 
 import {
   type ActionGoalHandle,
-  type ActionGoalAcceptance,
-  type ActionGoalOutcome,
   type BucketDef,
   type CallServiceOptions,
   type CircuitBreakerState,
@@ -81,6 +79,7 @@ import {
   validateCallServiceTimeoutMs,
 } from './errors';
 import { abandonSocket } from './abandonSocket';
+import { GoalSettlement } from './actionGoal';
 import { KeyedListenerSets, ListenerSet } from './listeners';
 import { DiscoveryStateHolder, type DiscoveryList } from './discoveryState';
 import { withSource } from './topicSource';
@@ -528,16 +527,13 @@ export class RosbridgeClient implements IProtocolClient {
     string,
     {
       action: string;
-      resolve: (outcome: ActionGoalOutcome) => void;
-      reject: (error: Error) => void;
       onFeedback: ((feedback: Record<string, unknown>) => void) | undefined;
       /**
-       * Idempotent settler for `ActionGoalHandle.acceptance` (ADR 0012).
-       * Every path that removes an entry from this map must call it: an entry
-       * dropped without settling leaves a promise pending for the life of the
-       * process, and the contract is that it always resolves.
+       * The handle's two promises (ADR 0012). Ending it removes this entry,
+       * so an entry never outlives its goal and a goal never ends without
+       * settling acceptance.
        */
-      settleAcceptance: (value: ActionGoalAcceptance) => void;
+      goal: GoalSettlement;
     }
   >();
   private actionGoalCounter = 0;
@@ -1409,20 +1405,9 @@ export class RosbridgeClient implements IProtocolClient {
     // evidence yet" is not "no evidence ever", so settling early would be a
     // prediction rather than a report, and it would be the wrong one for
     // nearly every goal. Never rejects, on any path.
-    let resolveAcceptance!: (value: ActionGoalAcceptance) => void;
-    const acceptance = new Promise<ActionGoalAcceptance>((resolve) => {
-      resolveAcceptance = resolve;
-    });
-    let acceptanceSettled = false;
-    const settleAcceptance = (value: ActionGoalAcceptance): void => {
-      if (acceptanceSettled) return;
-      acceptanceSettled = true;
-      resolveAcceptance(value);
-    };
-
-    const outcome = new Promise<ActionGoalOutcome>((resolve, reject) => {
-      this.pendingActionGoals.set(id, { action, resolve, reject, onFeedback, settleAcceptance });
-    });
+    const settlement = new GoalSettlement(() => this.pendingActionGoals.delete(id));
+    this.pendingActionGoals.set(id, { action, onFeedback, goal: settlement });
+    const { outcome, acceptance } = settlement;
 
     const frame: Record<string, unknown> = {
       op: 'send_action_goal',
@@ -2272,7 +2257,7 @@ export class RosbridgeClient implements IProtocolClient {
     // acceptance evidence whether or not anyone registered a callback for it.
     // (In practice the bridge is only asked to relay feedback when one was,
     // which is why this is the earliest evidence rather than the only one.)
-    pending.settleAcceptance('accepted');
+    pending.goal.accept();
     if (!pending.onFeedback) return;
     try {
       pending.onFeedback((msg.values ?? {}) as Record<string, unknown>);
@@ -2292,7 +2277,6 @@ export class RosbridgeClient implements IProtocolClient {
     const id = msg.id as string;
     const pending = this.pendingActionGoals.get(id);
     if (!pending) return;
-    this.pendingActionGoals.delete(id);
 
     const opSucceeded = msg.result === true || msg.result === 'true';
     if (!opSucceeded) {
@@ -2310,10 +2294,9 @@ export class RosbridgeClient implements IProtocolClient {
             : 'server-error';
       // Refusal is the one failure text that reports on the server's
       // decision. Everything else — no server, an unrecognized string — ends
-      // the goal without saying whether it was ever taken on, and saying so
-      // is the honest answer.
-      pending.settleAcceptance(reason === 'rejected' ? 'rejected' : 'unobservable');
-      pending.reject(new ActionGoalError(reason, pending.action, detail));
+      // the goal without saying whether it was ever taken on, and the
+      // settlement reports that as `'unobservable'`.
+      pending.goal.reject(new ActionGoalError(reason, pending.action, detail));
       return;
     }
 
@@ -2321,8 +2304,8 @@ export class RosbridgeClient implements IProtocolClient {
     // The status-0 disowning case never arises on this transport (the
     // bridge's action client holds a standing result request from
     // acceptance), so there is no terminal here that fails to imply it.
-    pending.settleAcceptance('accepted');
-    pending.resolve({
+    pending.goal.accept();
+    pending.goal.resolve({
       status: msg.status as number,
       result: (msg.values ?? {}) as Record<string, unknown>,
     });
@@ -2649,11 +2632,11 @@ export class RosbridgeClient implements IProtocolClient {
     // outcome is permanently unobservable — while the robot may keep
     // executing. That asymmetry is exactly what the 'disconnected' reason
     // exists to signal; goal failure it is not.
-    for (const [, pending] of this.pendingActionGoals) {
-      // The outcome became unobservable, and so did the answer to whether the
-      // goal was ever accepted.
-      pending.settleAcceptance('unobservable');
-      pending.reject(
+    // Copy first: ending a goal removes its entry. With no evidence before
+    // now, the settlement reports acceptance `'unobservable'`: the answer to
+    // whether the goal was ever accepted went with the outcome.
+    for (const pending of [...this.pendingActionGoals.values()]) {
+      pending.goal.reject(
         new ActionGoalError(
           'disconnected',
           pending.action,
@@ -2661,7 +2644,6 @@ export class RosbridgeClient implements IProtocolClient {
         ),
       );
     }
-    this.pendingActionGoals.clear();
 
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       for (const topic of this.advertisedTopics.keys()) {

@@ -41,7 +41,6 @@ import {
 import {
   type ActionGoalHandle,
   type ActionGoalAcceptance,
-  type ActionGoalOutcome,
   type BucketDef,
   type CallServiceOptions,
   type CircuitBreakerState,
@@ -83,6 +82,7 @@ import {
   validateCallServiceTimeoutMs,
 } from './errors';
 import { abandonSocket } from './abandonSocket';
+import { GoalSettlement } from './actionGoal';
 import { KeyedListenerSets, ListenerSet } from './listeners';
 import { DiscoveryStateHolder } from './discoveryState';
 import {
@@ -2164,20 +2164,14 @@ export class FoxgloveClient implements IProtocolClient {
     const key = uuidBytesToHex(uuid);
     const sendGoalService = `${action}/_action/send_goal`;
 
-    let resolveOutcome!: (o: ActionGoalOutcome) => void;
-    let rejectOutcome!: (e: Error) => void;
-    const outcome = new Promise<ActionGoalOutcome>((res, rej) => {
-      resolveOutcome = res;
-      rejectOutcome = rej;
-    });
-
     // Acceptance (ADR 0012). Resolves on evidence, never on a clock, and
     // never rejects: most callers will not await it, and a rejecting promise
     // nobody awaits is an unhandled-rejection trap in every runtime this
     // library targets. Four sources feed it, whichever lands first — the
     // dispatch response, a status entry naming the goal, a per-goal feedback
-    // frame, and a terminal that implies the goal ran — and `finish` supplies
-    // `'unobservable'` for a goal that ends having produced none of them.
+    // frame, and a terminal that implies the goal ran — and the settlement
+    // reports `'unobservable'` for a goal that ends having produced none of
+    // them.
     //
     // Three of the four are always present. The feedback source is not: the
     // subscription below is created only when the caller passed `onFeedback`,
@@ -2188,18 +2182,6 @@ export class FoxgloveClient implements IProtocolClient {
     // first feedback frame, with the feedback callback having fired zero
     // times when acceptance settled. Feedback is a redundant source here, not
     // a load-bearing one.
-    let resolveAcceptance!: (a: ActionGoalAcceptance) => void;
-    const acceptance = new Promise<ActionGoalAcceptance>((res) => {
-      resolveAcceptance = res;
-    });
-    let acceptanceSettled = false;
-    const settleAcceptance = (value: ActionGoalAcceptance): void => {
-      if (acceptanceSettled) return;
-      acceptanceSettled = true;
-      resolveAcceptance(value);
-    };
-
-    let settled = false;
     let unsubStatus: (() => void) | null = null;
     let unsubFeedback: (() => void) | null = null;
 
@@ -2221,9 +2203,9 @@ export class FoxgloveClient implements IProtocolClient {
       }
     };
 
-    const finish = (settleFn: () => void): void => {
-      if (settled) return;
-      settled = true;
+    // Ends the goal once: drops it from the teardown table and releases its
+    // requests and subscriptions before either promise settles.
+    const settlement = new GoalSettlement(() => {
       this.pendingActionGoals.delete(key);
       forgetPendingCalls();
       if (unsubStatus) {
@@ -2234,13 +2216,9 @@ export class FoxgloveClient implements IProtocolClient {
         unsubFeedback();
         unsubFeedback = null;
       }
-      settleFn();
-      // Last word on acceptance: the goal is over, so any evidence that was
-      // going to arrive has. Every earlier source is idempotent through
-      // `settleAcceptance`, so this only fires when none of them did.
-      settleAcceptance('unobservable');
-    };
-    const fail = (e: ActionGoalError): void => finish(() => rejectOutcome(e));
+    });
+    const { outcome, acceptance } = settlement;
+    const fail = (e: ActionGoalError): void => settlement.reject(e);
 
     // Fail fast on a stock bridge: without `include_hidden:=true` the
     // `_action/*` services are simply not advertised, and nothing later in
@@ -2278,7 +2256,7 @@ export class FoxgloveClient implements IProtocolClient {
           const goalId = (rec.goal_id as Record<string, unknown> | undefined)?.uuid;
           if (uuidValueToHex(goalId) !== key) return;
           // A server only feeds back on a goal it is executing.
-          settleAcceptance('accepted');
+          settlement.accept();
           const defs = this.decodedWith.get(rec);
           const nests = defs
             ? declaresActionWrapper(defs, 'feedback', '_Feedback', actionName)
@@ -2333,9 +2311,9 @@ export class FoxgloveClient implements IProtocolClient {
       // A goal that succeeded, was canceled or aborted was accepted to get
       // there. STATUS_UNKNOWN (0) is excluded: a server answering that it no
       // longer knows the goal says nothing about whether it ever took it on,
-      // so that path falls through to `finish`'s `'unobservable'`.
-      if (status >= GOAL_STATUS_TERMINAL_FLOOR) settleAcceptance('accepted');
-      finish(() => resolveOutcome({ status, result }));
+      // so that path falls through to the settlement's `'unobservable'`.
+      if (status >= GOAL_STATUS_TERMINAL_FLOOR) settlement.accept();
+      settlement.resolve({ status, result });
     };
 
     // The standing `get_result`, armed on the FIRST status frame naming our
@@ -2351,7 +2329,7 @@ export class FoxgloveClient implements IProtocolClient {
     // time-bounded, and a 30 s ride-along would reintroduce the ceiling
     // this architecture removes.
     const armStandingResult = (): void => {
-      if (armed || settled) return;
+      if (armed || settlement.ended) return;
       armed = true;
       const standing = this.callServiceInternal(
         getResultService,
@@ -2380,7 +2358,7 @@ export class FoxgloveClient implements IProtocolClient {
       };
       standing.promise
         .then((resp) => {
-          if (settled) return;
+          if (settlement.ended) return;
           if (typeof resp.status === 'number') {
             settleResult(resp.status, resp);
           } else {
@@ -2389,7 +2367,7 @@ export class FoxgloveClient implements IProtocolClient {
         })
         .catch((err: unknown) => {
           if (err instanceof ServiceResponseDecodeError) {
-            if (settled) return;
+            if (settlement.ended) return;
             // Whatever result the robot sent is lost here; say so.
             this.logger.warn(
               `[FoxgloveClient] The get_result answer for a goal on "${action}" could not be ` +
@@ -2420,7 +2398,7 @@ export class FoxgloveClient implements IProtocolClient {
     // timeout, a transport rejection) is inconclusive and leaves the goal
     // pending for the watch to keep classifying.
     const probeResult = (): void => {
-      if (probeInFlight || settled) return;
+      if (probeInFlight || settlement.ended) return;
       probeInFlight = true;
       this.callServiceInternal(getResultService, { goal_id: { uuid: uuidArr } }, undefined, {
         actionOwned: true,
@@ -2431,7 +2409,7 @@ export class FoxgloveClient implements IProtocolClient {
       })
         .promise.then((resp) => {
           probeInFlight = false;
-          if (settled) return;
+          if (settlement.ended) return;
           const s = resp.status;
           if (typeof s === 'number' && (s === 0 || s >= GOAL_STATUS_TERMINAL_FLOOR)) {
             settleResult(s, resp);
@@ -2445,7 +2423,7 @@ export class FoxgloveClient implements IProtocolClient {
     unsubStatus = this.subscribe(
       `${action}/_action/status`,
       (msg) => {
-        if (settled) return;
+        if (settlement.ended) return;
         const data = msg.data;
         if (data instanceof Uint8Array) return;
         const list = (data as Record<string, unknown>).status_list;
@@ -2469,7 +2447,7 @@ export class FoxgloveClient implements IProtocolClient {
           // is positive proof of acceptance (ADR 0009 decision 2's inference,
           // on the same evidence). This is the source that covers a lost
           // dispatch response.
-          settleAcceptance('accepted');
+          settlement.accept();
           lastNamedStatus = named;
           armStandingResult();
           if (resultAwaitingStatus !== null && named >= GOAL_STATUS_TERMINAL_FLOOR) {
@@ -2539,15 +2517,15 @@ export class FoxgloveClient implements IProtocolClient {
       actionOwned: true,
     });
     forgetDispatch = dispatch.forget;
-    // finish() ran before this handle existed: dispose it here instead.
-    if (settled) forgetPendingCalls();
+    // The goal ended before this handle existed: dispose it here instead.
+    if (settlement.ended) forgetPendingCalls();
     dispatch.promise
       .then((resp) => {
-        if (resp.accepted === true) settleAcceptance('accepted');
+        if (resp.accepted === true) settlement.accept();
         if (resp.accepted === false) {
-          // Settled before `fail`, so the two surfaces reporting the server's
-          // one answer cannot disagree.
-          settleAcceptance('rejected');
+          // Unless earlier evidence already settled acceptance, the
+          // settlement reports it `'rejected'` before the outcome rejects, so
+          // the two surfaces carry the server's one answer.
           fail(
             new ActionGoalError(
               'rejected',
@@ -2606,7 +2584,7 @@ export class FoxgloveClient implements IProtocolClient {
       // UUID, so it is exact for this goal. Confirmation arrives through the
       // status watch (terminal status 5), never through this call.
       cancel: () => {
-        if (settled) return;
+        if (settlement.ended) return;
         this.callService(`${action}/_action/cancel_goal`, {
           goal_info: { goal_id: { uuid: uuidArr }, stamp: { sec: 0, nanosec: 0 } },
         }).catch((err: unknown) => {
@@ -4243,7 +4221,6 @@ export class FoxgloveClient implements IProtocolClient {
         ),
       );
     }
-    this.pendingActionGoals.clear();
 
     if (this.ws) {
       if (this.ws.readyState === WebSocket.OPEN && this.advertisedTopics.size > 0) {
