@@ -180,8 +180,8 @@ describe('RosbridgeClient — topic re-discovery (RMB-39)', () => {
     // `getAvailableTopics()` serving a frozen list until the next reconnect,
     // with a node launched afterwards invisible for the rest of the session. That contradicts what `discoveryRefreshMs` promises
     // a consumer who left the refresh on, and the services poll beside it
-    // retries the same way (ADR 0034). The latency probe still latches, deliberately: a glob
-    // blocking a service blocks every retry, which is not true of this read.
+    // retries the same way (ADR 0034). The latency probe stops on its own rule instead:
+    // three silent misses in a row, or a "does not exist" answer.
     await withFakeTimers(async () => {
       const client = new RosbridgeClient();
       const p = client.connect('ws://localhost:9090');

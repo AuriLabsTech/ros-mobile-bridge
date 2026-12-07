@@ -284,10 +284,11 @@ describe('onLatency — passive measurement from real round trips', () => {
       });
     });
 
-    it('latches the probe off after a single failed call', async () => {
-      // A `services_glob` that blocks `/rosapi/get_time` blocks every retry
-      // too. One error, then silence, rather than an error every interval for
-      // the life of the connection.
+    it('a "does not exist" answer stops the probe at once', async () => {
+      // rosapi missing from the bridge's graph refuses every retry too. One
+      // error, then silence, rather than an error every interval for the
+      // life of the connection. Any other answer leaves the probe running;
+      // silence stops it after three misses in a row.
       await withFakeTimers(async () => {
         const { socket } = await connected({ discoveryRefreshMs: 0 });
 
@@ -373,6 +374,39 @@ describe('onLatency — passive measurement from real round trips', () => {
         await vi.advanceTimersByTimeAsync(30_000);
         expect(probes()).toBe(6);
         expect(logs.filter((l) => l.includes('probe disabled'))).toEqual([]);
+      });
+    });
+
+    it('rosbridge\'s own "Timeout exceeded" counts as a miss, even inside the 5 s wait', async () => {
+      // A robot that sets `default_call_service_timeout` under 5 s answers a
+      // stuck rosapi with this frame inside the probe's wait. rosapi still
+      // gave no answer, so it is a miss: three in a row stop the probe.
+      await withFakeTimers(async () => {
+        const { client, socket } = await connected({ discoveryRefreshMs: 0 });
+        const logs: string[] = [];
+        client.onLog((l) => logs.push(l));
+        let answered = 0;
+        for (let i = 0; i < 6; i++) {
+          await vi.advanceTimersByTimeAsync(30_000);
+          const probe = lastCall(socket, '/rosapi/get_time');
+          if (probe === undefined || answered >= Number(probe.id.split(':')[1])) continue;
+          answered = Number(probe.id.split(':')[1]);
+          await vi.advanceTimersByTimeAsync(1_000);
+          socket.simulateMessage(
+            JSON.stringify({
+              op: 'service_response',
+              id: probe.id,
+              result: false,
+              values: 'Timeout exceeded while waiting for service response',
+            }),
+          );
+          await flush();
+        }
+        const calls = socket.sentJson.filter(
+          (m) => m.op === 'call_service' && m.service === '/rosapi/get_time',
+        );
+        expect(calls).toHaveLength(3);
+        expect(logs.filter((l) => l.includes('probe disabled'))).toHaveLength(1);
       });
     });
 

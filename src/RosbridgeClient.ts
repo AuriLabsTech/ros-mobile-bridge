@@ -180,6 +180,14 @@ function isRosapiRefusal(service: string, errorMessage: string): boolean {
   return service.startsWith('/rosapi/') && errorMessage.includes('does not exist');
 }
 
+/**
+ * Whether a failed answer is rosbridge's own "Timeout exceeded while waiting
+ * for service response": the bridge stopped waiting, the service said nothing.
+ */
+function isRosbridgeTimeout(errorMessage: string): boolean {
+  return errorMessage.includes('Timeout exceeded while waiting for service response');
+}
+
 /** An error's message, or the thrown value as text. */
 function errorText(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
@@ -2567,14 +2575,15 @@ export class RosbridgeClient implements IProtocolClient {
     // probe's among them.
     this.issueServiceCall({ id, service: ROSAPI_GET_TIME, args: {} }, null, Date.now(), {
       resolve: () => attempt.answered(),
-      // Only "does not exist" says every retry will be refused too. Any other
-      // failure frame inside the probe's wait is the server answering: a
-      // round trip. rosbridge's own "Timeout exceeded" starts its 5 s when
-      // the call arrives, so it lands after the probe's wait, as a miss.
-      reject: (err) =>
-        isRosapiRefusal(ROSAPI_GET_TIME, err.message)
-          ? attempt.refused(err.message)
-          : attempt.answered(),
+      // Only "does not exist" says every retry will be refused too. rosbridge's
+      // own "Timeout exceeded" says rosapi gave no answer, so it is left to
+      // the probe's wait to count as a miss: a robot whose
+      // `default_call_service_timeout` is under 5 s sends it inside that wait.
+      // Any other failure frame is the server answering: a round trip.
+      reject: (err) => {
+        if (isRosapiRefusal(ROSAPI_GET_TIME, err.message)) attempt.refused(err.message);
+        else if (!isRosbridgeTimeout(err.message)) attempt.answered();
+      },
       onTimeout: () => {},
     });
     return () => {
