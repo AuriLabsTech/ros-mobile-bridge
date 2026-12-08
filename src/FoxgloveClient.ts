@@ -447,6 +447,17 @@ const CONNECTION_TIMEOUT_MS = 10_000;
 const FIRST_PUBLISH_HOLD_MS = 150;
 
 /**
+ * How long after a topic's channel is torn down the advertise of a channel of
+ * another type on that topic waits. A workaround for foxglove_bridge, which
+ * destroys the old ROS publisher on a later executor turn: an advertise of
+ * another type that arrives first is refused by the middleware, and the
+ * bridge tells the client nothing (measured 26 of 40 refused with no gap,
+ * 0 of 120 with 10 to 150 ms; ADR 0039, 2026-12-08 amendment). A first publish on the
+ * waiting channel is held for this wait plus {@link FIRST_PUBLISH_HOLD_MS}.
+ */
+const RETYPE_GAP_MS = 100;
+
+/**
  * How long after the first frame of a fresh connection-graph read the client
  * waits for a second one. The read is an unsubscribe and a subscribe, and the
  * bridge answers the subscribe with its cached map at once; a rebuild frame
@@ -718,7 +729,22 @@ export class FoxgloveClient implements IProtocolClient {
   // Publish state: topic → the client channel advertised for it and the type
   // it was advertised under (ADR 0039: a new type gets a new channel).
   private nextClientChannelId = 1;
-  private advertisedTopics = new Map<string, { channelId: number; schemaName: string }>();
+  // `advertiseTimer` is set while the advertise frame itself still waits out
+  // RETYPE_GAP_MS (sent at `advertiseAt`); the bridge does not know the
+  // channel until then.
+  private advertisedTopics = new Map<
+    string,
+    {
+      channelId: number;
+      schemaName: string;
+      advertiseTimer?: ReturnType<typeof setTimeout>;
+      advertiseAt?: number;
+    }
+  >();
+
+  // Topic → the type its last channel was torn down under, and when. A new
+  // channel of another type waits until RETYPE_GAP_MS after `at`.
+  private retiredTypes = new Map<string, { schemaName: string; at: number }>();
 
   // Topics whose first publish is still held (see publish()), keyed by
   // client channel id. Later publishes on a held topic wait in `queued`, in
@@ -1013,7 +1039,8 @@ export class FoxgloveClient implements IProtocolClient {
 
     // A first publish still on its hold is not in the outbox, so the drain
     // below would not see it and cleanup() would drop it. Let each hold run
-    // out (at most FIRST_PUBLISH_HOLD_MS) so it, and anything queued behind
+    // out (at most FIRST_PUBLISH_HOLD_MS, plus RETYPE_GAP_MS right after a
+    // type change) so it, and anything queued behind
     // it, goes out in order ahead of the drain. Looped, because a stop
     // handler running during the wait can open a new hold on a topic it has
     // not published to before. The status stays 'connected' meanwhile, so a
@@ -1532,7 +1559,13 @@ export class FoxgloveClient implements IProtocolClient {
       // Delay first message so the bridge has time to create the ROS
       // publisher. Without this, the message arrives before the publisher
       // is ready and gets dropped.
-      this.holdFirstPublish(topic, schemaName, clientChannelId, data);
+      this.holdFirstPublish(
+        topic,
+        schemaName,
+        clientChannelId,
+        data,
+        this.advertiseWaitMs(topic) + FIRST_PUBLISH_HOLD_MS,
+      );
       return;
     }
 
@@ -1542,6 +1575,20 @@ export class FoxgloveClient implements IProtocolClient {
     const held = this.heldTopics.get(clientChannelId);
     if (held) {
       held.queued.push({ data, options });
+      return;
+    }
+
+    // A channel ensureAdvertised() opened whose advertise still waits out
+    // RETYPE_GAP_MS: the bridge does not know it yet, so this is its first
+    // message and is held like one.
+    if (this.advertisedTopics.get(topic)?.advertiseTimer !== undefined) {
+      this.holdFirstPublish(
+        topic,
+        schemaName,
+        clientChannelId,
+        data,
+        this.advertiseWaitMs(topic) + FIRST_PUBLISH_HOLD_MS,
+      );
       return;
     }
 
@@ -1557,7 +1604,8 @@ export class FoxgloveClient implements IProtocolClient {
 
   /**
    * Send `data` as the first message on a just-advertised channel after
-   * {@link FIRST_PUBLISH_HOLD_MS}, then replay whatever was published on the
+   * `holdMs` ({@link FIRST_PUBLISH_HOLD_MS}, plus whatever the advertise
+   * itself still waits), then replay whatever was published on the
    * topic meanwhile, in order, through the normal path: data-priority
    * publishes go straight out, control-priority ones enter the outbox and
    * conflate there as usual.
@@ -1567,6 +1615,7 @@ export class FoxgloveClient implements IProtocolClient {
     schemaName: string,
     channelId: number,
     data: Record<string, unknown>,
+    holdMs: number,
   ): void {
     let settle!: () => void;
     const released = new Promise<void>((resolve) => {
@@ -1586,7 +1635,7 @@ export class FoxgloveClient implements IProtocolClient {
       } finally {
         settle();
       }
-    }, FIRST_PUBLISH_HOLD_MS);
+    }, holdMs);
     this.heldTopics.set(channelId, { timer, firstData: data, queued: [], released, settle });
   }
 
@@ -1637,10 +1686,45 @@ export class FoxgloveClient implements IProtocolClient {
     return undefined;
   }
 
-  /** Advertise a new client channel for `topic` under `schemaName`. */
+  /**
+   * Advertise a new client channel for `topic` under `schemaName`. When the
+   * topic's last channel was torn down under another type less than
+   * {@link RETYPE_GAP_MS} ago, the advertise frame waits out the rest of
+   * that gap; the channel id is reserved at once.
+   */
   private advertiseChannel(topic: string, schemaName: string): number {
     const channelId = this.nextClientChannelId++;
-    this.advertisedTopics.set(topic, { channelId, schemaName });
+    const entry: {
+      channelId: number;
+      schemaName: string;
+      advertiseTimer?: ReturnType<typeof setTimeout>;
+      advertiseAt?: number;
+    } = { channelId, schemaName };
+    this.advertisedTopics.set(topic, entry);
+    this.markTouched(`pub:${topic}`);
+
+    const retired = this.retiredTypes.get(topic);
+    const now = Date.now();
+    // Capped: a wall clock stepped back since the teardown would otherwise
+    // stretch the wait by the size of the step.
+    const wait =
+      retired !== undefined && !matchesSchema(retired.schemaName, schemaName)
+        ? Math.min(RETYPE_GAP_MS, retired.at + RETYPE_GAP_MS - now)
+        : 0;
+    if (wait <= 0) {
+      this.sendAdvertise(topic, channelId, schemaName);
+      return channelId;
+    }
+    entry.advertiseAt = now + wait;
+    entry.advertiseTimer = setTimeout(() => {
+      delete entry.advertiseTimer;
+      delete entry.advertiseAt;
+      this.sendAdvertise(topic, channelId, schemaName);
+    }, wait);
+    return channelId;
+  }
+
+  private sendAdvertise(topic: string, channelId: number, schemaName: string): void {
     this.sendJson({
       op: 'advertise',
       channels: [
@@ -1652,8 +1736,14 @@ export class FoxgloveClient implements IProtocolClient {
         },
       ],
     });
-    this.markTouched(`pub:${topic}`);
-    return channelId;
+  }
+
+  /** How long the advertise of `topic`'s channel still waits, 0 once it is sent. */
+  private advertiseWaitMs(topic: string): number {
+    const advertiseAt = this.advertisedTopics.get(topic)?.advertiseAt;
+    return advertiseAt === undefined
+      ? 0
+      : Math.min(RETYPE_GAP_MS, Math.max(0, advertiseAt - Date.now()));
   }
 
   unadvertise(topic: string): void {
@@ -1663,6 +1753,20 @@ export class FoxgloveClient implements IProtocolClient {
 
     this.advertisedTopics.delete(topic);
     this.touchedAt.delete(`pub:${topic}`);
+
+    if (advertised.advertiseTimer !== undefined) {
+      clearTimeout(advertised.advertiseTimer);
+      // Nothing was published on it: the bridge never heard of this channel,
+      // and the old type's teardown stays the one the next advertise times from.
+      if (!this.heldTopics.has(clientChannelId)) return;
+      // Something was: the advertise goes out now, so the held publishes below
+      // are written on a channel the bridge knows, before the teardown. That
+      // fixes the order on the wire only: inside the gap the bridge may still
+      // refuse this type, and a channel torn down at once may not reach the
+      // robot's subscribers, so these messages can be lost (TSDoc of
+      // publish()). Making them arrive is the separate first-message design.
+      this.sendAdvertise(topic, clientChannelId, advertised.schemaName);
+    }
 
     // What the app already published on this channel goes out before the
     // teardown frame, which is written at once (ADR 0039 decision 3): a held
@@ -1696,6 +1800,7 @@ export class FoxgloveClient implements IProtocolClient {
         op: 'unadvertise',
         channelIds: [clientChannelId],
       });
+      this.retiredTypes.set(topic, { schemaName: advertised.schemaName, at: Date.now() });
     }
   }
 
@@ -3657,8 +3762,11 @@ export class FoxgloveClient implements IProtocolClient {
     }
 
     if (this.ws) {
-      if (this.ws.readyState === WebSocket.OPEN && this.advertisedTopics.size > 0) {
-        const channelIds = Array.from(this.advertisedTopics.values(), (a) => a.channelId);
+      // A channel whose advertise still waits was never seen by the bridge.
+      const channelIds = Array.from(this.advertisedTopics.values())
+        .filter((a) => a.advertiseTimer === undefined)
+        .map((a) => a.channelId);
+      if (this.ws.readyState === WebSocket.OPEN && channelIds.length > 0) {
         try {
           this.sendJson({ op: 'unadvertise', channelIds });
         } catch {
@@ -3694,7 +3802,11 @@ export class FoxgloveClient implements IProtocolClient {
     // Channel ids restart at 1 below, so a hold left running would fire its
     // message into whichever topic claims that id on the next connection.
     this.dropHeldTopics();
+    for (const advertised of this.advertisedTopics.values()) {
+      if (advertised.advertiseTimer !== undefined) clearTimeout(advertised.advertiseTimer);
+    }
     this.advertisedTopics.clear();
+    this.retiredTypes.clear();
     this.availableServices.clear();
     // Waiting service calls, parameter reads and held action goals go ahead
     // and meet the closed connection; the next connection waits for its own

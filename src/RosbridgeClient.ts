@@ -488,6 +488,7 @@ export class RosbridgeClient implements IProtocolClient {
   private readonly controlOutbox = new ControlOutbox<{
     op: 'publish';
     topic: string;
+    type: string;
     msg: Record<string, unknown>;
   }>({
     keyOf: (e) => e.topic,
@@ -1275,7 +1276,17 @@ export class RosbridgeClient implements IProtocolClient {
 
     this.advertiseAs(topic, schemaName);
 
-    const payload = { op: 'publish' as const, topic, msg: this.robotClock.stamp(data) };
+    // The frame names its type, the spelling it was advertised under. Without
+    // it, rosbridge registers a type-less publish on whatever publisher it
+    // still holds for the topic (it keeps one 10 s after an unadvertise), and
+    // a topic that changed type never gets a publisher of the new type
+    // (ADR 0039, 2026-12-08 amendment).
+    const payload = {
+      op: 'publish' as const,
+      topic,
+      type: this.advertisedTopics.get(topic) ?? schemaName,
+      msg: this.robotClock.stamp(data),
+    };
 
     if (options?.priority === 'control') {
       // Conflates by topic: a pending publish on this topic is replaced in

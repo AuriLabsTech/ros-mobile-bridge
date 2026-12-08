@@ -1534,6 +1534,12 @@ export interface IProtocolClient {
    * before. A `connect()` made during that wait connects once the close is
    * done.
    *
+   * On Foxglove WebSocket, a first message still held on a new topic (see
+   * {@link IProtocolClient.publish}) is sent before the close, so
+   * `disconnect()` can wait up to 150 ms for it, or up to 250 ms right after
+   * a topic changed type. A `connect()` made during that wait connects once
+   * the close is done.
+   *
    * **Safety boundary.** This only helps while the socket is open. Nothing can
    * stop the robot on an *unexpected* loss of connectivity (network drop, app
    * kill, crash): the transport is already gone, so no command can leave the
@@ -1741,10 +1747,25 @@ export interface IProtocolClient {
    * `ensureAdvertised`. A call with a different type tears the old
    * advertisement down and advertises the new type, so a switch such as
    * `Twist` to `TwistStamped` needs no reconnect. The topic's pending
-   * control-priority publish goes out under the old type first. On
-   * Foxglove WebSocket the first message in the new type is held again; on
-   * rosbridge the server may keep the type already on the ROS graph and
-   * refuse another, which it reports only in its own log.
+   * control-priority publish goes out under the old type first. Neither
+   * bridge tells the client when it refuses the new type, so the limits
+   * below are silent:
+   *
+   * - Foxglove WebSocket: the advertise of the new type waits 100 ms after
+   *   the old type's teardown (also after your own `unadvertise()`), and the
+   *   first message in the new type is held that long plus the usual 150 ms.
+   *   This works around foxglove_bridge destroying the old ROS publisher
+   *   late, which otherwise makes it refuse the new type. A topic that a
+   *   subscription on the same bridge also listens to keeps its old type: the
+   *   bridge refuses the new one whatever the wait.
+   * - rosbridge: every publish names its type. The server keeps a publisher
+   *   10 s after it is torn down and refuses another type on that topic
+   *   meanwhile, so messages in the new type are dropped on the server for
+   *   up to 10 s, then arrive.
+   *
+   * A topic advertised and torn down again within a few milliseconds may lose
+   * its first messages on either bridge: the robot has not discovered the
+   * publisher yet.
    *
    * Fire and forget: nothing confirms delivery. While the client is not
    * connected the call does nothing; the message is dropped, not queued for
@@ -1775,7 +1796,10 @@ export interface IProtocolClient {
    * (an E-Stop publish when the app goes to the background) need the first
    * publish on a rarely-used channel to land before the socket tears down.
    * No-op if already advertised under this type; a different type
-   * re-advertises the topic, as {@link IProtocolClient.publish} does.
+   * re-advertises the topic, as {@link IProtocolClient.publish} does. On
+   * Foxglove WebSocket a different type within 100 ms of the old type's
+   * teardown is advertised once that wait is over, and a publish before then
+   * is held like a first message (see {@link IProtocolClient.publish}).
    */
   ensureAdvertised(topic: string, schemaName: string): void;
 
@@ -1787,7 +1811,10 @@ export interface IProtocolClient {
    * so a stop published just before this call is not sent to a topic
    * already gone. On rosbridge a publisher torn down moments after it was
    * created may not have reached the robot's subscribers yet, and what it
-   * sent is then lost on the server's side.
+   * sent is then lost on the server's side; the same holds on Foxglove
+   * WebSocket. After this call, advertising the topic under another type
+   * waits 100 ms on Foxglove WebSocket and may be refused for 10 s on
+   * rosbridge (see {@link IProtocolClient.publish}).
    */
   unadvertise(topic: string): void;
 

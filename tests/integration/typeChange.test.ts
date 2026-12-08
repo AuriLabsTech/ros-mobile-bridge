@@ -1,8 +1,15 @@
 import { afterEach, describe, expect, inject, it } from 'vitest';
 import { FoxgloveClient } from '../../src/FoxgloveClient';
 import { RosbridgeClient } from '../../src/RosbridgeClient';
+import { ZenohClient } from '../../src/ZenohClient';
 import type { IProtocolClient } from '../../src/types';
-import { execInBridge, publishUntilEchoed, startInBridge, stopInBridge } from './helpers/fixture';
+import {
+  RMW,
+  execInBridge,
+  publishUntilEchoed,
+  startInBridge,
+  stopInBridge,
+} from './helpers/fixture';
 import { waitFor } from './helpers/wait';
 
 /**
@@ -13,6 +20,14 @@ import { waitFor } from './helpers/wait';
  * on a topic with no error (all 15 of 15, foxglove_bridge 3.6.3), and a
  * control-priority stop published just before `unadvertise()` reached the
  * wire after the teardown on both transports.
+ *
+ * The new-type case passes on both bridges only through the 2026-12-08
+ * amendment: on rosbridge the new type arrives about 10 s after the switch
+ * (the server keeps the old publisher that long), on Foxglove WebSocket the
+ * advertise waits 100 ms after the teardown. No case here tears a channel
+ * down within milliseconds of creating it: whether its first messages arrive
+ * depends on the robot discovering a publisher that short-lived, on either
+ * bridge, and no frame order on the client changes that.
  *
  * Each case publishes until the echo shows a message before its counted
  * phase (`publishUntilEchoed`): a fixed 3 s wait was shorter than the echo's
@@ -39,6 +54,10 @@ function countX(log: string, x: number): number {
 const transports: Array<{ label: string; make: () => IProtocolClient; url: () => string }> = [
   { label: 'Foxglove', make: () => new FoxgloveClient(), url: () => inject('foxgloveUrl') },
   { label: 'rosbridge', make: () => new RosbridgeClient(), url: () => inject('rosbridgeUrl') },
+  // Native Zenoh has a router only under rmw_zenoh_cpp.
+  ...(RMW === 'rmw_zenoh_cpp'
+    ? [{ label: 'Zenoh', make: () => new ZenohClient(), url: () => inject('zenohUrl')! }]
+    : []),
 ];
 
 describe.each(transports)('$label: type change and stop before teardown (ADR 0039)', (t) => {
@@ -52,6 +71,9 @@ describe.each(transports)('$label: type change and stop before teardown (ADR 003
 
   async function echo(topic: string, type: string, log: string): Promise<void> {
     echoes.push(`ros2 topic echo ${topic} `);
+    // A log left by an earlier run on a kept container would satisfy
+    // publishUntilEchoed before this echo has started (seen 2026-12-08).
+    await execInBridge(`rm -f ${log}`);
     await startInBridge(`exec ros2 topic echo ${topic} ${type} > ${log} 2>&1`);
   }
 
@@ -98,38 +120,6 @@ describe.each(transports)('$label: type change and stop before teardown (ADR 003
     }
     expect(await seen(log, 2, 8, 'the new type at the echo')).toBeGreaterThanOrEqual(8);
   }, 60_000);
-
-  // Foxglove only: rosbridge has no first-publish hold, and there a publisher
-  // torn down 20 ms after it was created is gone before the echo matched it
-  // (measured 12-04: 0 of 1), which no frame order on the client changes.
-  it.runIf(t.label === 'Foxglove')(
-    'a stop and an unadvertise() inside the first-publish hold still reach the robot',
-    async () => {
-      const topic = `/type_change/${t.label.toLowerCase()}_held`;
-      const log = `/tmp/type_change_${t.label}_held.log`;
-      await echo(topic, TWIST, log);
-      const client = t.make();
-      clients.push(client);
-      await client.connect(t.url());
-
-      // The bridge finds the echo once, on a channel then torn down: the
-      // case below must run on a fresh channel, inside its first-publish hold.
-      await publishUntilEchoed(
-        log,
-        () => client.publish(topic, TWIST, twist(5)),
-        (out) => countX(out, 5) > 0,
-        'a warm-up',
-      );
-      client.unadvertise(topic);
-
-      client.publish(topic, TWIST, twist(1));
-      await sleep(20);
-      client.publish(topic, TWIST, twist(0), { priority: 'control' });
-      client.unadvertise(topic);
-      expect(await seen(log, 0, 1, 'the stop at the echo')).toBe(1);
-    },
-    60_000,
-  );
 
   it('a control-priority stop published just before unadvertise() reaches the robot', async () => {
     const topic = `/type_change/${t.label.toLowerCase()}_stop`;
