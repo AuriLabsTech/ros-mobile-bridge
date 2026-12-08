@@ -17,6 +17,7 @@ import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { CONTAINER_LOG_DIR, describeExecError } from './diagnostics';
+import { waitFor } from './wait';
 
 const execFileP = promisify(execFile);
 
@@ -279,6 +280,34 @@ export async function startInBridge(command: string): Promise<void> {
 }
 
 /**
+ * Calls `publish` about once a second until a `ros2 topic echo` writing to
+ * `log` shows a message `shown` accepts. Run it after starting the echo and
+ * before a test's counted phase, with a value the count ignores: it proves
+ * the echo is running and the bridge's publisher for this topic has matched
+ * it. A fixed wait does not: with the container at half a CPU the echo took
+ * 1 to 3 s to start, and a new publisher lost its first messages even after
+ * the echo showed in `ros2 topic info`; a volatile message sent before the
+ * match is gone.
+ */
+export async function publishUntilEchoed(
+  log: string,
+  publish: () => void,
+  shown: (echoLog: string) => boolean,
+  what: string,
+  timeoutMs = 30_000,
+): Promise<void> {
+  await waitFor(
+    async () => {
+      publish();
+      return shown(await execInBridge(`cat ${log} || true`));
+    },
+    timeoutMs,
+    `${what} at the echo (${log})`,
+    1_000, // each poll is a container exec on a shared Docker daemon
+  );
+}
+
+/**
  * Stops every process in the container whose command line matches the
  * extended regex `pattern`. Harmless when none is running. The first
  * character goes into a character class (`[t]opic`), so the pattern does not
@@ -286,8 +315,23 @@ export async function startInBridge(command: string): Promise<void> {
  * otherwise get itself killed.
  */
 export async function stopInBridge(pattern: string): Promise<void> {
-  const selfProof = `[${pattern[0]}]${pattern.slice(1)}`;
-  await execInBridge(`pkill -f -- "${selfProof}" || true`);
+  await execInBridge(`pkill -f -- "${stopPattern(pattern)}" || true`);
+}
+
+/**
+ * The pattern `stopInBridge` hands pkill: the first character in a class.
+ * Throws on a pattern already written that way, which would be bracketed
+ * twice and match nothing, and on an empty one, which would match everything.
+ */
+export function stopPattern(pattern: string): string {
+  if (pattern === '') throw new Error('stopInBridge: empty pattern would stop every process');
+  if (pattern.startsWith('[')) {
+    throw new Error(
+      `stopInBridge("${pattern}"): the pattern already starts with a class; pass it plain, ` +
+        'stopInBridge brackets the first character itself',
+    );
+  }
+  return `[${pattern[0]}]${pattern.slice(1)}`;
 }
 
 /** Stops the publisher started for `topic`. Harmless when none is running. */

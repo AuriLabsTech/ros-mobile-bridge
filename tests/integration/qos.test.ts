@@ -5,6 +5,7 @@ import type { IProtocolClient } from '../../src/types';
 import {
   RMW,
   execInBridge,
+  publishUntilEchoed,
   startInBridge,
   startPublisher,
   stopInBridge,
@@ -136,9 +137,14 @@ describe('QoS the bridges choose for the library', () => {
       await startInBridge(
         `exec ros2 topic echo --field data ${topic} std_msgs/msg/String > ${live} 2>&1`,
       );
-      client.publish(topic, 'std_msgs/msg/String', { data: 'warm' });
-      // Lets the new publisher match the echo before the counted messages.
-      await new Promise((r) => setTimeout(r, 4_000));
+      // The library's new publisher must match the echo before the counted
+      // messages: a fixed wait for that missed on loaded CI runners.
+      await publishUntilEchoed(
+        live,
+        () => client.publish(topic, 'std_msgs/msg/String', { data: 'warm' }),
+        (out) => countLines(out, 'warm') > 0,
+        'a warm-up message',
+      );
       for (let i = 0; i < 5; i++) {
         client.publish(topic, 'std_msgs/msg/String', { data: `kept-${i}` });
         await new Promise((r) => setTimeout(r, 100));
