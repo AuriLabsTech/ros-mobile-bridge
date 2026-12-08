@@ -1387,21 +1387,6 @@ describe.runIf(RMW === 'rmw_zenoh_cpp')('ZenohClient services against rmw_zenohd
     async () => {
       const client = await connected(SET_BOOL_TEXT);
       await setBoolServer(client);
-      // Every type the server node serves, with the hash its SS token carries.
-      const robot = new Map<string, string>();
-      const live = await openLiveSession(inject('zenohUrl')!);
-      try {
-        const interest = live.session.interest('@ros2_lv/17/**', 'current');
-        await waitFor(() => live.finals.includes(interest), 5_000, 'the liveliness view');
-        for (const t of live.tokens) {
-          const e = parseLivelinessToken(t.key);
-          if (e?.kind === 'service-server' && e.node.name === 'zenoh_set_bool_server') {
-            robot.set(e.rosType, e.hashSegment);
-          }
-        }
-      } finally {
-        await live.shutdown();
-      }
       const checked = [
         'std_srvs/srv/SetBool',
         'rcl_interfaces/srv/DescribeParameters',
@@ -1411,6 +1396,31 @@ describe.runIf(RMW === 'rmw_zenoh_cpp')('ZenohClient services against rmw_zenohd
         'rcl_interfaces/srv/SetParameters',
         'rcl_interfaces/srv/SetParametersAtomically',
       ];
+      // Every type the server node serves, with the hash its SS token carries.
+      // A second session's one-off view of the liveliness tokens can come back
+      // before the server's tokens reach it (CI, Rolling, 12-07), so ask again
+      // with a fresh view until every checked type is in it.
+      const robot = new Map<string, string>();
+      const live = await openLiveSession(inject('zenohUrl')!);
+      try {
+        // A round whose view never ends is retried, and running out of time
+        // falls through to the expect below, which names the missing types.
+        const deadline = Date.now() + 20_000;
+        while (!checked.every((t) => robot.has(t)) && Date.now() < deadline) {
+          const interest = live.session.interest('@ros2_lv/17/**', 'current');
+          await waitFor(() => live.finals.includes(interest), 5_000).catch(() => {});
+          for (const t of live.tokens) {
+            const e = parseLivelinessToken(t.key);
+            if (e?.kind === 'service-server' && e.node.name === 'zenoh_set_bool_server') {
+              if (t.kind === 'declare') robot.set(e.rosType, e.hashSegment);
+              else robot.delete(e.rosType);
+            }
+          }
+          if (!checked.every((t) => robot.has(t))) await new Promise((r) => setTimeout(r, 500));
+        }
+      } finally {
+        await live.shutdown();
+      }
       expect(checked.filter((t) => !/^RIHS01_/.test(robot.get(t) ?? ''))).toEqual([]);
 
       // The lookup a call makes, keeping every hash it weighed.
@@ -1427,7 +1437,9 @@ describe.runIf(RMW === 'rmw_zenoh_cpp')('ZenohClient services against rmw_zenohd
       }
       expect(wrong).toEqual({});
     },
-    60_000,
+    // Connect (10 s) and server start (30 s) plus the token rounds (20 s and
+    // one last 5 s round) stay inside it, so a miss reaches the expect above.
+    90_000,
   );
 
   // On Humble the text goes out as written, and the server it would reach

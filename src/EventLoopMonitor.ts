@@ -211,6 +211,10 @@ export function getLagStats(): {
  * CSV dump of the history buffer. One row per sample, mode-tagged so a
  * recording that spans a throttle-mode change still tells you which lag
  * values belong to which mode. Useful for attaching to bug reports.
+ *
+ * Event-loop lag belongs to the whole runtime, so there is one history for
+ * every client in it. With more than one client, the `mode` column is the
+ * throttle mode of the most recently constructed client.
  */
 export function getLagHistoryCsv(): string {
   const header = 'timestamp_ms,lag_ms,mode';
