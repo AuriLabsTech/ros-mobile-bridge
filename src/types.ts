@@ -1956,6 +1956,17 @@ export interface IProtocolClient {
    * A goal sent before the bridge's first service list has arrived waits for
    * that list (at most 2 s, once per connection, as `callService` does) and
    * is then sent; a `cancel()` made during the wait is sent after the goal.
+   * On Zenoh the client composes the goal the same way, from the hidden
+   * services and topics rmw_zenoh always lists. A goal sent before the
+   * robot's graph is read waits for it (at most 30 s, as a service call
+   * does); on Jazzy and later it may then wait for the server node's own
+   * description of `send_goal`, when no definition the client holds matches
+   * the server's type, since that definition decides how the goal is laid
+   * out in the request. Each ask of a node waits 5 s, and all of the
+   * goal's waits together end 30 s after the call: a goal whose description
+   * has not arrived by then rejects with reason `'server-error'` and is not
+   * sent. With no `send_goal` for the action in the graph the outcome
+   * rejects with reason `'unavailable'`.
    * The terminal result rides a standing `get_result` request armed when
    * the status topic first names the goal — immune to result eviction on
    * every distro and free of any client-side ceiling on goal duration. That

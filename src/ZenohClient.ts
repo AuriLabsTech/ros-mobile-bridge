@@ -9,9 +9,9 @@
  * liveliness tokens, and subscribing, decoded from a supplied schema text or
  * the bundled standard definitions, or delivered raw, and publishing, encoded
  * from the same definitions, and calling services, the parameter methods
- * included. The schema methods and actions still throw `Not implemented;
- * v0.2.0`.
- * The class stays unexported from `src/index.ts` until actions work on it.
+ * included, and sending action goals, built from those calls and
+ * subscriptions.
+ * The class stays unexported from `src/index.ts` until the exit stage.
  *
  * `ProtocolManager.connect` throws a clear "Zenoh support is planned for
  * v0.2.0" error when called with `protocol: 'zenoh'`, so the only way to
@@ -58,10 +58,12 @@ import type {
   ProtocolLogger,
 } from './types';
 import { abandonSocket } from './abandonSocket';
+import { sendActionGoalAfter, sendComposedActionGoal, type ActionGoalPort } from './actionGoal';
 import { cdrPayloadCodec, fieldlessCdrPayloadCodec, type CdrPayloadCodec } from './cdrPayload';
 import { ControlOutbox } from './ControlOutbox';
 import { DiscoveryStateHolder } from './discoveryState';
 import {
+  ActionGoalError,
   ParameterServiceError,
   ServiceResponseDecodeError,
   connectAbortReason,
@@ -127,11 +129,11 @@ function hex(bytes: Uint8Array): string {
   return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
-const NOT_IMPLEMENTED = (): Error => new Error('Not implemented; v0.2.0');
-
 /** A type's labels and its codec; `null` when no definition is known (raw delivery). */
 interface ZenohLabel extends DeliveryLabel {
   readonly codec: CdrPayloadCodec | null;
+  /** The definition the codec reads, recorded against each record it decodes (ADR 0031). */
+  readonly defs: MessageDefinition[] | undefined;
   /**
    * The type hash segment of the publishers' keys: a type hash, or Humble's
    * `TypeHashNotSupported`. The codec was checked against it, so a sample
@@ -220,9 +222,17 @@ interface ZenohServiceCall {
    * The call's whole deadline. The query carries it to the router, plus
    * `ROUTER_DEADLINE_MARGIN_MS`, as its Timeout extension, so the router's
    * `queries_default_timeout` does not end the call first. Not reduced by a
-   * wait for the graph: the local timer started before that wait.
+   * wait for the graph: the local timer started before that wait. `null`
+   * for an unbounded call (the action composition's, ADR 0009): no local
+   * timer, and the router is told never.
    */
-  readonly timeoutMs: number;
+  readonly timeoutMs: number | null;
+  /**
+   * The answer comes when robot-side work ends, not when the request is
+   * served, so the round trip feeds no `onLatency` sample (ADR 0016): the
+   * two `get_result` legs of an action goal.
+   */
+  readonly workGoverned: boolean;
   resolve(response: Record<string, unknown>): void;
   reject(error: Error): void;
   /** When the query went out, for `onLatency`; `null` while it waits for the graph. */
@@ -635,6 +645,17 @@ export class ZenohClient implements IProtocolClient {
   private readonly serviceClients = new Map<string, ZenohServiceClient>();
   private readonly pendingServiceCalls = new PendingCalls<number, ZenohServiceCall>();
   private nextCallId = 1;
+  /** The definition that decoded each record, for the action wrapper rule (ADR 0031 decision 2). */
+  private readonly decodedWith = new WeakMap<object, MessageDefinition[]>();
+  /**
+   * Goals in flight, by goal id (hex), held only so the link's end can
+   * reject each `'disconnected'`; filled and emptied through the action-goal
+   * port.
+   */
+  private readonly pendingActionGoals = new Map<
+    string,
+    { action: string; fail: (e: ActionGoalError) => void }
+  >();
   /**
    * What waits for the graph: until the first full view is in and a domain
    * is in use (ADR 0030 decision 13.3), a service call cannot name its key.
@@ -681,7 +702,7 @@ export class ZenohClient implements IProtocolClient {
         request,
         ROBOT_DESCRIPTION_TIMEOUT_MS,
         (message) => new RobotAskTimeout(message),
-      ),
+      ).promise,
     () => {
       // Each step runs, and each one's error is logged: a second throw
       // must not hide the first.
@@ -1339,6 +1360,7 @@ export class ZenohClient implements IProtocolClient {
       schemaName: rosType,
       encoding: 'cdr',
       codec: defs ? codecFor(defs) : null,
+      defs,
       hashSegment,
       robotSaid,
     };
@@ -1552,6 +1574,17 @@ export class ZenohClient implements IProtocolClient {
     const waiting = [...this.graphWaiters];
     this.graphWaiters.clear();
     for (const w of waiting) w.closed();
+    // A goal's outcome is unobservable once the link ends, while the robot
+    // may keep executing it. Copy first: fail() empties the map.
+    for (const pending of [...this.pendingActionGoals.values()]) {
+      pending.fail(
+        new ActionGoalError(
+          'disconnected',
+          pending.action,
+          'Connection closed before the goal reached a terminal state.',
+        ),
+      );
+    }
     this.pendingServiceCalls.rejectAll('Connection closed');
     this.nextEntityId = 1;
     // Unknown at once on a drop: a restarted robot may be about to step its
@@ -1678,6 +1711,22 @@ export class ZenohClient implements IProtocolClient {
     onMessage: (msg: RosMessage) => void,
     options?: SubscribeOptions,
   ): () => void {
+    return this.openSubscription(topic, onMessage, options, true);
+  }
+
+  /**
+   * `subscribe`, for the app (`appActing`) or for the client's own work. A
+   * new subscription the app opens lets a node that timed out be asked
+   * again; one an action goal opens does not, since the goal already did
+   * when it was sent, and a forget then would undo the description the
+   * goal was shaped from.
+   */
+  private openSubscription(
+    topic: string,
+    onMessage: (msg: RosMessage) => void,
+    options: SubscribeOptions | undefined,
+    appActing: boolean,
+  ): () => void {
     const session = this.session;
     if (!session || this.status !== 'connected') {
       this.logger.warn(`[ZenohClient] subscribe("${topic}") ignored: client is not connected.`);
@@ -1685,8 +1734,7 @@ export class ZenohClient implements IProtocolClient {
     }
     let sub = this.subscriptions.get(topic);
     if (!sub) {
-      // The app acting is what lets a node that timed out be asked again.
-      this.robotDefinitions.forgetTimeouts();
+      if (appActing) this.robotDefinitions.forgetTimeouts();
       sub = this.newSubscription(topic, session);
       this.subscriptions.set(topic, sub);
       const domain = this.graph.domainId();
@@ -1737,7 +1785,10 @@ export class ZenohClient implements IProtocolClient {
     label: ZenohLabel,
   ): RosMessage['data'] {
     const result = label.codec?.decode(payload);
-    if (result?.ok) return result.message;
+    if (result?.ok) {
+      if (label.defs) this.decodedWith.set(result.message, label.defs);
+      return result.message;
+    }
     if (!sub.warnedRaw) {
       sub.warnedRaw = true;
       this.logger.warn(
@@ -2173,29 +2224,37 @@ export class ZenohClient implements IProtocolClient {
     validateCallServiceTimeoutMs(timeoutMs);
     // The app acting is what lets a node that timed out be asked again.
     this.robotDefinitions.forgetTimeouts();
-    return this.startServiceCall(service, request, timeoutMs, (message) => new Error(message));
+    return this.startServiceCall(service, request, timeoutMs, (message) => new Error(message))
+      .promise;
   }
 
   /**
-   * One service call, as `callService` makes it for the app and as the
-   * client makes its own robot description asks; `timedOut` builds the
-   * error a timeout rejects with.
+   * One service call, as `callService` makes it for the app, as the client
+   * makes its own robot description asks, and as an action goal makes its
+   * calls; `timedOut` builds the error a timeout rejects with. `timeoutMs`:
+   * a number is the call's deadline, `undefined` the 30 s default, `null`
+   * none (internal callers only). `forget` stops waiting for the answer
+   * without cancelling anything on the robot: an unbounded call has no
+   * timer to clear it.
    */
   private startServiceCall(
     service: string,
     request: Record<string, unknown>,
-    timeoutMs: number | undefined,
+    timeoutMs: number | undefined | null,
     timedOut: (message: string) => Error,
-  ): Promise<Record<string, unknown>> {
+    options?: { workGoverned?: boolean },
+  ): { promise: Promise<Record<string, unknown>>; forget: () => void } {
     if (!this.session || this.status !== 'connected') {
-      return Promise.reject(new Error('Not connected'));
+      return { promise: Promise.reject(new Error('Not connected')), forget: () => {} };
     }
-    return new Promise((resolve, reject) => {
+    let forget = (): void => {};
+    const promise = new Promise<Record<string, unknown>>((resolve, reject) => {
       const callId = this.nextCallId++;
-      const deadlineMs = timeoutMs ?? DEFAULT_CALL_TIMEOUT_MS;
+      const deadlineMs = timeoutMs === null ? null : (timeoutMs ?? DEFAULT_CALL_TIMEOUT_MS);
       const call: ZenohServiceCall = {
         service,
         timeoutMs: deadlineMs,
+        workGoverned: options?.workGoverned === true,
         resolve: (response) => {
           call.settled = true;
           resolve(response);
@@ -2215,20 +2274,30 @@ export class ZenohClient implements IProtocolClient {
         // The pending call itself is rejected by the cleanup that runs this.
         closed: () => {},
       };
-      this.pendingServiceCalls.add(callId, call, deadlineMs, () => {
+      // Stop routing the call's replies and drop it from the graph wait.
+      const release = (): void => {
         if (call.rid !== null) this.session?.forgetQuery(call.rid);
         this.graphWaiters.delete(waiter);
+      };
+      this.pendingServiceCalls.add(callId, call, deadlineMs, () => {
+        release();
         call.reject(
           timedOut(
-            timeoutMs !== undefined
+            timeoutMs != null
               ? `Service call "${service}" timed out after ${timeoutMs}ms`
               : `Service call "${service}" timed out after 30s`,
           ),
         );
       });
+      forget = () => {
+        if (!this.pendingServiceCalls.take(callId)) return;
+        call.settled = true;
+        release();
+      };
       if (this.graphReady()) waiter.ready();
       else this.graphWaiters.add(waiter);
     });
+    return { promise, forget: () => forget() };
   }
 
   /** Whether the first full view is in and a domain is in use: a service key can be named. */
@@ -2283,7 +2352,7 @@ export class ZenohClient implements IProtocolClient {
     // on the other clients. The link's end yields none.
     const answeredWith = (error: Error) => {
       if (!this.pendingServiceCalls.take(callId)) return;
-      this.reportLatency(call.startedAt!);
+      this.reportCallLatency(call);
       call.reject(error);
     };
     // A send that throws (a socket refusing the write) fails this call alone:
@@ -2399,7 +2468,7 @@ export class ZenohClient implements IProtocolClient {
       {
         target: 'all-complete',
         payload,
-        timeoutMs: call.timeoutMs + ROUTER_DEADLINE_MARGIN_MS,
+        timeoutMs: call.timeoutMs === null ? Infinity : call.timeoutMs + ROUTER_DEADLINE_MARGIN_MS,
         attachment: encodeAttachment({
           sequence: client.sequence,
           sourceTimeNs: BigInt(Date.now()) * 1_000_000n,
@@ -2409,9 +2478,11 @@ export class ZenohClient implements IProtocolClient {
       {
         onReply: (_key, sample) => {
           if (!this.pendingServiceCalls.take(callId)) return;
-          this.reportLatency(call.startedAt!);
+          this.reportCallLatency(call);
           try {
-            call.resolve(decodeServiceResponse(call.service, responseDefs, sample.payload));
+            const response = decodeServiceResponse(call.service, responseDefs, sample.payload);
+            if (responseDefs) this.decodedWith.set(response, responseDefs);
+            call.resolve(response);
           } catch (err) {
             call.reject(err instanceof Error ? err : new Error(String(err)));
           }
@@ -2505,6 +2576,11 @@ export class ZenohClient implements IProtocolClient {
     return client;
   }
 
+  /** Report a call's round trip, unless its answer waited on robot-side work (ADR 0016). */
+  private reportCallLatency(call: ZenohServiceCall): void {
+    if (!call.workGoverned) this.reportLatency(call.startedAt!);
+  }
+
   /** Report one round trip to `onLatency`; a throwing listener changes nothing. */
   private reportLatency(startedAt: number): void {
     if (!this.onLatency) return;
@@ -2515,17 +2591,130 @@ export class ZenohClient implements IProtocolClient {
     }
   }
 
-  // Zenoh obligation (ADR 0006, which names v0.3.0; Zenoh moved to v0.2.0 in
-  // ADR 0030's 2026-11-01 amendment): `rmw_zenoh` maps action internals onto
-  // services and topics over key expressions, so the LCD dispatch contract
-  // is satisfiable on this transport.
+  /**
+   * Under rmw_zenoh an action is its hidden services (`send_goal`,
+   * `get_result`, `cancel_goal`) and topics (`feedback`, `status`) under
+   * `<action>/_action/`, so the goal runs on the composition Foxglove
+   * WebSocket uses, over this client's own calls and subscriptions.
+   * `_actionType` is unused: the server's `SS` tokens name the types.
+   *
+   * Before the goal is written the client may wait: for the first graph
+   * view, as a service call does (ADR 0030 decision 13.3), up to 30 s; then,
+   * on Jazzy and later, for the server node's description of `send_goal`
+   * when no text it holds matches, since that definition decides whether
+   * the goal is nested in the request (ADR 0031). Every wait ends 30 s after
+   * the call. A robot whose graph has no `send_goal` for the action rejects
+   * `'unavailable'`; a description still missing at 30 s rejects
+   * `'server-error'`, the goal unsent.
+   */
   sendActionGoal(
-    _action: string,
+    action: string,
     _actionType: string,
-    _goal: Record<string, unknown>,
-    _options?: SendActionGoalOptions,
+    goal: Record<string, unknown>,
+    options?: SendActionGoalOptions,
   ): ActionGoalHandle {
-    throw NOT_IMPLEMENTED();
+    refuseRobotNow(goal, 'sendActionGoal');
+    if (!this.session || this.status !== 'connected') throw new Error('Not connected');
+    // The app acting is what lets a node that timed out be asked again.
+    this.robotDefinitions.forgetTimeouts();
+    const service = `${action}/_action/send_goal`;
+    const session = this.session;
+    // Checked again each time a wait ends: a timed-out description can be
+    // forgotten, or a new server node join, while the goal waited, and a
+    // goal written before its definition is known goes out flat. One
+    // deadline covers every wait, so the goal always settles.
+    const deadline = Date.now() + DEFAULT_CALL_TIMEOUT_MS;
+    const compose = () =>
+      sendComposedActionGoal(this.actionGoalPort(action), action, goal, options);
+    const connected = () => this.session === session && this.status === 'connected';
+    const start = (): ActionGoalHandle => {
+      const remainingMs = deadline - Date.now();
+      const wait = this.sendGoalWait(service, Math.max(remainingMs, 0));
+      if (wait === null) return compose();
+      if (remainingMs <= 0) {
+        // No graph: the composition rejects 'unavailable' on its own.
+        if (!this.graphReady()) return compose();
+        const late = new ActionGoalError(
+          'server-error',
+          action,
+          `The node serving "${service}" did not describe its type within ` +
+            `${DEFAULT_CALL_TIMEOUT_MS / 1000} s, so the goal could not be laid out and was not sent.`,
+        );
+        return sendActionGoalAfter(Promise.reject(late), action, connected, compose);
+      }
+      return sendActionGoalAfter(wait, action, connected, start);
+    };
+    return start();
+  }
+
+  /**
+   * What a goal on `service` (its `send_goal`) waits for before it is
+   * written, or `null` when nothing: the graph, up to `graphWaitMs`, then
+   * the server node's description of the service when the client must ask
+   * for it.
+   */
+  private sendGoalWait(service: string, graphWaitMs: number): Promise<void> | null {
+    const describe = (): Promise<void> | null => {
+      if (!this.graphReady()) return null;
+      const target = this.serviceTarget(service);
+      if (target instanceof Error || this.serviceDefinitions(target) !== 'ask robot') return null;
+      return this.robotDefinitions
+        .lookup(target.rosType, target.hashSegment, target.nodes)
+        .then(() => {});
+    };
+    // Until a domain is in use, as a service call waits: a view in with no
+    // domain names no key yet.
+    if (this.graphReady()) return describe();
+    return this.firstGraphView(graphWaitMs, () => this.graphReady()).then(
+      () => describe() ?? undefined,
+    );
+  }
+
+  /**
+   * The composition's view of this client: the action's hidden services and
+   * topics as the robot's graph names them, called and subscribed through
+   * the client's own paths.
+   */
+  private actionGoalPort(action: string): ActionGoalPort {
+    return {
+      label: '[ZenohClient]',
+      logger: this.logger,
+      log: (message) => this.log(message),
+      findSendGoal: (service) => {
+        if (!this.graphReady()) return null;
+        const target = this.serviceTarget(service);
+        // Servers that disagree on the type are not an absent server: the
+        // dispatch fails with the client's own message instead.
+        if (target instanceof Error) {
+          if (this.graph.serviceServers(service).length === 0) return null;
+          return { type: undefined, requestDefs: () => null };
+        }
+        return {
+          type: target.rosType,
+          requestDefs: () => {
+            const sides = this.serviceDefinitions(target);
+            return sides === 'ask robot' || sides instanceof Error ? null : (sides.request ?? null);
+          },
+        };
+      },
+      unavailableDetail: (service) =>
+        `Service "${service}" is not in the robot's graph: no action server for this ` +
+        'action is running, or it is in another ROS domain.',
+      call: (service, request, { timeoutMs, workGoverned }) =>
+        this.startServiceCall(service, request, timeoutMs, (message) => new Error(message), {
+          workGoverned,
+        }),
+      cancel: (service, request) => this.callService(service, request),
+      subscribe: (topic, callback, options) =>
+        this.openSubscription(topic, callback, options, false),
+      definitionOf: (record) => this.decodedWith.get(record),
+      track: (key, fail) => {
+        this.pendingActionGoals.set(key, { action, fail });
+      },
+      untrack: (key) => {
+        this.pendingActionGoals.delete(key);
+      },
+    };
   }
 
   getAvailableServices(): ServiceInfo[] {
@@ -2721,14 +2910,18 @@ export class ZenohClient implements IProtocolClient {
   }
 
   /**
-   * Resolves at once when not connected or when the first graph view is
-   * already in; else once it is in with a domain in use, when the link
-   * ends, or after `waitMs`, whichever comes first. A view that arrives with
-   * no domain in use releases nothing, so a call made before it waits
-   * `waitMs`. Never rejects: the caller answers from what it holds.
+   * Resolves at once when not connected or when `inAlready` holds (by
+   * default: the first graph view is in); else once the view is in with a
+   * domain in use, when the link ends, or after `waitMs`, whichever comes
+   * first. A view that arrives with no domain in use releases nothing, so a
+   * call made before it waits `waitMs`. Never rejects: the caller answers
+   * from what it holds.
    */
-  private firstGraphView(waitMs: number): Promise<void> {
-    if (!this.session || this.status !== 'connected' || this.graphViewComplete) {
+  private firstGraphView(
+    waitMs: number,
+    inAlready: () => boolean = () => this.graphViewComplete,
+  ): Promise<void> {
+    if (!this.session || this.status !== 'connected' || inAlready()) {
       return Promise.resolve();
     }
     return new Promise((resolve) => {

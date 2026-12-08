@@ -40,7 +40,6 @@ import {
 } from './cdrPayload';
 import {
   type ActionGoalHandle,
-  type ActionGoalAcceptance,
   type BucketDef,
   type CallServiceOptions,
   type CircuitBreakerState,
@@ -85,6 +84,7 @@ import { abandonSocket } from './abandonSocket';
 import {
   actionNameOf,
   requestNestsGoal,
+  sendActionGoalAfter,
   sendComposedActionGoal,
   type ActionGoalPort,
 } from './actionGoal';
@@ -2060,32 +2060,12 @@ export class FoxgloveClient implements IProtocolClient {
     goal: Record<string, unknown>,
     options?: SendActionGoalOptions,
   ): ActionGoalHandle {
-    let inner: ActionGoalHandle | null = null;
-    let cancelRequested = false;
-    const started = this.firstServiceList().then((): ActionGoalHandle => {
-      if (!this.ws || this.status !== 'connected') {
-        throw new ActionGoalError(
-          'disconnected',
-          action,
-          'Connection closed before the goal was sent.',
-        );
-      }
-      inner = this.sendActionGoalNow(action, goal, options);
-      if (cancelRequested) inner.cancel();
-      return inner;
-    });
-    return {
-      outcome: started.then((h) => h.outcome),
-      // Acceptance never rejects (ADR 0012): a goal never sent is unobservable.
-      acceptance: started.then(
-        (h) => h.acceptance,
-        (): ActionGoalAcceptance => 'unobservable',
-      ),
-      cancel: () => {
-        if (inner) inner.cancel();
-        else cancelRequested = true;
-      },
-    };
+    return sendActionGoalAfter(
+      this.firstServiceList(),
+      action,
+      () => !!this.ws && this.status === 'connected',
+      () => this.sendActionGoalNow(action, goal, options),
+    );
   }
 
   private sendActionGoalNow(

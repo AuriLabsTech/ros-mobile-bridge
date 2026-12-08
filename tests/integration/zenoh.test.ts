@@ -1608,3 +1608,107 @@ describe.runIf(RMW === 'rmw_zenoh_cpp')('ZenohClient services against rmw_zenohd
     }
   }, 60_000);
 });
+
+/**
+ * Action goals over the action's hidden services and topics. `/fixture/slow`
+ * runs each goal 10 s with no feedback, so the goal that must report
+ * feedback and outlive the 30 s call default runs on a server started here.
+ * Both use `tf2_msgs/action/LookupTransform`, which the bundle holds, so no
+ * text is supplied.
+ */
+describe.runIf(RMW === 'rmw_zenoh_cpp')('ZenohClient actions against rmw_zenohd', () => {
+  const LOOKUP_TRANSFORM = 'tf2_msgs/action/LookupTransform';
+  const LONG = '/zenoh_long';
+  const LONG_SECONDS = 32;
+  const clients: ZenohClient[] = [];
+
+  /** A goal; `/fixture/slow` logs `target_frame` as the goal's tag. */
+  const goal = (tag: string) => ({
+    target_frame: tag,
+    source_frame: 'b',
+    source_time: { sec: 0, nanosec: 0 },
+    timeout: { sec: 0, nanosec: 0 },
+    target_time: { sec: 0, nanosec: 0 },
+    fixed_frame: '',
+    advanced: false,
+  });
+
+  async function connected(): Promise<ZenohClient> {
+    const client = new ZenohClient({ latencyProbeMs: 0 });
+    clients.push(client);
+    await client.connect(inject('zenohUrl')!);
+    return client;
+  }
+
+  afterEach(async () => {
+    for (const client of clients.splice(0)) await client.disconnect();
+    await stopInBridge('zenoh_long_action');
+  });
+
+  it(`a goal running ${LONG_SECONDS} s reports feedback and succeeds, past the 30 s call default`, async () => {
+    const client = await connected();
+    const waitForNode = await runScript('zenoh_long_action', [
+      'import time',
+      'import rclpy',
+      'from rclpy.action import ActionServer',
+      'from rclpy.node import Node',
+      'from tf2_msgs.action import LookupTransform',
+      'rclpy.init()',
+      "n = Node('zenoh_long_action')",
+      'def execute(handle):',
+      `    for _ in range(${LONG_SECONDS}):`,
+      '        handle.publish_feedback(LookupTransform.Feedback())',
+      '        time.sleep(1)',
+      '    handle.succeed()',
+      '    r = LookupTransform.Result()',
+      "    r.error.error_string = 'done'",
+      '    return r',
+      `ActionServer(n, LookupTransform, '${LONG}', execute_callback=execute)`,
+      'rclpy.spin(n)',
+    ]);
+    await waitForNode(
+      () => client.getAvailableServices().some((s) => s.name === `${LONG}/_action/send_goal`),
+      30_000,
+      'the long action server in the graph',
+      200,
+    );
+    const feedback: Record<string, unknown>[] = [];
+    const started = Date.now();
+    const handle = client.sendActionGoal(LONG, LOOKUP_TRANSFORM, goal('long'), {
+      onFeedback: (f) => feedback.push(f),
+    });
+    await expect(handle.acceptance).resolves.toBe('accepted');
+    const outcome = await handle.outcome;
+    expect(outcome.status).toBe(4); // SUCCEEDED
+    expect(outcome.result).toMatchObject({ error: { error_string: 'done' } });
+    expect(Date.now() - started).toBeGreaterThan((LONG_SECONDS - 1) * 1000);
+    expect(feedback.length).toBeGreaterThanOrEqual(3);
+    expect(feedback[0]).toEqual({});
+  }, 120_000); // Connect, the server start (up to 30 s) and the goal itself.
+
+  it('cancels a goal on /fixture/slow while it runs', async () => {
+    const slowLog = (): Promise<string> =>
+      execInBridge('cat /tmp/fixture_slow.log 2>/dev/null || true');
+    const tag = `zenoh-cancel-${Date.now()}`;
+    const client = await connected();
+    const handle = client.sendActionGoal('/fixture/slow', LOOKUP_TRANSFORM, goal(tag));
+    await waitFor(
+      async () => (await slowLog()).includes(`EXEC ${tag}`),
+      15_000,
+      `goal ${tag} executing`,
+    );
+    const cancelledAt = Date.now();
+    handle.cancel();
+    const outcome = await handle.outcome;
+    expect(outcome.status).toBe(5); // CANCELED
+    // Well inside the goal's 10 s, with room for a loaded CI host.
+    expect(Date.now() - cancelledAt).toBeLessThan(5_000);
+    expect(await slowLog()).toContain(`CANCELED ${tag}`);
+  }, 45_000);
+
+  it('a goal for an action no server offers rejects unavailable', async () => {
+    const client = await connected();
+    const handle = client.sendActionGoal('/zenoh_no_such_action', LOOKUP_TRANSFORM, goal('x'));
+    await expect(handle.outcome).rejects.toMatchObject({ reason: 'unavailable' });
+  });
+});

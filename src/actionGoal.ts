@@ -358,6 +358,49 @@ export interface ActionGoalPort {
 }
 
 /**
+ * A handle for a goal held until `ready` settles, then sent by `start`,
+ * whose outcome and acceptance it follows: the wait a client makes right
+ * after connect, while what the goal needs from the robot is not in yet. A
+ * cancel made during the wait is applied to the goal once it is sent, the
+ * same as a cancel made right after dispatch. When the link is down once the
+ * wait ends (`connected` false), the goal is never sent and rejects
+ * `'disconnected'`.
+ */
+export function sendActionGoalAfter(
+  ready: Promise<unknown>,
+  action: string,
+  connected: () => boolean,
+  start: () => ActionGoalHandle,
+): ActionGoalHandle {
+  let inner: ActionGoalHandle | null = null;
+  let cancelRequested = false;
+  const started = ready.then((): ActionGoalHandle => {
+    if (!connected()) {
+      throw new ActionGoalError(
+        'disconnected',
+        action,
+        'Connection closed before the goal was sent.',
+      );
+    }
+    inner = start();
+    if (cancelRequested) inner.cancel();
+    return inner;
+  });
+  return {
+    outcome: started.then((h) => h.outcome),
+    // Acceptance never rejects (ADR 0012): a goal never sent is unobservable.
+    acceptance: started.then(
+      (h) => h.acceptance,
+      (): ActionGoalAcceptance => 'unobservable',
+    ),
+    cancel: () => {
+      if (inner) inner.cancel();
+      else cancelRequested = true;
+    },
+  };
+}
+
+/**
  * Dispatch a goal built from the action's hidden services and topics
  * (`<action>/_action/send_goal`, `get_result`, `cancel_goal`, `feedback`,
  * `status`), for a transport with no action primitive: the goal-dispatch

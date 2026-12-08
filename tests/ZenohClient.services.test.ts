@@ -34,33 +34,17 @@ import {
   type EndpointKind,
   type NodeInfo,
 } from '../src/rmwZenoh/keyexpr';
-import { ByteReader } from '../src/zenoh/codec';
-import { readExtensions, type Extension } from '../src/zenoh/extensions';
-import { readNetworkMessage, readPushBody } from '../src/zenoh/network';
-import { readTransportMessage } from '../src/zenoh/transport';
 import type { ProtocolClientOptions } from '../src/types';
 import {
   installMockWebSocket,
   type MockWebSocket,
   type MockWebSocketHandle,
 } from './_helpers/mock-websocket';
-import {
-  dFinal,
-  dToken,
-  frame,
-  hex,
-  initAck,
-  openAck,
-  reply,
-  replyErr,
-  responseFinal,
-  scopedPut,
-  uToken,
-} from './zenoh/routerFrames';
+import { Router, sent, type SentRequest } from './zenoh/mockRouter';
+import { hex } from './zenoh/routerFrames';
 
 const URL = 'ws://robot.local:7448';
 const DOMAIN = 3;
-const GRAPH_INTEREST = 1;
 const ADD_DDS = 'example_interfaces::srv::dds_::AddTwoInts_';
 /** The hash of the AddTwoInts text below, which a server of it carries. */
 const ADD_HASH = serviceTypeHash(
@@ -115,137 +99,6 @@ function endpoint(
 /** The add_two_ints server, as rmw_zenoh declares it. */
 const ADD_SERVER = endpoint('service-server', '/add_two_ints');
 
-/** A request the client sent, read back off the wire. */
-interface SentRequest {
-  rid: number;
-  key: string;
-  target: bigint | null;
-  /** The Timeout extension (id 6), milliseconds; null when absent. */
-  timeoutMs: bigint | null;
-  payload: Uint8Array | null;
-  attachment: Uint8Array | null;
-}
-
-/** Every REQUEST and PUT in the client's frames, and the keys of the tokens it declared. */
-function sent(ws: MockWebSocket): {
-  requests: SentRequest[];
-  tokens: string[];
-  puts: { key: string; payload: Uint8Array }[];
-} {
-  const requests: SentRequest[] = [];
-  const tokens: string[] = [];
-  const puts: { key: string; payload: Uint8Array }[] = [];
-  for (const buf of ws.sentBinary) {
-    const r = new ByteReader(new Uint8Array(buf));
-    let t: ReturnType<typeof readTransportMessage>;
-    try {
-      t = readTransportMessage(r);
-    } catch {
-      continue; // the handshake, which only a router reads
-    }
-    if (t.kind !== 'frame') continue;
-    while (r.more()) {
-      if ((r.peek() & 0x1f) === 0x1c) {
-        requests.push(readRequest(r));
-        continue;
-      }
-      const m = readNetworkMessage(r);
-      if (m.kind === 'push') puts.push({ key: m.wire.suffix, payload: readPushBody(r).payload });
-      if (m.kind === 'declare' && m.decl.kind === 'd-token') tokens.push(m.decl.wire.suffix);
-    }
-  }
-  return { requests, tokens, puts };
-}
-
-/** The value of the Z64 extension `id`, or null when absent. */
-function z64Of(exts: readonly Extension[], id: number): bigint | null {
-  for (const e of exts) if (e.id === id && e.enc === 'z64') return e.value;
-  return null;
-}
-
-/** A REQUEST carrying a QUERY, as `encodeQuery` writes it. */
-function readRequest(r: ByteReader): SentRequest {
-  const h = r.u8();
-  const rid = r.vle32();
-  r.vle32(); // scope
-  const key = new TextDecoder().decode(r.take(r.vle32()));
-  const exts = h & 0x80 ? readExtensions(r, [0x4, 0x6]) : [];
-  const target = z64Of(exts, 0x4);
-  const timeoutMs = z64Of(exts, 0x6);
-  const bh = r.u8();
-  if (bh & 0x20) r.vle32();
-  if (bh & 0x40) r.bytes();
-  let payload: Uint8Array | null = null;
-  let attachment: Uint8Array | null = null;
-  if (bh & 0x80) {
-    for (const e of readExtensions(r, [0x3, 0x5])) {
-      if (e.enc !== 'zbuf') continue;
-      if (e.id === 0x3) {
-        const body = new ByteReader(e.value);
-        body.vle32(); // encoding
-        payload = body.rest().slice();
-      } else {
-        attachment = e.value.slice();
-      }
-    }
-  }
-  return { rid, key, target, timeoutMs, payload, attachment };
-}
-
-class Router {
-  private sn = 0;
-  constructor(readonly ws: MockWebSocket) {}
-
-  open(): void {
-    this.ws.simulateOpen();
-    this.raw(initAck());
-    this.raw(openAck(60));
-  }
-
-  snapshot(...tokens: string[]): void {
-    this.send(...tokens.map((t, i) => dToken(100 + i, t, GRAPH_INTEREST)), dFinal(GRAPH_INTEREST));
-  }
-
-  declare(id: number, token: string): void {
-    this.send(dToken(id, token));
-  }
-
-  undeclare(id: number): void {
-    this.send(uToken(id));
-  }
-
-  /** Answer query `rid` with one reply per payload, then end it. */
-  answer(rid: number, ...payloads: Uint8Array[]): void {
-    this.send(...payloads.map((p) => reply(rid, ADD_KEY, p)), responseFinal(rid));
-  }
-
-  replyOnly(rid: number, payload: Uint8Array): void {
-    this.send(reply(rid, ADD_KEY, payload));
-  }
-
-  refuse(rid: number, text: string): void {
-    this.send(replyErr(rid, ADD_KEY, new TextEncoder().encode(text)), responseFinal(rid));
-  }
-
-  final(rid: number): void {
-    this.send(responseFinal(rid));
-  }
-
-  put(key: string, payload: Uint8Array): void {
-    this.send(scopedPut(0, key, payload));
-  }
-
-  private send(...messages: Uint8Array[]): void {
-    this.raw(frame(true, this.sn++, ...messages));
-  }
-
-  private raw(bytes: Uint8Array): void {
-    this.ws.simulateMessage(
-      bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength),
-    );
-  }
-}
-
 function client(options: ProtocolClientOptions = {}) {
   const warnings: string[] = [];
   const errors: string[] = [];
@@ -265,7 +118,7 @@ function client(options: ProtocolClientOptions = {}) {
 /** Connected, with no graph view yet. */
 async function opened(c: ZenohClient): Promise<Router> {
   const done = c.connect(URL);
-  const router = new Router(mock.last());
+  const router = new Router(mock.last(), ADD_KEY);
   router.open();
   await done;
   return router;
