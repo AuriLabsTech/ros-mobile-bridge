@@ -449,6 +449,37 @@ describe('transient local (ADR 0033 decision 3)', () => {
     expect(c.getBreakerState('/chatter')).toBe('half_open');
     expect(router.sentText().split(HISTORY_KEY)).toHaveLength(3);
   });
+
+  it('a trip undeclares the subscribers but keeps the MS token; half open declares them again', async () => {
+    const { c } = client({ schemaTexts: SCHEMA_TEXTS });
+    const router = await connected(c);
+    router.snapshot(nodeToken(node()), endpoint('publisher', '/chatter'));
+    const got: RosMessage[] = [];
+    c.subscribe('/chatter', (m) => got.push(m), { disableAdaptive: true });
+    const subscriberKey = `${DOMAIN}/chatter/*/*`;
+    const declaredOnce = router.sentText().split(subscriberKey).length;
+    const heavy = new Uint8Array(600_000);
+    lag.ms = 300;
+    await vi.advanceTimersByTimeAsync(600);
+    // Frames other than the one-byte KEEP_ALIVE the lease timer sends.
+    const declarations = () => router.ws.sentBinary.filter((b) => b.byteLength > 1).length;
+    const sentBeforeTrip = declarations();
+    for (let i = 0; i < 7 && c.getBreakerState('/chatter') === 'closed'; i++) {
+      router.put(DATA_KEY, heavy);
+      await vi.advanceTimersByTimeAsync(500);
+    }
+    lag.ms = 0;
+    expect(c.getBreakerState('/chatter')).toBe('tripped_auto');
+    // One undeclare per subscriber (base key, buffer cpu channel); the MS
+    // token stays, so the robot's graph still lists the app as a subscriber.
+    expect(declarations()).toBe(sentBeforeTrip + 2);
+    await vi.advanceTimersByTimeAsync(31_000);
+    expect(c.getBreakerState('/chatter')).toBe('half_open');
+    expect(router.sentText().split(subscriberKey).length).toBeGreaterThan(declaredOnce);
+    const before = got.length;
+    router.put(DATA_KEY, hello('back'));
+    expect(got.length).toBe(before + 1);
+  });
 });
 
 describe('schema texts', () => {
@@ -757,6 +788,15 @@ describe('subscribe: delivery', () => {
     expect(c.getSubscriptionStats('/chatter')?.bytesPerSec).toBeGreaterThan(0);
     expect(c.getSubscriptionStats('/nowhere')).toBeNull();
     expect(c.getBreakerState('/chatter')).toBe('closed');
+  });
+
+  it('reports stats for a pending subscription: it exists, so not null (types.ts)', async () => {
+    const { c } = client();
+    const router = await connected(c);
+    router.snapshot(nodeToken(node()));
+    c.subscribe('/chatter', () => {});
+    expect(c.getSubscriptionState('/chatter')).toBe('pending');
+    expect(c.getSubscriptionStats('/chatter')).toEqual(expect.objectContaining({ bytesPerSec: 0 }));
   });
 });
 

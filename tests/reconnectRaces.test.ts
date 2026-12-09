@@ -10,7 +10,9 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { FoxgloveClient } from '../src/FoxgloveClient';
 import { RosbridgeClient } from '../src/RosbridgeClient';
+import { ZenohClient } from '../src/ZenohClient';
 import type { ProtocolClientOptions } from '../src/types';
+import { initAck, openAck } from './zenoh/routerFrames';
 import {
   advanceToReconnect,
   disconnectUnderFakeTimers,
@@ -36,6 +38,19 @@ const transports = [
     name: 'RosbridgeClient',
     make: (options: ProtocolClientOptions = quiet) => new RosbridgeClient(options),
     open: (s: Socket): void => s.simulateOpen(),
+  },
+  {
+    name: 'ZenohClient',
+    make: (options: ProtocolClientOptions = quiet) =>
+      new ZenohClient({ latencyProbeMs: 0, ...options }),
+    open: (s: Socket): void => {
+      s.simulateOpen();
+      for (const bytes of [initAck(), openAck(60)]) {
+        s.simulateMessage(
+          bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength),
+        );
+      }
+    },
   },
 ];
 

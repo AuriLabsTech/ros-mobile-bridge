@@ -32,6 +32,7 @@ import { readNetworkMessage, readPushBody } from '../src/zenoh/network';
 import { readTransportMessage } from '../src/zenoh/transport';
 import type { ProtocolClientOptions, TopicInfo } from '../src/types';
 import {
+  advanceToReconnect,
   installMockWebSocket,
   type MockWebSocket,
   type MockWebSocketHandle,
@@ -331,18 +332,6 @@ describe('publish: the PUT', () => {
     expect(named[0]).toContain('schemaTexts');
   });
 
-  it('drops a publish before the robot graph is read, with one warning', async () => {
-    const { c, warnings } = client();
-    const done = c.connect(URL);
-    const router = new Router(mock.last());
-    router.open();
-    await done;
-    c.publish('/cmd', 'std_msgs/msg/String', { data: 'early' });
-    c.publish('/cmd', 'std_msgs/msg/String', { data: 'early' });
-    expect(puts(router.ws)).toEqual([]);
-    expect(warnings.filter((w) => w.includes('/cmd'))).toHaveLength(1);
-  });
-
   it('ignores a publish while not connected', () => {
     const { c, warnings } = client();
     expect(() => c.publish('/cmd', 'std_msgs/msg/String', { data: 'x' })).not.toThrow();
@@ -507,6 +496,159 @@ describe('publish: the MP token', () => {
     c.publish('/cmd', 'std_msgs/msg/String', { data: 'y' });
     expect(puts(router.ws)).toEqual([]);
     expect(warnings.filter((w) => w.includes(OTHER_HASH))).toHaveLength(1);
+  });
+});
+
+// A publish made before the first graph view is held until the view is in,
+// not dropped; bounded by the 30 s the goal path waits.
+describe('publish: before the graph is read', () => {
+  async function unread(c: ZenohClient): Promise<Router> {
+    const done = c.connect(URL);
+    const router = new Router(mock.last());
+    router.open();
+    await done;
+    return router;
+  }
+  const data = (router: Router) =>
+    puts(router.ws).map((p) => {
+      const decoded = STRING_CODEC.decode(p.payload);
+      return { key: p.key, data: decoded.ok ? String(decoded.message.data) : '<undecodable>' };
+    });
+
+  it('holds publishes and sends them in order once the view is in, without a warning', async () => {
+    const { c, warnings } = client();
+    const router = await unread(c);
+    c.publish('/a', 'std_msgs/msg/String', { data: '1' });
+    c.publish('/b', 'std_msgs/msg/String', { data: '2' });
+    c.publish('/a', 'std_msgs/msg/String', { data: '3' });
+    expect(puts(router.ws)).toEqual([]);
+    router.snapshot(nodeToken(node()), ...JAZZY);
+    expect(data(router)).toEqual([
+      { key: `${DOMAIN}/a/${STRING_DDS}/${STRING_HASH}`, data: '1' },
+      { key: `${DOMAIN}/b/${STRING_DDS}/${STRING_HASH}`, data: '2' },
+      { key: `${DOMAIN}/a/${STRING_DDS}/${STRING_HASH}`, data: '3' },
+    ]);
+    expect(warnings.filter((w) => w.includes('/a') || w.includes('/b'))).toEqual([]);
+  });
+
+  it('holds a control-priority publish the same way', async () => {
+    const { c } = client();
+    const router = await unread(c);
+    c.publish('/cmd', 'std_msgs/msg/String', { data: 'stop' }, { priority: 'control' });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(puts(router.ws)).toEqual([]);
+    router.snapshot(nodeToken(node()), ...JAZZY);
+    expect(data(router).map((d) => d.data)).toEqual(['stop']);
+  });
+
+  // types.ts PublishOptions.priority: control publishes on one topic
+  // coalesce, only the latest drains. Each tick's drain lands in the hold, so
+  // the hold coalesces them too: no burst of stale commands at the view.
+  it('keeps only the newest control publish per topic, across ticks, and every data publish', async () => {
+    const { c } = client();
+    const router = await unread(c);
+    c.publish('/cmd', 'std_msgs/msg/String', { data: 'go' }, { priority: 'control' });
+    await vi.advanceTimersByTimeAsync(0);
+    c.publish('/a', 'std_msgs/msg/String', { data: '1' });
+    c.publish('/cmd', 'std_msgs/msg/String', { data: 'go2' }, { priority: 'control' });
+    await vi.advanceTimersByTimeAsync(0);
+    c.publish('/a', 'std_msgs/msg/String', { data: '2' });
+    c.publish('/cmd', 'std_msgs/msg/String', { data: 'stop' }, { priority: 'control' });
+    await vi.advanceTimersByTimeAsync(0);
+    router.snapshot(nodeToken(node()), ...JAZZY);
+    expect(data(router).map((d) => d.data)).toEqual(['1', '2', 'stop']);
+  });
+
+  // Without the hold, a data publish goes at once and the control stop at
+  // its tick after it: the stop lands last. The hold keeps that order.
+  it('a control stop held after a data publish on its topic is sent after it', async () => {
+    const { c } = client();
+    const router = await unread(c);
+    c.publish('/cmd', 'std_msgs/msg/String', { data: 'go' }, { priority: 'control' });
+    await vi.advanceTimersByTimeAsync(0);
+    c.publish('/cmd', 'std_msgs/msg/String', { data: 'go2' });
+    c.publish('/cmd', 'std_msgs/msg/String', { data: 'stop' }, { priority: 'control' });
+    await vi.advanceTimersByTimeAsync(0);
+    router.snapshot(nodeToken(node()), ...JAZZY);
+    expect(data(router).map((d) => d.data)).toEqual(['go2', 'stop']);
+  });
+
+  it('a view with no domain in use refuses what it held at once, with the domain warning', async () => {
+    const { c, warnings } = client();
+    const router = await unread(c);
+    c.publish('/a', 'std_msgs/msg/String', { data: '1' });
+    const other = { ...node(), domainId: 4, zid: 'dd' };
+    router.snapshot(nodeToken(node()), nodeToken(other));
+    const mine = warnings.filter((w) => w.includes('/a'));
+    expect(mine).toHaveLength(1);
+    expect(mine[0]).toContain('no ROS domain');
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(warnings.filter((w) => w.includes('/a'))).toHaveLength(1);
+    expect(puts(router.ws)).toEqual([]);
+  });
+
+  it('unadvertise() of a topic with held publishes drops them with a warning naming the count', async () => {
+    const { c, warnings } = client();
+    const router = await unread(c);
+    c.publish('/a', 'std_msgs/msg/String', { data: '1' });
+    c.publish('/a', 'std_msgs/msg/String', { data: 'stop' }, { priority: 'control' });
+    c.publish('/b', 'std_msgs/msg/String', { data: '2' });
+    c.unadvertise('/a');
+    const mine = warnings.filter((w) => w.includes('"/a"'));
+    expect(mine).toHaveLength(1);
+    expect(mine[0]).toMatch(/2 publishes/);
+    expect(mine[0]).toContain('unadvertised');
+    router.snapshot(nodeToken(node()), ...JAZZY);
+    expect(data(router).map((d) => d.data)).toEqual(['2']);
+  });
+
+  it('disconnect() with held publishes drops them with a warning, the control stop included', async () => {
+    const { c, warnings } = client();
+    await unread(c);
+    c.publish('/cmd', 'std_msgs/msg/String', { data: 'stop' }, { priority: 'control' });
+    await c.disconnect();
+    const mine = warnings.filter((w) => w.includes('"/cmd"'));
+    expect(mine).toHaveLength(1);
+    expect(mine[0]).toContain('disconnect');
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(warnings.filter((w) => w.includes('"/cmd"'))).toHaveLength(1);
+  });
+
+  it('drops what it held after 30 s with one warning naming the count; a late view sends none of it', async () => {
+    const { c, warnings } = client();
+    const router = await unread(c);
+    c.publish('/a', 'std_msgs/msg/String', { data: '1' });
+    c.publish('/a', 'std_msgs/msg/String', { data: '2' });
+    await vi.advanceTimersByTimeAsync(29_999);
+    expect(warnings.filter((w) => w.includes('/a'))).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1);
+    const mine = warnings.filter((w) => w.includes('/a'));
+    expect(mine).toHaveLength(1);
+    expect(mine[0]).toMatch(/2 publishes/);
+    router.snapshot(nodeToken(node()), ...JAZZY);
+    expect(puts(router.ws)).toEqual([]);
+  });
+
+  it('a link that drops while publishes are held ends them silently: none sent later, no late warning', async () => {
+    const { c, warnings } = client();
+    const router = await unread(c);
+    c.publish('/a', 'std_msgs/msg/String', { data: '1' });
+    router.ws.simulateClose(1006);
+    await advanceToReconnect(1);
+    const second = new Router(mock.last());
+    second.open();
+    second.snapshot(nodeToken(node()), ...JAZZY);
+    expect(puts(second.ws)).toEqual([]);
+    expect(warnings.filter((w) => w.includes('/a'))).toEqual([]);
+  });
+
+  it('a link that drops while publishes are held gives no late warning, even with no view after it', async () => {
+    const { c, warnings } = client();
+    const router = await unread(c);
+    c.publish('/a', 'std_msgs/msg/String', { data: '1' });
+    router.ws.simulateClose(1006);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(warnings.filter((w) => w.includes('/a'))).toEqual([]);
   });
 });
 

@@ -200,6 +200,13 @@ interface ZenohPublisher {
   warned: string | null;
 }
 
+/** A publish held for the first graph view; `control` marks one from the control outbox. */
+interface HeldPublish {
+  readonly pub: ZenohPublisher;
+  readonly data: Record<string, unknown>;
+  readonly control: boolean;
+}
+
 /**
  * One service this client has called (stage 5): its SC token, declared at
  * the first call so the robot's graph shows the client as it shows any ROS
@@ -266,6 +273,12 @@ const DEFAULT_CALL_TIMEOUT_MS = 30_000;
  * `SERVICE_CALL_BACKSTOP_MARGIN_MS`, the other way round.
  */
 const ROUTER_DEADLINE_MARGIN_MS = 1_000;
+
+/**
+ * How long publishes made before the first graph view are held for it,
+ * counted from the first one held: the wait a goal gives the graph.
+ */
+const PUBLISH_HOLD_MS = DEFAULT_CALL_TIMEOUT_MS;
 
 /**
  * How long a node's `~/get_type_description` may take. The nodes behind a
@@ -636,8 +649,13 @@ export class ZenohClient implements IProtocolClient {
   private nodeDeclared = false;
   /** The current session's id, lowercase hex. */
   private sessionZid = '';
-  /** The lists as last handed to their listeners, to tell a change. */
-  private lastTopicsKey = '[]';
+  /**
+   * The lists as last handed to their listeners, to tell a change. A null
+   * topics key: not told this session, so its first full view with a domain
+   * in use is told even empty, as Foxglove tells its handshake list. With no
+   * domain the lists stay not read yet, and nothing is told.
+   */
+  private lastTopicsKey: string | null = null;
   private lastServicesKey = '[]';
   /** Topics this client publishes on the current link; they end with it, as on the other clients. */
   private readonly publishers = new Map<string, ZenohPublisher>();
@@ -661,6 +679,16 @@ export class ZenohClient implements IProtocolClient {
    * is in use (ADR 0030 decision 13.3), a service call cannot name its key.
    */
   private readonly graphWaiters = new Set<{ ready(): void; closed(): void }>();
+  /**
+   * Publishes made before the first graph view, in call order: no key can be
+   * named yet; they are held, not dropped. Control-priority ones
+   * coalesce per topic, as in the outbox (`PublishOptions.priority`). Sent
+   * when the view is in, dropped with a warning `PUBLISH_HOLD_MS` after the
+   * first, on `unadvertise()` or on `disconnect()`, and silently when the
+   * link drops, as a publish made while not connected is.
+   */
+  private heldPublishes: HeldPublish[] = [];
+  private heldPublishTimer: ReturnType<typeof setTimeout> | null = null;
   /** Robot time (ADR 0037): wall time from attachments, sim time from `/clock`, chosen for the whole robot by the graph. */
   private readonly robotClock = new ZenohRobotClock(
     () => this.graph.clockMode(),
@@ -676,7 +704,7 @@ export class ZenohClient implements IProtocolClient {
   }>({
     keyOf: (e) => e.pub,
     isOpen: () => this.session !== null && this.status === 'connected',
-    send: (e) => this.sendPublish(e.pub, e.data, 'log'),
+    send: (e) => this.sendPublish(e.pub, e.data, 'log', true),
   });
 
   private readonly schemaSources: SchemaSources;
@@ -887,6 +915,12 @@ export class ZenohClient implements IProtocolClient {
     // so nothing written before the CLOSE is cleared by it. The integration
     // test on a stop published right before disconnect() pins the drain.
     this.controlOutbox.flush('all');
+    // A publish held for the graph, a stop the drain just held included,
+    // cannot go before the CLOSE: no key can be named for it.
+    this.dropHeldPublishes(
+      () => true,
+      "the client disconnected before the robot's ROS graph was read",
+    );
     const session = this.session;
     const ws = this.ws;
     this.session = null;
@@ -1080,7 +1114,13 @@ export class ZenohClient implements IProtocolClient {
    */
   private graphChanged(session: ZenohSession): void {
     const domain = this.graph.domainId();
-    if (domain === undefined || !this.graphViewComplete) return;
+    if (!this.graphViewComplete) return;
+    if (domain === undefined) {
+      // Held publishes go as one made now would: refused, saying no domain
+      // is in use, not held on to the deadline's wrong reason.
+      this.sendHeldPublishes();
+      return;
+    }
     if (!this.nodeDeclared) {
       this.nodeDeclared = true;
       // The client appears in `ros2 node list`, as any ROS process does.
@@ -1095,6 +1135,8 @@ export class ZenohClient implements IProtocolClient {
     const waiting = [...this.graphWaiters];
     this.graphWaiters.clear();
     for (const w of waiting) w.ready();
+    // Publishes held for the first view, likewise.
+    this.sendHeldPublishes();
     // Its log line reaches onLog listeners, and one may disconnect.
     this.robotClock.graphChanged();
     if (this.session !== session) return;
@@ -1470,7 +1512,9 @@ export class ZenohClient implements IProtocolClient {
     const services = this.graph.services();
     const servicesKey = JSON.stringify(services);
     const session = this.session;
-    if (topicsKey !== this.lastTopicsKey) {
+    // Only a full view is told to the topics listeners: never the list
+    // emptied on disconnect (onTopicsChange contract).
+    if (this.graphViewComplete && topicsKey !== this.lastTopicsKey) {
       this.lastTopicsKey = topicsKey;
       this.topicsListeners.emit(topics);
       if (this.session !== session) return;
@@ -1566,8 +1610,10 @@ export class ZenohClient implements IProtocolClient {
     // A restarted robot may run other builds of its types.
     this.robotDefinitions.clear();
     // Publishers end with the link too, as on Foxglove and rosbridge; their
-    // tokens died with the session.
+    // tokens died with the session. Publishes held for the graph go with
+    // them, as a publish made while not connected is dropped.
     this.publishers.clear();
+    this.takeHeldPublishes(() => true);
     // Service calls end with the link, as on the other clients; their SC
     // tokens died with the session.
     this.serviceClients.clear();
@@ -1652,6 +1698,10 @@ export class ZenohClient implements IProtocolClient {
     this.graph.reset({ keepDomain: true });
     this.discovery.reset();
     if (this.status !== status) return;
+    // The topics listeners are not told the emptied list (announceLists
+    // waits for a full view). Their last list is forgotten, so the next
+    // session's first view with a domain in use reaches them, even empty.
+    this.lastTopicsKey = null;
     this.announceLists();
   }
 
@@ -1901,6 +1951,12 @@ export class ZenohClient implements IProtocolClient {
           (err instanceof Error ? err.message : String(err)),
       );
     }
+    // Held for the graph, the stop above included, they have no key to go to
+    // before the token goes.
+    this.dropHeldPublishes(
+      (h) => h.pub === pub,
+      "the topic was unadvertised before the robot's ROS graph was read",
+    );
     this.publishers.delete(topic);
     if (pub.route) this.session?.undeclare(pub.route.tokenId);
   }
@@ -1936,18 +1992,20 @@ export class ZenohClient implements IProtocolClient {
   /**
    * PUT `data` on `topic`, its `ROBOT_NOW` filled now. A message the codec
    * cannot encode throws to a `publish()` caller (`'throw'`); from the
-   * outbox's tick there is no caller, so it is logged (`'log'`).
+   * outbox's tick there is no caller, so it is logged (`'log'`). `control`
+   * marks a publish from the control outbox, which a hold coalesces.
    */
   private sendPublish(
     pub: ZenohPublisher,
     data: Record<string, unknown>,
     onError: 'throw' | 'log',
+    control = false,
   ): void {
     const { topic } = pub;
     const session = this.session;
     // A publisher unadvertised or replaced since the publish sends nothing.
     if (this.publishers.get(topic) !== pub || !session) return;
-    const route = pub.route ?? this.routeFor(pub, session, 'warn');
+    const route = this.routeOrHold(pub, session, data, control);
     if (!route) return;
     const stamped = this.robotClock.stamp(data);
     if (stamped === null) {
@@ -1976,6 +2034,81 @@ export class ZenohClient implements IProtocolClient {
         gid: pub.gid,
       }),
     });
+  }
+
+  /**
+   * Where `pub`'s PUT goes now, or `null`: held for the first graph view,
+   * or refused with `routeFor`'s warning.
+   */
+  private routeOrHold(
+    pub: ZenohPublisher,
+    session: ZenohSession,
+    data: Record<string, unknown>,
+    control: boolean,
+  ): ZenohPublisher['route'] {
+    if (pub.route) return pub.route;
+    if (!this.graphViewComplete) {
+      this.holdPublish({ pub, data, control });
+      return null;
+    }
+    return this.routeFor(pub, session, 'warn');
+  }
+
+  /**
+   * Keep `entry` until the first graph view; the first one held starts the
+   * deadline. A control publish replaces the one held for its publisher, so
+   * only the latest intent drains, as in the outbox; it goes last, where its
+   * tick would have sent it, so no publish held before it overtakes it.
+   */
+  private holdPublish(entry: HeldPublish): void {
+    if (entry.control) {
+      this.heldPublishes = this.heldPublishes.filter((h) => !(h.control && h.pub === entry.pub));
+    }
+    this.heldPublishes.push(entry);
+    this.heldPublishTimer ??= setTimeout(
+      () =>
+        this.dropHeldPublishes(
+          () => true,
+          `the robot's ROS graph was not read within ${PUBLISH_HOLD_MS / 1000} s, so the ` +
+            "domain and the type's naming are not known",
+        ),
+      PUBLISH_HOLD_MS,
+    );
+  }
+
+  /**
+   * The first graph view is in: send what was held, in call order, as a
+   * publish made now would go (with no domain in use, refused with its
+   * warning). A message that cannot be encoded is logged, as from the
+   * outbox: its `publish()` call has returned.
+   */
+  private sendHeldPublishes(): void {
+    const held = this.takeHeldPublishes(() => true);
+    for (const { pub, data } of held) this.sendPublish(pub, data, 'log');
+  }
+
+  /** Drop the held publishes `which` picks, one warning per topic giving `why`. */
+  private dropHeldPublishes(which: (h: HeldPublish) => boolean, why: string): void {
+    const counts = new Map<string, number>();
+    for (const { pub } of this.takeHeldPublishes(which)) {
+      counts.set(pub.topic, (counts.get(pub.topic) ?? 0) + 1);
+    }
+    for (const [topic, n] of counts) {
+      this.logger.warn(
+        `[ZenohClient] ${n} ${n === 1 ? 'publish' : 'publishes'} on "${topic}" dropped: ${why}.`,
+      );
+    }
+  }
+
+  /** Remove and return the held publishes `which` picks; the deadline ends with the last. */
+  private takeHeldPublishes(which: (h: HeldPublish) => boolean): HeldPublish[] {
+    const taken = this.heldPublishes.filter(which);
+    this.heldPublishes = this.heldPublishes.filter((h) => !which(h));
+    if (this.heldPublishes.length === 0 && this.heldPublishTimer) {
+      clearTimeout(this.heldPublishTimer);
+      this.heldPublishTimer = null;
+    }
+    return taken;
   }
 
   /**

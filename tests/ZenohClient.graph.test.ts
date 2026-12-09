@@ -175,7 +175,8 @@ describe('the lists', () => {
     router.snapshot(nodeToken(node(3)));
     router.declare(7, chatter(3));
     router.undeclare(7);
-    expect(topicsSeen).toEqual([['/chatter'], []]);
+    // The first full view is told even empty, as Foxglove's handshake list.
+    expect(topicsSeen).toEqual([[], ['/chatter'], []]);
   });
 
   it('tells a listener nothing when a token changes nothing in its list', async () => {
@@ -188,27 +189,64 @@ describe('the lists', () => {
     expect(calls).toBe(1);
   });
 
-  it('empties the lists and sets them not read yet on a drop, state first', async () => {
+  it('empties the lists and sets them not read yet on a drop, without telling the topics listeners', async () => {
     const client = new ZenohClient();
     const router = await connected(client);
-    router.snapshot(nodeToken(node(3)), chatter(3));
+    router.snapshot(nodeToken(node(3)), chatter(3), addTwoInts(3));
     const order: string[] = [];
     client.onDiscoveryStateChange((s) => order.push(`state ${s.topics.state}`));
     client.onTopicsChange((t) => order.push(`topics ${t.length}`));
+    client.onServicesChange((s) => order.push(`services ${s.length}`));
     router.ws.simulateClose(1006);
-    expect(order).toEqual(['state available', 'state unknown', 'topics 0']);
+    // types.ts onTopicsChange: never called when the list empties on
+    // disconnect. The services list is announced emptied, as on the other
+    // transports.
+    expect(order).toEqual(['state available', 'services 1', 'state unknown', 'services 0']);
     expect(await client.getAvailableTopics()).toEqual([]);
+  });
+
+  it('tells the topics listeners the list again after a drop, when the new session reads it', async () => {
+    const client = new ZenohClient();
+    const router = await connected(client);
+    router.snapshot(nodeToken(node(3)), chatter(3));
+    const seen: string[][] = [];
+    client.onTopicsChange((t) => seen.push(t.map((x) => x.topic)));
+    router.ws.simulateClose(1006);
+    await advanceToReconnect(1);
+    const second = new Router(mock.last());
+    second.open();
+    second.snapshot(nodeToken(node(3)), chatter(3));
+    expect(seen).toEqual([['/chatter']]);
+  });
+
+  // As Foxglove's handshake list: each session's first full view reaches
+  // the topics listeners even when empty, so no list from the last session
+  // stands for the new one.
+  it('tells the topics listeners the first view after a drop even when it is empty', async () => {
+    const client = new ZenohClient();
+    const seen: string[][] = [];
+    client.onTopicsChange((t) => seen.push(t.map((x) => x.topic)));
+    const router = await connected(client);
+    router.snapshot(nodeToken(node(3)), chatter(3));
+    router.ws.simulateClose(1006);
+    await advanceToReconnect(1);
+    const second = new Router(mock.last());
+    second.open();
+    second.snapshot(nodeToken(node(3)));
+    expect(seen).toEqual([['/chatter'], []]);
   });
 
   it('on a drop, a discovery listener hears not read yet only once the status left connected', async () => {
     const client = new ZenohClient();
     const router = await connected(client);
-    router.snapshot(nodeToken(node(3)), chatter(3));
+    router.snapshot(nodeToken(node(3)), chatter(3), addTwoInts(3));
     const connectedThen: boolean[] = [];
     client.onDiscoveryStateChange((s) => {
       if (s.topics.state === 'unknown') connectedThen.push(client.isConnected);
     });
-    client.onTopicsChange(() => connectedThen.push(client.isConnected));
+    client.onServicesChange((s) => {
+      if (s.length === 0) connectedThen.push(client.isConnected);
+    });
     router.ws.simulateClose(1006);
     expect(connectedThen).toEqual([false, false]);
   });
