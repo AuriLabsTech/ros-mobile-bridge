@@ -19,7 +19,7 @@ import {
   type EndpointQos,
   type GraphEndpoint,
   type GraphEntity,
-} from '../../src/rmwZenoh/keyexpr';
+} from '../../src/rmwZenoh/keyExpr';
 import { keyExprMatches } from '../../src/zenoh/keyExpr';
 
 const readTokens = (file: string): string[] =>

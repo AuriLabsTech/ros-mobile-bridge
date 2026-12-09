@@ -23,7 +23,7 @@ import {
   nodeToken,
   type EndpointKind,
   type NodeInfo,
-} from '../src/rmwZenoh/keyexpr';
+} from '../src/rmwZenoh/keyExpr';
 import { SchemaSources } from '../src/schemaSources';
 import type { ActionGoalHandle, ProtocolClientOptions } from '../src/types';
 import { installMockWebSocket, type MockWebSocketHandle } from './_helpers/mock-websocket';

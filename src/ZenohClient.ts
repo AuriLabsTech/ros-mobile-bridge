@@ -95,7 +95,7 @@ import {
   type EndpointQos,
   type GraphEndpoint,
   type NodeInfo,
-} from './rmwZenoh/keyexpr';
+} from './rmwZenoh/keyExpr';
 import { ZenohRobotClock } from './rmwZenoh/robotClock';
 import { RobotAskTimeout, RobotDefinitions } from './rmwZenoh/typeDescription';
 import { refuseRobotNow } from './robotTime';

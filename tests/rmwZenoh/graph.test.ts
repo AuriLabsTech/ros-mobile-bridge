@@ -6,7 +6,7 @@ import {
   nodeToken,
   type EndpointKind,
   type NodeInfo,
-} from '../../src/rmwZenoh/keyexpr';
+} from '../../src/rmwZenoh/keyExpr';
 
 const STRING_HASH = 'RIHS01_df668c740482bbd48fb39d76a70dfd4bd59db1288021743503259e948f6b1a18';
 const OWN_ZID = 'aa00000000000000000000000000000a';

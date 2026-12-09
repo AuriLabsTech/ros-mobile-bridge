@@ -15,7 +15,7 @@ import {
   nodeToken,
   type EndpointKind,
   type NodeInfo,
-} from '../src/rmwZenoh/keyexpr';
+} from '../src/rmwZenoh/keyExpr';
 import type { DiscoveryState, ServiceInfo, TopicInfo } from '../src/types';
 import {
   advanceToReconnect,

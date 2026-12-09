@@ -11,7 +11,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ZenohClient } from '../src/ZenohClient';
-import { DEFAULT_QOS, endpointToken, nodeToken } from '../src/rmwZenoh/keyexpr';
+import { DEFAULT_QOS, endpointToken, nodeToken } from '../src/rmwZenoh/keyExpr';
 import type { ProtocolClientOptions } from '../src/types';
 import {
   advanceToReconnect,

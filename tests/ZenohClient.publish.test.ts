@@ -26,7 +26,7 @@ import {
   parseLivelinessToken,
   type EndpointKind,
   type NodeInfo,
-} from '../src/rmwZenoh/keyexpr';
+} from '../src/rmwZenoh/keyExpr';
 import { ByteReader } from '../src/zenoh/codec';
 import { readNetworkMessage, readPushBody } from '../src/zenoh/network';
 import { readTransportMessage } from '../src/zenoh/transport';

@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, inject, it } from 'vitest';
 import { ZenohClient } from '../../src/ZenohClient';
 import { RobotTimeUnknownError } from '../../src/errors';
 import { ROBOT_NOW } from '../../src/robotTime';
-import { parseLivelinessToken } from '../../src/rmwZenoh/keyexpr';
+import { parseLivelinessToken } from '../../src/rmwZenoh/keyExpr';
 import { SchemaSources } from '../../src/schemaSources';
 import { STANDARD_DEFINITIONS } from '../../src/standardDefinitions';
 import type { RosMessage } from '../../src/types';

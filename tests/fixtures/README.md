@@ -57,7 +57,7 @@ subscriber on domain 0. Captured 2026-10-21:
   services Jazzy nodes have and Humble nodes lack.
 
 The session ids are random per run and the node names are the ROS demo nodes. Neither file
-holds a service client (`SC`) token or a `backends:` chunk; `tests/rmwZenoh/keyexpr.test.ts`
+holds a service client (`SC`) token or a `backends:` chunk; `tests/rmwZenoh/keyExpr.test.ts`
 builds those rows from `rmw_zenoh`'s `docs/design.md` and says so where it does.
 
 ## `cdr-golden/`

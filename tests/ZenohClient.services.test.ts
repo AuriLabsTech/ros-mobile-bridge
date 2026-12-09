@@ -33,7 +33,7 @@ import {
   parseLivelinessToken,
   type EndpointKind,
   type NodeInfo,
-} from '../src/rmwZenoh/keyexpr';
+} from '../src/rmwZenoh/keyExpr';
 import type { ProtocolClientOptions } from '../src/types';
 import {
   installMockWebSocket,

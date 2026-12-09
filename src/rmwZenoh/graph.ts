@@ -23,7 +23,7 @@ import {
   type GraphEndpoint,
   type GraphEntity,
   type HashForm,
-} from './keyexpr';
+} from './keyExpr';
 
 export interface RosGraphOptions {
   /** The domain to use; `undefined` detects it. */
