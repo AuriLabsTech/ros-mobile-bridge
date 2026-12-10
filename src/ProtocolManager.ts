@@ -3,6 +3,7 @@
 
 import { FoxgloveClient } from './FoxgloveClient';
 import { RosbridgeClient } from './RosbridgeClient';
+import { ZenohClient } from './ZenohClient';
 import type {
   ConnectOptions,
   ConnectionOptions,
@@ -73,9 +74,7 @@ export class ProtocolManager {
    * `ConnectOptions.signal` for the cancellation contract). The signal is
    * checked before any side effect: a pre-aborted call rejects immediately
    * and leaves the currently active client connected and untouched.
-   *
-   * For `protocol: 'zenoh'`, throws a clear "planned for v0.2.0" error:
-   * the v0.1.x releases do not ship a Zenoh implementation.
+   * `options.domainId` is passed to the client as `ConnectOptions.domainId`.
    */
   connect(options: ConnectionOptions, connectOptions?: ConnectOptions): Promise<IProtocolClient> {
     const signal = connectOptions?.signal;
@@ -145,7 +144,12 @@ export class ProtocolManager {
     }
 
     try {
-      await client.connect(url, connectOptions);
+      await client.connect(
+        url,
+        options.domainId === undefined
+          ? connectOptions
+          : { ...connectOptions, domainId: options.domainId },
+      );
     } catch (err) {
       // Tear the client down on a failed connect so a rejected connect() can't
       // leave a background reconnect loop or an open socket behind — the manager
@@ -192,7 +196,7 @@ export class ProtocolManager {
       case 'rosbridge':
         return new RosbridgeClient(this.clientOptions);
       case 'zenoh':
-        throw new Error('Zenoh support is planned for v0.2.0');
+        return new ZenohClient(this.clientOptions);
       default: {
         const exhaustive: never = options.protocol;
         throw new Error(`Unknown protocol: ${String(exhaustive)}`);

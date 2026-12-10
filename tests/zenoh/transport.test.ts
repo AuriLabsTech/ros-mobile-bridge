@@ -10,6 +10,7 @@ import {
   encodeKeepAlive,
   encodeOpenSyn,
   frameBodyContinues,
+  isZenohCloseFrame,
   readTransportMessage,
   type TransportMessage,
 } from '../../src/zenoh/transport';
@@ -151,6 +152,20 @@ describe('CLOSE and KEEP_ALIVE', () => {
     expect(one(fromHex('0305'))).toEqual({ kind: 'close', reason: 5, session: false });
     // 0xa3 (CLOSE, S, Z), reason 1, ZBuf id 2 holding 'bb'.
     expect(one(fromHex('a301 42 01 bb'))).toEqual({ kind: 'close', reason: 1, session: true });
+  });
+
+  it('recognises a whole CLOSE frame, link or session, and nothing looser', () => {
+    // The router's answer to a non-Zenoh first frame (measured: 03 02).
+    expect(isZenohCloseFrame(fromHex('0302'))).toBe(true);
+    expect(isZenohCloseFrame(encodeClose(CLOSE_REASON.GENERIC))).toBe(true);
+    expect(isZenohCloseFrame(encodeClose(CLOSE_REASON.CONNECTION_TO_SELF))).toBe(true);
+    // A reason no version defines, a Z flag, trailing bytes, a short frame,
+    // another message id: all refused.
+    expect(isZenohCloseFrame(fromHex('0308'))).toBe(false);
+    expect(isZenohCloseFrame(fromHex('8302'))).toBe(false);
+    expect(isZenohCloseFrame(fromHex('030200'))).toBe(false);
+    expect(isZenohCloseFrame(fromHex('03'))).toBe(false);
+    expect(isZenohCloseFrame(fromHex('0402'))).toBe(false);
   });
 
   it('writes and reads a KEEP_ALIVE', () => {

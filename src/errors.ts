@@ -362,8 +362,17 @@ export class ParameterServiceError extends Error {
  * - **At connect time** (the Foxglove client never receives the `serverInfo`
  *   handshake): the `connect()` promise rejects with this error.
  * - **After connect resolves** (the rosbridge client opens with no handshake to
- *   validate, then receives a Foxglove-only frame): the status transitions to
- *   `'error'` and this error is exposed via `IProtocolClient.getLastError()`.
+ *   validate, then receives a Foxglove-only frame, or the binary close frame a
+ *   Zenoh router sends in answer to its first message): the status transitions
+ *   to `'error'` and this error is exposed via `IProtocolClient.getLastError()`.
+ *   The rosbridge client reads the robot's services as soon as it connects, so
+ *   a Zenoh router is found out within one round trip.
+ *
+ * A server that refuses the WebSocket itself is not reported this way. The
+ * Foxglove servers refuse a socket that does not ask for their subprotocol (the
+ * Zenoh client's), and a Zenoh router refuses one that does (the Foxglove
+ * client's). A browser or React Native reports such a refusal the same way as an
+ * unreachable server, so `connect()` rejects with a plain `Error`.
  *
  * Either way it is also retrievable through `getLastError()`, so a consumer can
  * branch on `instanceof ProtocolMismatchError` in one place. The two carrier

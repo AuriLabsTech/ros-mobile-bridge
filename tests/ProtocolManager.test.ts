@@ -1,6 +1,9 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { ProtocolManager } from '../src/ProtocolManager';
+import { DEFAULT_PORTS } from '../src/constants';
+import { FoxgloveClient, RosbridgeClient, ZenohClient } from '../src/index';
 import { installMockWebSocket, type MockWebSocketHandle } from './_helpers/mock-websocket';
+import { initAck, openAck } from './zenoh/routerFrames';
 
 describe('ProtocolManager', () => {
   let ws: MockWebSocketHandle;
@@ -134,16 +137,61 @@ describe('ProtocolManager', () => {
     }
   });
 
-  it('throws "planned for v0.2.0" for protocol "zenoh"', async () => {
+  describe('protocol "zenoh"', () => {
+    /** Answer the client's session open the way a router does. */
+    function routerAnswers(): void {
+      const socket = ws.last();
+      socket.simulateOpen();
+      for (const bytes of [initAck(), openAck(60)]) {
+        socket.simulateMessage(
+          bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength),
+        );
+      }
+    }
+
+    it('builds a ZenohClient on port 7448 when no port is given', async () => {
+      const manager = new ProtocolManager();
+      const done = manager.connect({ protocol: 'zenoh', host: 'robot.local' });
+      expect(ws.last().url).toBe('ws://robot.local:7448');
+      routerAnswers();
+      const client = await done;
+      expect(client).toBeInstanceOf(ZenohClient);
+      expect(manager.getClient()).toBe(client);
+      await manager.disconnect();
+    });
+
+    it('passes domainId to the client, which uses it from connect', async () => {
+      const manager = new ProtocolManager();
+      const done = manager.connect({ protocol: 'zenoh', host: 'robot.local', domainId: 4 });
+      routerAnswers();
+      const client = await done;
+      expect(client.getDomainId()).toBe(4);
+      await manager.disconnect();
+    });
+
+    it('rejects a domainId that is not a safe whole number from 0 up', async () => {
+      const manager = new ProtocolManager();
+      await expect(
+        manager.connect({ protocol: 'zenoh', host: 'robot.local', domainId: -1 }),
+      ).rejects.toThrow(/domainId must be a whole number from 0 to Number.MAX_SAFE_INTEGER/);
+      expect(manager.getClient()).toBeNull();
+    });
+  });
+
+  it('DEFAULT_PORTS.zenoh is the WebSocket port 7448, not the router TCP port 7447', () => {
+    expect(DEFAULT_PORTS.zenoh).toBe(7448);
+  });
+
+  it('the bridge clients ignore domainId and report no domain', () => {
     const manager = new ProtocolManager();
-    await expect(
-      manager.connect({
-        protocol: 'zenoh',
-        host: 'robot.local',
-        port: 7447,
-        secure: false,
-      }),
-    ).rejects.toThrow(/Zenoh support is planned for v0\.2\.0/);
+    for (const protocol of ['foxglove-ws', 'rosbridge'] as const) {
+      void manager.connect({ protocol, host: 'robot.local', domainId: -1 }).catch(() => {
+        /* the handshake never completes in this test */
+      });
+      expect(ws.last().url).toBe(`ws://robot.local:${DEFAULT_PORTS[protocol]}`);
+    }
+    expect(new FoxgloveClient().getDomainId()).toBeUndefined();
+    expect(new RosbridgeClient().getDomainId()).toBeUndefined();
   });
 
   it('throws on a host that produces an invalid URL after sanitization', async () => {

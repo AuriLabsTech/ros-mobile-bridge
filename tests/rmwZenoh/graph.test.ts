@@ -141,6 +141,24 @@ describe('RosGraph: the domain (ADR 0030 decision 13)', () => {
     g.reset({ keepDomain: false });
     expect(g.domainId()).toBe(17);
   });
+
+  it('pin() sets the domain for the next connection; pin(undefined) detects again', () => {
+    const { g, warnings } = graph();
+    g.pin(4);
+    expect(g.domainId()).toBe(4);
+    for (const t of [...talker(3), ...talker(4, '/b', 'bb')]) g.declare(t);
+    g.snapshotDone();
+    expect(g.domainId()).toBe(4);
+    expect(warnings).toEqual([
+      'Nodes on ROS domain 3 are behind this router; this connection stays on domain 4.',
+    ]);
+    g.reset({ keepDomain: false });
+    g.pin(undefined);
+    expect(g.domainId()).toBeUndefined();
+    for (const t of talker(3)) g.declare(t);
+    g.snapshotDone();
+    expect(g.domainId()).toBe(3);
+  });
 });
 
 describe('RosGraph: the lists', () => {

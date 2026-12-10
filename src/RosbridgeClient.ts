@@ -79,6 +79,7 @@ import {
   validateCallServiceTimeoutMs,
 } from './errors';
 import { abandonSocket } from './abandonSocket';
+import { isZenohCloseFrame } from './zenoh/transport';
 import { GoalSettlement } from './actionGoal';
 import { KeyedListenerSets, ListenerSet } from './listeners';
 import { DiscoveryStateHolder, type DiscoveryList } from './discoveryState';
@@ -595,6 +596,11 @@ export class RosbridgeClient implements IProtocolClient {
 
   getRobotTimeStatus(): RobotTimeStatus {
     return this.robotClock.status();
+  }
+
+  /** Always `undefined`: the bridge does not report its domain. */
+  getDomainId(): number | undefined {
+    return undefined;
   }
 
   getLinkBacklogMs(): number | null {
@@ -1753,6 +1759,9 @@ export class RosbridgeClient implements IProtocolClient {
 
       try {
         this.ws = new WebSocket(this.url);
+        // Binary frames as ArrayBuffer, as handleMessage reads them; the
+        // default 'blob' would hand a Zenoh router's close frame over unread.
+        this.ws.binaryType = 'arraybuffer';
 
         this.connectionTimeoutTimer = setTimeout(() => {
           this.log(`Connection timeout after ${CONNECTION_TIMEOUT_MS}ms`);
@@ -1868,6 +1877,14 @@ export class RosbridgeClient implements IProtocolClient {
 
     if (this.fragments.pending > 0) this.fragments.sweep(Date.now());
 
+    // A Zenoh router answers our first JSON frame with a binary transport
+    // CLOSE, then closes the socket: without this the client would reconnect
+    // into it every second. Checked before decoding: it is not JSON.
+    if (typeof raw !== 'string' && isZenohCloseFrame(new Uint8Array(raw))) {
+      this.raiseProtocolMismatch('zenoh');
+      return;
+    }
+
     try {
       const data = typeof raw === 'string' ? raw : TEXT_DECODER.decode(raw);
       this.dispatchFrame(data, typeof raw === 'string' ? data.length : raw.byteLength);
@@ -1944,18 +1961,18 @@ export class RosbridgeClient implements IProtocolClient {
   private handleUnknownOp(op: string, msg: Record<string, unknown>): void {
     const looksFoxglove =
       op === 'serverInfo' || (op === 'advertise' && Array.isArray(msg.channels));
-    if (looksFoxglove) this.raiseProtocolMismatch();
+    if (looksFoxglove) this.raiseProtocolMismatch('foxglove-ws');
   }
 
   /**
-   * Surface a detected protocol mismatch (a Foxglove server on the rosbridge
-   * client). This is a post-connect transition — `connect()` already resolved
+   * Surface a detected protocol mismatch (a Foxglove server or a Zenoh router
+   * on the rosbridge client). This is a post-connect transition: `connect()` already resolved
    * at socket-open — so the error reaches the consumer via `getLastError()` on
    * the `status === 'error'` edge rather than a connect rejection. Tear the
    * connection down and suppress auto-reconnect, which would only re-trigger
    * the same mismatch.
    */
-  private raiseProtocolMismatch(): void {
+  private raiseProtocolMismatch(detected: 'foxglove-ws' | 'zenoh'): void {
     if (this.status === 'error') return; // already raised; ignore further frames
     this.intentionalDisconnect = true;
 
@@ -1970,8 +1987,8 @@ export class RosbridgeClient implements IProtocolClient {
     //      synchronous throw in the teardown below (which handleMessage's
     //      try/catch would swallow) can never bypass the one event the consumer
     //      needs. The emit is idempotent (guards on status === 'error').
-    this.emitProtocolMismatchError();
-    void Promise.resolve().then(() => this.emitProtocolMismatchError());
+    this.emitProtocolMismatchError(detected);
+    void Promise.resolve().then(() => this.emitProtocolMismatchError(detected));
 
     try {
       this.cleanup();
@@ -1987,18 +2004,19 @@ export class RosbridgeClient implements IProtocolClient {
    * emission. Sets `lastError` before `setStatus` so `getLastError()` is
    * readable from inside the `onStatusChange('error')` callback.
    */
-  private emitProtocolMismatchError(): void {
+  private emitProtocolMismatchError(detected: 'foxglove-ws' | 'zenoh'): void {
     if (this.status === 'error') return;
     let err: Error;
     try {
-      err = new ProtocolMismatchError('rosbridge', 'foxglove-ws');
+      err = new ProtocolMismatchError('rosbridge', detected);
     } catch {
       // Fall back to a plain Error so the terminal status is emitted even if
       // constructing the typed error ever fails in a bundled runtime. The
       // message matches the typed error's default.
+      const label = detected === 'zenoh' ? 'Zenoh' : 'Foxglove WebSocket';
       err = new Error(
-        'This looks like a Foxglove WebSocket server, but the client is configured for ' +
-          'rosbridge. Switch the protocol to Foxglove WebSocket.',
+        `This looks like a ${label} server, but the client is configured for ` +
+          `rosbridge. Switch the protocol to ${label}.`,
       );
     }
     this.lastError = err;

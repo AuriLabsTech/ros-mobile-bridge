@@ -1,7 +1,9 @@
 import { createHash } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, inject, it } from 'vitest';
+import { FoxgloveClient } from '../../src/FoxgloveClient';
+import { RosbridgeClient } from '../../src/RosbridgeClient';
 import { ZenohClient } from '../../src/ZenohClient';
-import { RobotTimeUnknownError } from '../../src/errors';
+import { ProtocolMismatchError, RobotTimeUnknownError } from '../../src/errors';
 import { ROBOT_NOW } from '../../src/robotTime';
 import { parseLivelinessToken } from '../../src/rmwZenoh/keyExpr';
 import { SchemaSources } from '../../src/schemaSources';
@@ -49,6 +51,73 @@ describe.runIf(RMW === 'rmw_zenoh_cpp')('Zenoh router over WebSocket', () => {
     >[2];
     const result = await zenohInitAckAttempt(url!, ZENOH_PROTOCOL_VERSION, globalSocket);
     expect(result).toEqual({ ok: true, detail: 'ready' });
+  });
+});
+
+/**
+ * Each client pointed at the wrong server, both ways between Zenoh and the
+ * two bridges. Measured 2026-12-10 on Jazzy: the Foxglove servers refuse a
+ * socket without their subprotocol, the router refuses one with it, and
+ * rosbridge closes on our InitSyn with no frame. None of those reaches a
+ * browser or React Native as more than a failed socket, so they stay plain
+ * errors. The router does answer rosbridge's first JSON with a Zenoh CLOSE
+ * frame: that one is a ProtocolMismatchError naming Zenoh.
+ */
+describe.runIf(RMW === 'rmw_zenoh_cpp')('wrong protocol between Zenoh and the bridges', () => {
+  // Every refusal above is immediate; 5 s is half the 10 s connect timeout,
+  // so a pass shows the attempt was refused, not timed out.
+  const FAST_MS = 5_000;
+  const quiet = { logger: { log() {}, warn() {}, error() {} } };
+
+  async function rejection(connect: () => Promise<void>): Promise<{ err: unknown; ms: number }> {
+    const t0 = Date.now();
+    try {
+      await connect();
+    } catch (err) {
+      return { err, ms: Date.now() - t0 };
+    }
+    throw new Error('connect resolved against the wrong server');
+  }
+
+  it('the rosbridge client at the router reports a Zenoh server and stops', async () => {
+    const client = new RosbridgeClient(quiet);
+    const statuses: string[] = [];
+    client.onStatusChange((s) => statuses.push(s));
+    try {
+      await client.connect(inject('zenohUrl')!);
+      await waitFor(() => statuses.includes('error'), FAST_MS, "status 'error'");
+      const err = client.getLastError();
+      expect(err).toBeInstanceOf(ProtocolMismatchError);
+      expect((err as ProtocolMismatchError).detectedProtocol).toBe('zenoh');
+      // No reconnect: before the fix it opened a new socket every second.
+      const after = statuses.length;
+      await new Promise((r) => setTimeout(r, 2_500));
+      expect(statuses.slice(after)).toEqual([]);
+    } finally {
+      client.disconnect();
+    }
+  });
+
+  it('the Foxglove client at the router is refused at once, a plain error', async () => {
+    const client = new FoxgloveClient(quiet);
+    const { err, ms } = await rejection(() => client.connect(inject('zenohUrl')!));
+    client.disconnect();
+    expect(err).toBeInstanceOf(Error);
+    expect(err).not.toBeInstanceOf(ProtocolMismatchError);
+    expect(ms).toBeLessThan(FAST_MS);
+  });
+
+  it.each([
+    ['Foxglove bridge', 'foxgloveUrl'],
+    ['Foxglove SDK server', 'foxgloveSdkUrl'],
+    ['rosbridge', 'rosbridgeUrl'],
+  ] as const)('the Zenoh client at the %s is refused at once, a plain error', async (_, key) => {
+    const client = new ZenohClient(quiet);
+    const { err, ms } = await rejection(() => client.connect(inject(key)));
+    client.disconnect();
+    expect(err).toBeInstanceOf(Error);
+    expect(err).not.toBeInstanceOf(ProtocolMismatchError);
+    expect(ms).toBeLessThan(FAST_MS);
   });
 });
 

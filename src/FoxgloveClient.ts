@@ -903,6 +903,11 @@ export class FoxgloveClient implements IProtocolClient {
     return this.robotClock.status();
   }
 
+  /** Always `undefined`: the bridge does not report its domain. */
+  getDomainId(): number | undefined {
+    return undefined;
+  }
+
   // Set when the handshake completes (`serverInfo`, then the first
   // advertise), reset with the connection (ADR 0034). The bridge
   // pushes both lists on this socket, so nothing here asks or confirms.
