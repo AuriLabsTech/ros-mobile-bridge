@@ -1,11 +1,12 @@
 # ros-mobile-bridge
 
-Protocol adapters for connecting JavaScript and TypeScript runtimes to ROS 2 robots. One `IProtocolClient` interface, two transports today (Foxglove WebSocket v1 and rosbridge v2), Zenoh on the [public roadmap](./ROADMAP.md). Runs in React Native, browsers, Node.js, and Electron from the same build.
+Protocol adapters for connecting JavaScript and TypeScript runtimes to ROS 2 robots. One `IProtocolClient` interface, three transports (Foxglove WebSocket v1, rosbridge v2, and Zenoh to an `rmw_zenoh` robot's router). Runs in React Native, browsers, Node.js, and Electron from the same build.
 
 - Apache 2.0 licensed.
 - Zero React Native imports, zero Expo, zero Node-only globals. The package code uses only `WebSocket`, `TextEncoder`/`TextDecoder`, standard typed arrays, and standard timers.
 - Foxglove WebSocket v1 with CDR binary decoding (ros2idl, ros2msg), protobuf decoding from the descriptor the server advertises (the Foxglove SDK's `foxglove.*` types and any other), and JSON.
 - rosbridge v2 implemented directly over `WebSocket`, no `roslib` dependency.
+- Zenoh's own session protocol implemented directly over `WebSocket`, talking to the `rmw_zenohd` router of a robot that runs `rmw_zenoh`. No bridge program on the robot, no WebAssembly, no native module.
 - Adaptive throttle driven by JS-thread lag, per-subscription circuit breaker, control-priority publish outbox. Each one is observable through the public API, never hidden.
 - 100% typed public surface. `IProtocolClient` is the contract; everything else is implementation detail.
 
@@ -48,7 +49,7 @@ client.publish('/cmd_vel', 'geometry_msgs/msg/Twist', {
 await manager.disconnect();
 ```
 
-`port` defaults to the protocol's standard (`8765` for `foxglove-ws`, `9090` for `rosbridge`); `secure` defaults to `false`. Override either when you need to:
+`port` defaults to the protocol's standard (`8765` for `foxglove-ws`, `9090` for `rosbridge`, `7448` for `zenoh`, the port the [router setting](#zenoh-router-setup) below gives); `secure` defaults to `false`. Override either when you need to:
 
 ```typescript
 const client = await manager.connect({
@@ -174,13 +175,13 @@ console.log(getLagHistoryCsv()); // full history dump for bug reports
 
 ## Why implement the protocols directly?
 
-`ros-mobile-bridge` speaks the Foxglove WebSocket v1 and rosbridge v2 protocols directly over the runtime's global `WebSocket`. It does not wrap `roslib` or the `@foxglove/ws-protocol` SDK.
+`ros-mobile-bridge` speaks the Foxglove WebSocket v1, rosbridge v2 and Zenoh protocols directly over the runtime's global `WebSocket`. It does not wrap `roslib`, the `@foxglove/ws-protocol` SDK or `zenoh-ts`. (`zenoh-ts` also needs WebAssembly, which Hermes lacks, and a separate bridge process on the robot.)
 
 The reason is the reliability layer. The adaptive throttle drops messages before they are parsed, the control-priority outbox flushes safety-critical publishes at the top of every incoming message handler, and the per-subscription circuit breaker responds to JS-thread saturation as it happens. All three need direct ownership of the WebSocket message loop. A client library that parses and dispatches messages for you sits in exactly the spot these features need to own. (`roslib` also pulls in Node-only dependencies that break under React Native.)
 
 This is a narrow kind of "from scratch." The genuinely hard parts, CDR deserialization and ROS 2 schema parsing, still come from Foxglove's MIT libraries (`@foxglove/rosmsg2-serialization`, `@foxglove/ros2idl-parser`, `@foxglove/rosmsg`), and protobuf decoding from Buf's `@bufbuild/protobuf` (Apache-2.0 and BSD-3-Clause), which decodes without generating code at runtime. That one is bundled into the build rather than installed, so it adds no package to your project and no bundler requirement; its notices are in [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md). The hand-written code is only the transport, framing, and dispatch layer the reliability features depend on, which also keeps the runtime dependency surface to three permissively licensed parsing packages.
 
-Implementing the protocols directly means each transport supports a deliberate subset. Today that is publish/subscribe, service calls, actions, ROS parameter access, and graph introspection (topic endpoints and schema definitions) on both. What comes next is on the [roadmap](./ROADMAP.md).
+Implementing the protocols directly means each transport supports a deliberate subset. Today that is publish/subscribe, service calls, actions, ROS parameter access, and graph introspection (topic endpoints and schema definitions) on all three. What comes next is on the [roadmap](./ROADMAP.md).
 
 ## Supported runtimes
 
@@ -194,7 +195,7 @@ Implementing the protocols directly means each transport supports a deliberate s
 
 ## Bridge setup
 
-The library talks to a bridge running on the robot. Start the bridge with these settings to get every feature:
+On Foxglove WebSocket and rosbridge, the library talks to a bridge running on the robot; for Zenoh, see [Zenoh router setup](#zenoh-router-setup). Start the bridge with these settings to get every feature:
 
 ```bash
 # Foxglove WebSocket
@@ -216,6 +217,57 @@ What each setting changes:
 Leave the other settings at their defaults. In particular, keep `foxglove_bridge`'s default `capabilities`.
 
 The library's integration tests run rosbridge with the command above, and `foxglove_bridge` twice: once with `include_hidden` set to `true` and once with default settings, to check how the library behaves without it. They run on every ROS 2 distribution in [`tests/integration/docker/bridge-versions.lock`](./tests/integration/docker/bridge-versions.lock).
+
+### Zenoh router setup
+
+A robot running `rmw_zenoh` needs no bridge program: the client talks to the `rmw_zenohd` router the robot already runs. The router needs one setting, a WebSocket listen endpoint beside its TCP one. Set it on the router's command only:
+
+```bash
+ZENOH_CONFIG_OVERRIDE='listen/endpoints=["tcp/[::]:7447","ws/0.0.0.0:7448"]' \
+  ros2 run rmw_zenoh_cpp rmw_zenohd
+```
+
+Do not export `ZENOH_CONFIG_OVERRIDE` in the robot's shell environment: every `rmw_zenoh` node reads it too, and each would try to listen on 7448 as well. To keep the setting in a file instead, copy the router config `rmw_zenoh_cpp` ships (`DEFAULT_RMW_ZENOH_ROUTER_CONFIG.json5`), add `"ws/0.0.0.0:7448"` to its `listen.endpoints`, and point `ZENOH_ROUTER_CONFIG_URI` at the copy.
+
+The WebSocket link is compiled into `rmw_zenohd` from `rmw_zenoh_cpp` 0.1.5 on Humble, 0.2.6 on Jazzy, 0.6.3 on Kilted and 0.9.0 on Rolling. An older package's router has no WebSocket link: upgrade `rmw_zenoh_cpp` first. The integration tests run the router with the command above against the released `rmw_zenohd` of Humble, Jazzy, Kilted, Lyrical and Rolling.
+
+If the robot's nodes use a ROS domain other than the one the client finds, or several domains share one router, pass `domainId` to `connect()`; see [When to choose Zenoh](#when-to-choose-zenoh).
+
+## When to choose Zenoh
+
+Choose Zenoh when the robot already runs `rmw_zenoh` and you would rather not run a bridge program on it. The robot keeps its middleware; it needs the one router setting above, nothing else. Foxglove WebSocket and rosbridge remain the choice for a robot on DDS (Fast DDS, Cyclone DDS), since they run as a node on the robot's graph.
+
+What differs from the other two transports:
+
+- **The client finds the ROS domain itself.** Under `rmw_zenoh` the domain is part of every key, so a client on the wrong one sees nothing. With no `domainId`, the client uses the domain the robot's nodes are on once they are all on one; while nodes on several domains share the router, it warns once and waits for you to pass `domainId`. `getDomainId()` tells you which one is in use. Foxglove WebSocket and rosbridge ignore `domainId`: the bridge's own domain applies.
+- **Message definitions.** The robot sends no definition with its messages. The client uses, in order, the texts you pass in `schemaTexts`, the standard ROS 2 types the library bundles, and on Jazzy and later the definition the robot's own node gives when asked. A custom type on Humble needs `schemaTexts`.
+- **The first view of the graph.** Right after `connect()`, until the client has read the robot's graph, calls and goals wait for it and publishes are held, then sent. On a small robot this takes well under a second. The fixed waits involved are listed in the [changelog](./CHANGELOG.md) and in the TSDoc of each method.
+
+### Encrypted connections: put a TLS proxy in front of the router
+
+Zenoh's WebSocket link has no TLS ([eclipse-zenoh/zenoh#2676](https://github.com/eclipse-zenoh/zenoh/issues/2676)). Plain `ws://` on a local network works as on the other transports. Two cases need encryption, and so a TLS-terminating proxy in front of the router's WebSocket port: a web app served over HTTPS (browsers block `ws://` from an `https://` page), and any connection over the internet. The client then connects with `secure: true` to the proxy's port. This nginx server block was tested against Jazzy's `rmw_zenohd`:
+
+```nginx
+map $http_upgrade $connection_upgrade { default upgrade; '' close; }
+server {
+  listen 8443 ssl;
+  ssl_certificate     /path/to/cert.pem;
+  ssl_certificate_key /path/to/key.pem;
+  location / {
+    proxy_pass http://127.0.0.1:7448;
+    proxy_http_version 1.1;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection $connection_upgrade;
+    proxy_read_timeout 3600s;
+  }
+}
+```
+
+The device must trust the proxy's certificate: a phone or browser uses its own trust store, so use a certificate from a public authority or install your CA on the device.
+
+### WebSocket pings end a Zenoh session
+
+The router closes a Zenoh session as soon as it receives a WebSocket Ping frame. Chrome, Electron, Node and React Native send none unless told to; Safari's WebSocket is closed source and has not been checked. On Android, React Native builds each WebSocket from the app's shared OkHttp client, so an app or library that sets `pingInterval` on that client, or calls `WebSocket.ping()`, drops every Zenoh session. When the router closes with code 1005 while the client's keepalives were on time, `getLastError()` names pings as the likely cause.
 
 ## API stability
 
