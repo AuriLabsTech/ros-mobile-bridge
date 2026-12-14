@@ -1177,7 +1177,10 @@ export interface ProtocolClientOptions {
    * ends; timing it would report the goal's duration under the name latency,
    * so it is excluded. If you issue such a long-polling call yourself through
    * {@link IProtocolClient.callService}, its duration is reported like any
-   * other call you make.
+   * other call you make. On rosbridge, a call the bridge itself gives up on
+   * ("Timeout exceeded while waiting for service response", sent after its
+   * `default_call_service_timeout`) yields no sample either: it times the
+   * bridge's wait for the service, not the connection.
    *
    * On rosbridge an idle connection is additionally measured by a background
    * probe (see {@link ProtocolClientOptions.latencyProbeMs}). On Foxglove

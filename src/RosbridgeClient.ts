@@ -2374,15 +2374,20 @@ export class RosbridgeClient implements IProtocolClient {
 
     // A matched response frame is a completed round trip whether the service
     // succeeded or failed, so both report (ADR 0015 decision 1). A timeout
-    // does not: nothing came back, so there is no round trip to time.
-    if (pending.startedAt !== null) this.reportLatency(pending.startedAt);
-
+    // does not: nothing came back, so there is no round trip to time. Nor
+    // does rosbridge's own "Timeout exceeded": it arrives when the bridge
+    // gives up waiting on the service, so it times that wait, not the link
+    // (ADR 0016).
     const success = msg.result === true || msg.result === 'true';
+    const errorMsg = typeof msg.values === 'string' ? msg.values : 'Service call failed';
+    if (pending.startedAt !== null && (success || !isRosbridgeTimeout(errorMsg))) {
+      this.reportLatency(pending.startedAt);
+    }
+
     if (success) {
       const values = (msg.values ?? {}) as Record<string, unknown>;
       pending.resolve(values);
     } else {
-      const errorMsg = typeof msg.values === 'string' ? msg.values : 'Service call failed';
       if (isRosapiRefusal(pending.service, errorMsg)) this.noteRosapiRefusal();
       pending.reject(new Error(errorMsg));
     }
@@ -2582,8 +2587,8 @@ export class RosbridgeClient implements IProtocolClient {
     const id = `latency_probe:${++this.serviceCallCounter}`;
     // No timeout here: the probe's own 5 s wait owns it, and drops this entry
     // through the function returned below. No `reportLatency` either:
-    // `handleServiceResponse` reports every matched response frame, the
-    // probe's among them.
+    // `handleServiceResponse` reports the probe's response frame as it does
+    // any call's, and skips rosbridge's own "Timeout exceeded" for both.
     this.issueServiceCall({ id, service: ROSAPI_GET_TIME, args: {} }, null, Date.now(), {
       resolve: () => attempt.answered(),
       // Only "does not exist" says every retry will be refused too. rosbridge's

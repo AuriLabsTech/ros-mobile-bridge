@@ -576,6 +576,32 @@ describe('RosbridgeClient against a stock ujson rosbridge_server', () => {
       );
     }
   }, 300_000);
+
+  it('a call rosbridge gives up on ("Timeout exceeded") reports no latency sample', async () => {
+    // /fixture/stall answers after 10 s. With timeoutMs 2000 the client asks
+    // rosbridge to wait 2 s, so the bridge answers "Timeout exceeded" after
+    // 2 s: that times the bridge's wait, not the link, and must not reach
+    // onLatency (ADR 0016).
+    const samples: number[] = [];
+    const client = new RosbridgeClient({
+      onLatency: (ms) => samples.push(ms),
+      latencyProbeMs: 0,
+      discoveryRefreshMs: 0,
+    });
+    clients.push(client);
+    await client.connect(inject('rosbridgeUrl'));
+
+    // A prompt answer is a real round trip: the sample count works.
+    await client.callService('/fixture/empty', {});
+    await waitFor(() => samples.length > 0, 5_000, 'a sample from /fixture/empty');
+    const before = samples.length;
+
+    await expect(client.callService('/fixture/stall', {}, { timeoutMs: 2_000 })).rejects.toThrow(
+      /Timeout exceeded/,
+    );
+
+    expect(samples.length).toBe(before);
+  }, 30_000);
 });
 
 /**
