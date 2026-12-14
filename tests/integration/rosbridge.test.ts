@@ -590,6 +590,17 @@ describe('RosbridgeClient against a stock ujson rosbridge_server', () => {
     });
     clients.push(client);
     await client.connect(inject('rosbridgeUrl'));
+    // connect() resolves before the services and topics reads it starts are
+    // answered, and each answer is a sample: counted after `before`, one
+    // failed this test on CI. Both lists in means both reads were answered.
+    await waitFor(
+      () => {
+        const s = client.getDiscoveryState();
+        return s.topics.state === 'available' && s.services.state === 'available';
+      },
+      10_000,
+      'both discovery reads answered',
+    );
 
     // A prompt answer is a real round trip: the sample count works.
     await client.callService('/fixture/empty', {});
