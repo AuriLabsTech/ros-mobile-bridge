@@ -1927,7 +1927,17 @@ export class ZenohClient implements IProtocolClient {
       this.controlOutbox.enqueue({ pub, data });
       return;
     }
-    this.sendPublish(pub, data, 'throw');
+    // After a control publish still pending on this publisher (see
+    // ControlOutbox.sendDirect).
+    this.controlOutbox.sendDirect(
+      pub,
+      () => this.sendPublish(pub, data, 'throw'),
+      (err) =>
+        this.logger.error(
+          `[ZenohClient] A pending publish on "${topic}" could not be sent: ` +
+            (err instanceof Error ? err.message : String(err)),
+        ),
+    );
   }
 
   ensureAdvertised(topic: string, schemaName: string): void {

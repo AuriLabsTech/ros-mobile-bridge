@@ -1599,7 +1599,17 @@ export class FoxgloveClient implements IProtocolClient {
       return;
     }
 
-    this.sendBinaryMessage(clientChannelId, data);
+    // After a control publish still pending on this channel (see
+    // ControlOutbox.sendDirect).
+    this.controlOutbox.sendDirect(
+      clientChannelId,
+      () => this.sendBinaryMessage(clientChannelId, data),
+      (err) =>
+        this.logger.error(
+          `[FoxgloveClient] A pending publish on "${topic}" could not be sent: ` +
+            (err instanceof Error ? err.message : String(err)),
+        ),
+    );
   }
 
   /**

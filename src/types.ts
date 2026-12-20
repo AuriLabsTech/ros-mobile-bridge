@@ -412,7 +412,13 @@ export interface PublishOptions {
    *   Insertion order across **distinct topics** is preserved.
    * - `'data'` (default): sent directly via synchronous `ws.send`. Most
    *   publishes don't share a tick with parse work and don't benefit from
-   *   the outbox indirection.
+   *   the outbox indirection. Every data publish is sent; none coalesce, so
+   *   one-off events (a button press, a goal) belong here.
+   *
+   * Publishes on one topic reach the wire in call order whatever their
+   * priority: a data publish made while a control publish on the same topic
+   * still waits in the outbox sends that control publish first. Control
+   * publishes on other topics keep their tick.
    *
    * The library targets ROS 2 explicitly; the names reflect the semantics
    * (Twist on `/cmd_vel`, E-Stop publishes) rather than a generic

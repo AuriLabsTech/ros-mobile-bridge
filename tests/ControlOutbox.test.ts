@@ -17,6 +17,11 @@ function outbox(open = true) {
   return { box, sent, state };
 }
 
+/** `onPendingError` for a test whose pending send must not throw. */
+function fail(err: unknown): never {
+  throw new Error(`unexpected pending-send error: ${String(err)}`);
+}
+
 describe('ControlOutbox', () => {
   afterEach(() => {
     vi.useRealTimers();
@@ -145,6 +150,56 @@ describe('ControlOutbox', () => {
       box.sendNow('/a');
       expect(sent).toEqual([]);
       expect(box.size).toBe(0);
+    });
+  });
+
+  describe('sendDirect (a data-priority publish keeps call order on its destination)', () => {
+    it("sends the destination's pending entry first, then the direct send", () => {
+      vi.useFakeTimers();
+      const { box, sent } = outbox();
+      box.enqueue({ topic: '/a', seq: 1 });
+      box.sendDirect('/a', () => sent.push({ topic: '/a', seq: 2 }), fail);
+      expect(sent).toEqual([
+        { topic: '/a', seq: 1 },
+        { topic: '/a', seq: 2 },
+      ]);
+      expect(box.size).toBe(0);
+    });
+
+    it('a pending entry whose send throws is reported, and the direct send still runs', () => {
+      vi.useFakeTimers();
+      const sent: Entry[] = [];
+      const box = new ControlOutbox<Entry>({
+        keyOf: (e) => e.topic,
+        isOpen: () => true,
+        send: () => {
+          throw new Error('pending send failed');
+        },
+      });
+      const reported: unknown[] = [];
+      box.enqueue({ topic: '/a', seq: 1 });
+      box.sendDirect(
+        '/a',
+        () => sent.push({ topic: '/a', seq: 2 }),
+        (err) => reported.push(err),
+      );
+      expect(sent).toEqual([{ topic: '/a', seq: 2 }]);
+      expect(reported).toEqual([new Error('pending send failed')]);
+      expect(box.size).toBe(0);
+    });
+
+    it('leaves other destinations for their tick', () => {
+      vi.useFakeTimers();
+      const { box, sent } = outbox();
+      box.enqueue({ topic: '/b', seq: 1 });
+      box.sendDirect('/a', () => sent.push({ topic: '/a', seq: 2 }), fail);
+      expect(sent).toEqual([{ topic: '/a', seq: 2 }]);
+      expect(box.size).toBe(1);
+      vi.runOnlyPendingTimers();
+      expect(sent).toEqual([
+        { topic: '/a', seq: 2 },
+        { topic: '/b', seq: 1 },
+      ]);
     });
   });
 });

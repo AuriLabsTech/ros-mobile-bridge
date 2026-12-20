@@ -50,9 +50,10 @@ export class ControlOutbox<E> {
    * one WS send. The latest publish IS the latest intent, including a stop
    * command. Insertion order across distinct destinations is preserved
    * (replace happens in place); only same-destination duplicates collapse.
-   * The one exception is a destination being torn down: {@link
-   * ControlOutbox.sendNow} sends its entry at once, ahead of entries queued
-   * before it for other destinations.
+   * The exceptions are a destination being torn down ({@link
+   * ControlOutbox.sendNow}) and a data-priority publish to it ({@link
+   * ControlOutbox.sendDirect}): its entry is sent at once, ahead of entries
+   * queued before it for other destinations.
    */
   enqueue(entry: E): void {
     const key = this.options.keyOf(entry);
@@ -117,6 +118,30 @@ export class ControlOutbox<E> {
     const [entry] = this.entries.splice(index, 1);
     if (entry === undefined || !this.options.isOpen()) return;
     this.options.send(entry);
+  }
+
+  /**
+   * Run `send`, a data-priority publish to destination `key`, at once, after
+   * the entry still pending for that destination.
+   *
+   * One destination's publishes reach the wire in call order whatever their
+   * priority. A data publish skips the tick, so without this a control
+   * publish made just before it on the same destination went out after it,
+   * and the robot ended on the older value. Only that destination's entry is
+   * sent early, as in {@link ControlOutbox.sendNow}; other destinations keep
+   * their tick, since ROS keeps no order between topics.
+   *
+   * A pending entry whose send throws is handed to `onPendingError` and
+   * `send` still runs: that failure belongs to the earlier publish, and
+   * must not cost the robot this one (often the final value or a stop).
+   */
+  sendDirect(key: unknown, send: () => void, onPendingError: (err: unknown) => void): void {
+    try {
+      this.sendNow(key);
+    } catch (err) {
+      onPendingError(err);
+    }
+    send();
   }
 
   private scheduleFlush(): void {

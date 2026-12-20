@@ -1295,7 +1295,17 @@ export class RosbridgeClient implements IProtocolClient {
       return;
     }
 
-    this.send(payload);
+    // After a control publish still pending on this topic (see
+    // ControlOutbox.sendDirect).
+    this.controlOutbox.sendDirect(
+      topic,
+      () => this.send(payload),
+      (err) =>
+        this.logger.error(
+          `[RosbridgeClient] A pending publish on "${topic}" could not be sent: ` +
+            (err instanceof Error ? err.message : String(err)),
+        ),
+    );
   }
 
   ensureAdvertised(topic: string, schemaName: string): void {
