@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.1.22] - 2026-12-22
+
 ### Fixed
 
 - **Publishing a topic in a new message type now works without a reconnect.** `publish()` and `ensureAdvertised()` with a type different from the one a topic was first advertised under now advertise the topic again under the new type, for example a joystick switching from `geometry_msgs/msg/Twist` to `geometry_msgs/msg/TwistStamped`. Before, the first type was kept for the whole connection: on Foxglove WebSocket the bridge dropped every message of the new type with no error, and on rosbridge the switch worked only where the server's own type rules allowed it. Neither bridge tells the client when it refuses the new type, so each switch now works around its bridge. On Foxglove WebSocket the advertise of the new type waits 100 ms after the old type's teardown, also after your own `unadvertise()`, because foxglove_bridge destroys the old publisher late and refuses the new type until it has; the first message in the new type then waits the usual 150 ms, 250 ms in all. A topic that a subscription on the same bridge also listens to still keeps its old type. On rosbridge every publish frame now names its type: the server keeps a torn-down publisher for 10 s and refuses another type meanwhile, and a publish without a type was then sent on the old publisher for good. Messages in the new type are now dropped on the server for up to 10 s after the switch, then arrive. Migration: if your app called `unadvertise()` before changing a topic's type, that still works and can go.
