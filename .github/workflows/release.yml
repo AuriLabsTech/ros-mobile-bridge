@@ -63,7 +63,11 @@ jobs:
 
       - name: Verify CHANGELOG has a section for this version
         run: |
-          if ! grep -qE "^## \[?${GITHUB_REF_NAME#v}\]?" CHANGELOG.md; then
+          # Literal match with the closing bracket: 0.1.2 must not match [0.1.22].
+          if ! awk -v heading="## [${GITHUB_REF_NAME#v}]" '
+            index($0, heading) == 1 { found = 1 }
+            END { exit !found }
+          ' CHANGELOG.md; then
             echo "CHANGELOG.md is missing a section for ${GITHUB_REF_NAME#v}"
             exit 1
           fi
@@ -92,10 +96,9 @@ jobs:
       - name: Extract changelog section for this release
         id: changelog
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
-          # Pull lines from "## [VERSION]" (or "## VERSION") up to the next "## "
-          awk -v ver="$VERSION" '
-            $0 ~ "^## \\[?" ver "\\]?" { capture = 1; next }
+          # Lines after "## [VERSION]", matched literally, up to the next "## "
+          awk -v heading="## [${GITHUB_REF_NAME#v}]" '
+            index($0, heading) == 1 { capture = 1; next }
             capture && /^## / { exit }
             capture { print }
           ' CHANGELOG.md > /tmp/changelog-section.md
