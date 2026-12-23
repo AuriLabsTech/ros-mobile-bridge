@@ -102,6 +102,19 @@ export class ControlOutbox<E> {
   }
 
   /**
+   * Drop every entry unsent: the connection they were queued for has ended.
+   *
+   * {@link ControlOutbox.flush} drops them too when it finds the socket shut,
+   * but a flush timer that runs late (a browser throttles timers in a
+   * background tab) can find the next connection open instead, and the first
+   * message on that connection flushes as well. Either would send a command
+   * from before the drop.
+   */
+  clear(): void {
+    this.entries.length = 0;
+  }
+
+  /**
    * Send the pending entry for one destination now, ahead of its tick.
    *
    * For the moment before a destination is torn down (an unadvertise, a

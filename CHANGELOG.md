@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+
+- **On Foxglove WebSocket and rosbridge, a socket error is logged as one line of text.** `ProtocolClientOptions.logger.error` used to get the whole error event as a second argument, which on Node with the `ws` package printed about 60 lines per failed attempt, reconnect attempts included. It now gets one string with the error's cause. The separate "Reconnect failed:" line of a failed reconnect still carries its `Error`. Migration: if your logger read the event from the second argument, read the text, or `getLastError()`.
+
+### Fixed
+
+- **On Node, a refused connection to `localhost` now says so.** Node tries `localhost` on both `::1` and `127.0.0.1`, and when both refuse, the `ws` package reports an error with an empty message. The rejection of `connect()` and `getLastError()` then named no cause. They now list the cause for each address, for example `connect ECONNREFUSED ::1:8765; connect ECONNREFUSED 127.0.0.1:8765`. Nothing to migrate.
+- **A `priority: 'control'` publish waiting when the connection drops is no longer sent on the next connection.** Such a publish waits for the next timer tick. Where timers run late, as in a browser's background tab, the client could reconnect before that tick, and the first message on the new connection then sent the old command: on rosbridge a robot could act on a joystick value from before the drop. The waiting publish is now dropped with the connection it was made on. `disconnect()` still sends what is waiting before it closes. Nothing to migrate.
+- **On Foxglove WebSocket, `getSubscriptionStats()` answers for a topic the robot has not advertised yet.** It returned `null` for a `'pending'` subscription, although `null` means that no subscription exists; it now returns the initial cap, as on rosbridge. Nothing to migrate, unless your code read `null` as "pending": use `getSubscriptionState()`.
+
 ## [0.1.22] - 2026-12-22
 
 ### Fixed

@@ -407,6 +407,57 @@ describe('FoxgloveClient', () => {
     expect(stats?.bucketLabel).toBe('none');
   });
 
+  it('reports the initial cap for a subscription still pending', async () => {
+    const client = new FoxgloveClient({ getThrottleMode: () => 'auto' });
+    const connectPromise = client.connect('ws://localhost:8765');
+    const socket = ws.last();
+    socket.simulateOpen('foxglove.websocket.v1');
+    socket.simulateMessage(JSON.stringify({ op: 'serverInfo', name: 'm', capabilities: [] }));
+    socket.simulateMessage(JSON.stringify({ op: 'advertise', channels: [] }));
+    await connectPromise;
+
+    const unsubscribe = client.subscribe('/later', () => {});
+    expect(client.getSubscriptionState('/later')).toBe('pending');
+    const pending = client.getSubscriptionStats('/later');
+    expect(pending).not.toBeNull();
+
+    // The same answer an active subscription gives before its first frame.
+    socket.simulateMessage(
+      JSON.stringify({
+        op: 'advertise',
+        channels: [
+          {
+            id: 1,
+            topic: '/later',
+            encoding: 'json',
+            schemaName: 'std_msgs/msg/String',
+            schema: '',
+          },
+        ],
+      }),
+    );
+    expect(client.getSubscriptionState('/later')).toBe('active');
+    expect(client.getSubscriptionStats('/later')).toEqual(pending);
+
+    unsubscribe();
+    expect(client.getSubscriptionStats('/later')).toBeNull();
+  });
+
+  it('logs a socket error as one line of text, not the event object', async () => {
+    const error = vi.fn();
+    const client = new FoxgloveClient({ logger: { log: () => {}, warn: () => {}, error } });
+    const connectPromise = client.connect('ws://localhost:8765');
+    connectPromise.catch(() => {});
+    ws.last().simulateError('connect ECONNREFUSED 127.0.0.1:8765');
+    await expect(connectPromise).rejects.toThrow('ECONNREFUSED');
+
+    const lines = error.mock.calls.filter((args) => String(args[0]).includes('WebSocket error'));
+    expect(lines).toEqual([
+      ['[FoxgloveClient] WebSocket error: connect ECONNREFUSED 127.0.0.1:8765'],
+    ]);
+    await client.disconnect();
+  });
+
   it('disconnect transitions status and closes the underlying socket', async () => {
     const client = new FoxgloveClient();
     const connectPromise = client.connect('ws://localhost:8765');

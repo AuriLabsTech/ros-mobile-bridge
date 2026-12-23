@@ -1848,8 +1848,9 @@ export interface IProtocolClient {
    *
    * Every field advances on frame *receipt*, recomputed per received frame
    * (including frames the cap drops before parse), not on delivery to your
-   * callback. So a subscribed topic that receives no traffic never updates: it
-   * reports its initial, pessimistic cap until the first frame arrives, and
+   * callback. So a subscribed topic that receives no traffic, one still
+   * `'pending'` included, never updates: it reports its initial, pessimistic
+   * cap until the first frame arrives, and
    * `bytesPerSec` is an arrival rate, not a delivered rate.
    */
   getSubscriptionStats(topic: string): SubscriptionStats | null;

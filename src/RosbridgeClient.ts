@@ -106,6 +106,7 @@ import {
   setTrackerToDeepest,
 } from './SubscriptionBandwidth';
 import { safeLogger } from './safeLogger';
+import { socketErrorText } from './socketErrorText';
 
 // Module-level decoder singleton — see the FoxgloveClient comment for the
 // rationale; same reasoning for the rosbridge binary-frame path.
@@ -1795,9 +1796,10 @@ export class RosbridgeClient implements IProtocolClient {
         };
 
         this.ws.onerror = (event: Event) => {
-          const detail = (event as Event & { message?: string }).message ?? 'Connection error';
+          const detail = socketErrorText(event, 'Connection error');
           this.log(`Rosbridge error: ${detail}`);
-          this.logger.error('[RosbridgeClient] Error:', event);
+          // The text, not the event, as in FoxgloveClient.
+          this.logger.error(`[RosbridgeClient] Error: ${detail}`);
 
           if (this.status === 'connecting') {
             this.failAttempt(new Error(`Rosbridge error: ${detail}`));
@@ -2626,6 +2628,8 @@ export class RosbridgeClient implements IProtocolClient {
     this.stopTopicsRetry();
     this.stopWaitingRereads();
     this.fragments.clear();
+    // A command from before the drop must not reach the next connection.
+    this.controlOutbox.clear();
     for (const sub of this.activeSubscriptions.values()) {
       this.cancelAllDrains(sub);
       // Destroy the breaker so its cooldown timer can't outlive the
