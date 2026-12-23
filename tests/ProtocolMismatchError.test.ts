@@ -143,6 +143,57 @@ describe('ProtocolMismatchError — rosbridge pointed at a Foxglove server', () 
     });
   });
 
+  it('a status listener that connects elsewhere on the error gets a working connection', async () => {
+    const { client, socket, statuses } = await connectedRosbridge();
+    let again: Promise<void> | null = null;
+    let settled = false;
+    client.onStatusChange((s) => {
+      if (s !== 'error' || again) return;
+      again = client.connect('ws://localhost:9091');
+      void again.then(() => (settled = true));
+    });
+    statuses.length = 0;
+
+    socket.simulateMessage(JSON.stringify({ op: 'serverInfo', name: 'fg', capabilities: [] }));
+    expect(again).not.toBeNull();
+    const second = ws.last();
+    expect(second).not.toBe(socket);
+    await new Promise((r) => setTimeout(r, 0)); // anything the mismatch left queued runs here
+    second.simulateOpen();
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(settled).toBe(true);
+    expect(statuses).toEqual(['error', 'connecting', 'connected']);
+    expect(client.getLastError()).toBeNull();
+  });
+
+  it('a status listener that disconnects on the error ends disconnected, with one error', async () => {
+    const { client, socket, statuses } = await connectedRosbridge();
+    client.onStatusChange((s) => {
+      if (s === 'error') void client.disconnect();
+    });
+    statuses.length = 0;
+
+    socket.simulateMessage(JSON.stringify({ op: 'serverInfo', name: 'fg', capabilities: [] }));
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(statuses).toEqual(['error', 'disconnected']);
+  });
+
+  it('still announces the error, once, when the teardown throws', async () => {
+    const { client, socket, statuses } = await connectedRosbridge();
+    statuses.length = 0;
+    vi.spyOn(client as unknown as { cleanup(): void }, 'cleanup').mockImplementationOnce(() => {
+      throw new Error('teardown blew up');
+    });
+
+    socket.simulateMessage(JSON.stringify({ op: 'serverInfo', name: 'fg', capabilities: [] }));
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(statuses).toEqual(['error']);
+    expect(client.getLastError()).toBeInstanceOf(ProtocolMismatchError);
+  });
+
   it('does not false-positive on a non-Foxglove frame (channels-less advertise stays connected)', async () => {
     const { client, socket, statuses } = await connectedRosbridge();
     // A bare advertise with no channels array is not a Foxglove tell; ignore it.

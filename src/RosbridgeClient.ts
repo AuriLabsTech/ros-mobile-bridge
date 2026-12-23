@@ -1970,51 +1970,34 @@ export class RosbridgeClient implements IProtocolClient {
   private raiseProtocolMismatch(): void {
     if (this.status === 'error') return; // already raised; ignore further frames
     this.intentionalDisconnect = true;
+    // Set first, as in failAttempt, so getLastError() is readable from inside
+    // any listener the rest calls.
+    this.lastError = this.protocolMismatchError();
 
-    // Emit the terminal 'error' status with two guarantees, because rc.1's
-    // "emit before cleanup" reorder did NOT fix RMB-45 on device (the consumer
-    // still never received 'error'):
-    //   1. Nothing that can throw runs before the emit — the ProtocolMismatchError
-    //      is constructed defensively (a bundling/RN quirk that made `new
-    //      ProtocolMismatchError` throw would otherwise be swallowed by
-    //      handleMessage's try/catch, before setStatus ran).
-    //   2. A microtask backstop re-runs the emit on a clean stack, so any
-    //      synchronous throw in the teardown below (which handleMessage's
-    //      try/catch would swallow) can never bypass the one event the consumer
-    //      needs. The emit is idempotent (guards on status === 'error').
-    this.emitProtocolMismatchError();
-    void Promise.resolve().then(() => this.emitProtocolMismatchError());
-
+    // Tear down before announcing, as failAttempt does: a status listener's
+    // connect() starts a new attempt, which a cleanup() after it would abandon.
+    // The consumer must always receive the 'error' (RMB-45), and handleMessage
+    // swallows a throw, so nothing before setStatus may let one out.
     try {
       this.cleanup();
     } catch {
-      // cleanup is best-effort; the terminal error was already emitted above.
+      // Best effort: the error below is what the consumer needs.
     }
+    this.setStatus('error');
   }
 
-  /**
-   * Emit the terminal protocol-mismatch error to the consumer. Idempotent:
-   * once status is 'error' this is a no-op, so the synchronous call and the
-   * microtask backstop in {@link raiseProtocolMismatch} deliver exactly one
-   * emission. Sets `lastError` before `setStatus` so `getLastError()` is
-   * readable from inside the `onStatusChange('error')` callback.
-   */
-  private emitProtocolMismatchError(): void {
-    if (this.status === 'error') return;
-    let err: Error;
+  private protocolMismatchError(): Error {
     try {
-      err = new ProtocolMismatchError('rosbridge', 'foxglove-ws');
+      return new ProtocolMismatchError('rosbridge', 'foxglove-ws');
     } catch {
       // Fall back to a plain Error so the terminal status is emitted even if
       // constructing the typed error ever fails in a bundled runtime. The
       // message matches the typed error's default.
-      err = new Error(
+      return new Error(
         'This looks like a Foxglove WebSocket server, but the client is configured for ' +
           'rosbridge. Switch the protocol to Foxglove WebSocket.',
       );
     }
-    this.lastError = err;
-    this.setStatus('error');
   }
 
   /**
