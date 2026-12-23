@@ -833,6 +833,9 @@ export class ZenohClient implements IProtocolClient {
   }
 
   getDomainId(): number | undefined {
+    // The graph keeps its domain past a disconnect(): the lists a status
+    // listener reads then depend on it. The next connect() resets it.
+    if (this.intentionalDisconnect) return undefined;
     return this.graph.domainId();
   }
 
@@ -947,10 +950,6 @@ export class ZenohClient implements IProtocolClient {
       else abandonSocket(ws);
     }
     this.cleanup();
-    // The domain ends with the connection (getDomainId's contract); done
-    // before the announce, so a listener's connect() pins its own.
-    this.graph.reset({ keepDomain: false });
-    this.graph.pin(undefined);
     // Announce last, once the old link is gone: a listener that connect()s
     // on 'disconnected' starts an attempt nothing here tears down again.
     if (this.connectReject) {

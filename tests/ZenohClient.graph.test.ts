@@ -251,10 +251,24 @@ describe('the lists', () => {
     expect(connectedThen).toEqual([false, false]);
   });
 
-  it('a status listener told disconnected reads lists and state that agree', async () => {
+  it.each([
+    ['a dropped link', (_c: ZenohClient, router: Router) => router.ws.simulateClose(1006)],
+    ['disconnect()', (c: ZenohClient) => void c.disconnect()],
+    [
+      'a drop, after an earlier listener called disconnect(),',
+      (_c: ZenohClient, router: Router) => router.ws.simulateClose(1006),
+      true,
+    ],
+  ])('a status listener told disconnected by %s reads agreeing lists', async (...row) => {
+    const [, end, earlierListenerDisconnects] = row;
     const client = new ZenohClient();
     const router = await connected(client);
     router.snapshot(nodeToken(node(3)), chatter(3));
+    if (earlierListenerDisconnects) {
+      client.onStatusChange((s) => {
+        if (s === 'disconnected') void client.disconnect();
+      });
+    }
     let read: { state: string; topics: Promise<TopicInfo[]> } | null = null;
     client.onStatusChange((s) => {
       if (s === 'disconnected') {
@@ -264,7 +278,7 @@ describe('the lists', () => {
         };
       }
     });
-    router.ws.simulateClose(1006);
+    end(client, router);
     expect(read).not.toBeNull();
     const { state, topics } = read!;
     const count = (await topics).length;
@@ -432,6 +446,19 @@ describe('the domain (ADR 0030 decision 13)', () => {
     expect(client.getDomainId()).toBe(3);
     await client.disconnect();
     expect(client.getDomainId()).toBeUndefined();
+  });
+
+  it('a status listener told disconnected by disconnect() reads no domain', async () => {
+    const client = new ZenohClient({ logger: logger().logger });
+    const done = client.connect(URL, { domainId: 4 });
+    new Router(mock.last()).open();
+    await done;
+    const read: Array<number | undefined> = [];
+    client.onStatusChange((s) => {
+      if (s === 'disconnected') read.push(client.getDomainId());
+    });
+    await client.disconnect();
+    expect(read).toEqual([undefined]);
   });
 
   it('refuses a domainId that is not a whole number from 0 up', async () => {
