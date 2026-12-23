@@ -251,10 +251,24 @@ describe('the lists', () => {
     expect(connectedThen).toEqual([false, false]);
   });
 
-  it('a status listener told disconnected reads lists and state that agree', async () => {
+  it.each([
+    ['a dropped link', (_c: ZenohClient, router: Router) => router.ws.simulateClose(1006)],
+    ['disconnect()', (c: ZenohClient) => void c.disconnect()],
+    [
+      'a drop, after an earlier listener called disconnect(),',
+      (_c: ZenohClient, router: Router) => router.ws.simulateClose(1006),
+      true,
+    ],
+  ])('a status listener told disconnected by %s reads agreeing lists', async (...row) => {
+    const [, end, earlierListenerDisconnects] = row;
     const client = new ZenohClient();
     const router = await connected(client);
     router.snapshot(nodeToken(node(3)), chatter(3));
+    if (earlierListenerDisconnects) {
+      client.onStatusChange((s) => {
+        if (s === 'disconnected') void client.disconnect();
+      });
+    }
     let read: { state: string; topics: Promise<TopicInfo[]> } | null = null;
     client.onStatusChange((s) => {
       if (s === 'disconnected') {
@@ -264,7 +278,7 @@ describe('the lists', () => {
         };
       }
     });
-    router.ws.simulateClose(1006);
+    end(client, router);
     expect(read).not.toBeNull();
     const { state, topics } = read!;
     const count = (await topics).length;
@@ -350,6 +364,112 @@ describe('the domain (ADR 0030 decision 13)', () => {
     const third = await connected(client);
     third.snapshot(chatter(4, 'dd'));
     expect(third.sentText()).toMatch(/@ros2_lv\/4\/[0-9a-f]{32}\/0\/0\/NN/);
+  });
+
+  it('getDomainId() is undefined until a domain is in use, then the domain detected', async () => {
+    const client = new ZenohClient();
+    expect(client.getDomainId()).toBeUndefined();
+    const router = await connected(client);
+    expect(client.getDomainId()).toBeUndefined();
+    router.snapshot(chatter(3));
+    expect(client.getDomainId()).toBe(3);
+  });
+
+  it('getDomainId() stays undefined while nodes are on several domains', async () => {
+    const client = new ZenohClient({ logger: logger().logger });
+    const router = await connected(client);
+    router.snapshot(chatter(3), chatter(4, 'dd'));
+    expect(client.getDomainId()).toBeUndefined();
+  });
+
+  it('a pinned domainId is used at once, on a graph with nodes on several domains', async () => {
+    const { warnings, logger: log } = logger();
+    const client = new ZenohClient({ logger: log });
+    const done = client.connect(URL, { domainId: 4 });
+    const router = new Router(mock.last());
+    router.open();
+    await done;
+    expect(client.getDomainId()).toBe(4);
+    router.snapshot(nodeToken(node(4, 'dd')), chatter(3), chatter(4, 'dd'));
+    expect(client.getDomainId()).toBe(4);
+    expect(router.sentText()).toMatch(/@ros2_lv\/4\/[0-9a-f]{32}\/0\/0\/NN/);
+    expect(client.getDiscoveryState()).toEqual(AVAILABLE);
+    expect((await client.getAvailableTopics()).map((t) => t.topic)).toEqual(['/chatter']);
+    // The other domain is named once, never adopted.
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toMatch(/domain 3 .*stays on domain 4/);
+  });
+
+  it('a pinned domainId with no nodes on it yet still waits for nothing else', async () => {
+    const client = new ZenohClient({ logger: logger().logger });
+    const done = client.connect(URL, { domainId: 0 });
+    const router = new Router(mock.last());
+    router.open();
+    await done;
+    router.snapshot(chatter(5));
+    expect(client.getDomainId()).toBe(0);
+    expect(await client.getAvailableTopics()).toEqual([]);
+  });
+
+  it('an automatic reconnect keeps a pinned domain; a new connect() without one detects again', async () => {
+    const client = new ZenohClient({ logger: logger().logger });
+    const done = client.connect(URL, { domainId: 4 });
+    const first = new Router(mock.last());
+    first.open();
+    await done;
+    first.snapshot(chatter(3));
+    first.ws.simulateClose(1006);
+    await advanceToReconnect(1);
+    const second = new Router(mock.last());
+    second.open();
+    second.snapshot(chatter(3));
+    expect(client.getDomainId()).toBe(4);
+    expect(second.sentText()).toMatch(/@ros2_lv\/4\/[0-9a-f]{32}\/0\/0\/NN/);
+
+    await client.disconnect();
+    const third = await connected(client);
+    third.snapshot(chatter(3));
+    expect(client.getDomainId()).toBe(3);
+  });
+
+  it('disconnect() ends the domain, pinned or detected', async () => {
+    const client = new ZenohClient({ logger: logger().logger });
+    const done = client.connect(URL, { domainId: 4 });
+    new Router(mock.last()).open();
+    await done;
+    expect(client.getDomainId()).toBe(4);
+    await client.disconnect();
+    expect(client.getDomainId()).toBeUndefined();
+
+    const router = await connected(client);
+    router.snapshot(chatter(3));
+    expect(client.getDomainId()).toBe(3);
+    await client.disconnect();
+    expect(client.getDomainId()).toBeUndefined();
+  });
+
+  it('a status listener told disconnected by disconnect() reads no domain', async () => {
+    const client = new ZenohClient({ logger: logger().logger });
+    const done = client.connect(URL, { domainId: 4 });
+    new Router(mock.last()).open();
+    await done;
+    const read: Array<number | undefined> = [];
+    client.onStatusChange((s) => {
+      if (s === 'disconnected') read.push(client.getDomainId());
+    });
+    await client.disconnect();
+    expect(read).toEqual([undefined]);
+  });
+
+  it('refuses a domainId that is not a whole number from 0 up', async () => {
+    // 2 ** 53 is whole but not safe: the key builders refuse it mid-session.
+    for (const bad of [-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, 2 ** 53, 1e21]) {
+      const client = new ZenohClient();
+      await expect(client.connect(URL, { domainId: bad })).rejects.toThrow(
+        /domainId must be a whole number from 0 to Number.MAX_SAFE_INTEGER/,
+      );
+      expect(mock.getInstances()).toHaveLength(0);
+    }
   });
 
   it('leaves out its own node token when the router reports it back', async () => {

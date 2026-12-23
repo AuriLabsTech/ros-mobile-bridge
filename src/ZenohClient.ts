@@ -636,8 +636,8 @@ export class ZenohClient implements IProtocolClient {
   );
 
   /**
-   * The robot's graph from the liveliness tokens (stage 2). The domain is
-   * detected; the `domainId` setting that pins it lands with the export.
+   * The robot's graph from the liveliness tokens. Each `connect()` pins the
+   * domain it was given, or detects it.
    */
   private readonly graph = new RosGraph({
     warn: (message) => this.logger.warn(`[ZenohClient] ${message}`),
@@ -832,6 +832,13 @@ export class ZenohClient implements IProtocolClient {
     return this.robotClock.status();
   }
 
+  getDomainId(): number | undefined {
+    // The graph keeps its domain past a disconnect(): the lists a status
+    // listener reads then depend on it. The next connect() resets it.
+    if (this.intentionalDisconnect) return undefined;
+    return this.graph.domainId();
+  }
+
   // ADR 0034: both lists come from the one liveliness interest the router
   // answers. They turn 'available' once its first full view is in and a
   // domain is in use: with no domain, the client cannot tell which nodes are
@@ -865,6 +872,15 @@ export class ZenohClient implements IProtocolClient {
   // Not `async`: the caller receives the exact promise held in
   // `pendingConnect`, so a cancellation can pre-handle it (ADR 0003).
   connect(url: string, options?: ConnectOptions): Promise<void> {
+    const domainId = options?.domainId;
+    // Safe integers only: the key builders (rmwZenoh/keyExpr.ts) refuse the rest.
+    if (domainId !== undefined && !(Number.isSafeInteger(domainId) && domainId >= 0)) {
+      return Promise.reject(
+        new Error(
+          `options.domainId must be a whole number from 0 to Number.MAX_SAFE_INTEGER; got ${String(domainId)}`,
+        ),
+      );
+    }
     if (this.status === 'connecting' || this.status === 'connected') {
       return Promise.resolve();
     }
@@ -887,6 +903,7 @@ export class ZenohClient implements IProtocolClient {
     // Likewise the domain: an automatic reconnect keeps it, a connect()
     // detects it again (ADR 0030 decision 13.4).
     this.graph.reset({ keepDomain: false });
+    this.graph.pin(domainId);
 
     this.log(`Opening WebSocket to ${this.url}...`);
     let attempt = this.performConnect();

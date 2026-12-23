@@ -33,7 +33,7 @@ export interface RosGraphOptions {
 }
 
 export class RosGraph {
-  private readonly pinned: number | undefined;
+  private pinned: number | undefined;
   /**
    * Every Zenoh session id this client has used, lowercase hex. A dropped
    * session's tokens can stay at the router until its lease runs out, so the
@@ -53,6 +53,14 @@ export class RosGraph {
   constructor(options: RosGraphOptions) {
     this.pinned = options.domainId;
     this.warn = options.warn;
+  }
+
+  /**
+   * Pin the domain (`undefined` detects it), for a new connection: call it
+   * after `reset({ keepDomain: false })`, before any token arrives.
+   */
+  pin(domainId: number | undefined): void {
+    this.pinned = domainId;
   }
 
   /** Mark `zid` (lowercase hex) as one of this client's sessions: its tokens are its own. */

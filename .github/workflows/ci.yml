@@ -180,3 +180,12 @@ jobs:
       - name: Run example smoke
         working-directory: examples/node
         run: node src/index.mjs
+
+      - name: Install Zenoh example against packed tarball
+        working-directory: examples/zenoh
+        run: |
+          npm install --no-save "${{ steps.pack.outputs.path }}"
+
+      - name: Run Zenoh example smoke
+        working-directory: examples/zenoh
+        run: node src/index.mjs
