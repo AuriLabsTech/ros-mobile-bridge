@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { matchesSchema, stripInterfaceKind } from '../src/schemaName';
+import { actionPartOf, matchesSchema, serviceOfSide, stripInterfaceKind } from '../src/schemaName';
 
 describe('stripInterfaceKind', () => {
   it('drops a recognized interface-kind segment', () => {
@@ -48,5 +48,31 @@ describe('matchesSchema', () => {
   it('is exact on the surviving segments — no case or whitespace folding', () => {
     expect(matchesSchema('std_msgs/msg/String', 'std_msgs/msg/string')).toBe(false);
     expect(matchesSchema('std_msgs/msg/String ', 'std_msgs/msg/String')).toBe(false);
+  });
+});
+
+describe('actionPartOf', () => {
+  it('names the part a 3-part action type derives', () => {
+    expect(actionPartOf('nav2_msgs/action/NavigateToPose_SendGoal')).toBe('SendGoal');
+    expect(actionPartOf('nav2_msgs/action/NavigateToPose_FeedbackMessage')).toBe('FeedbackMessage');
+  });
+
+  it('is null for the action itself and for a name with more than 3 parts', () => {
+    expect(actionPartOf('nav2_msgs/action/NavigateToPose')).toBeNull();
+    expect(actionPartOf('extra/nav2_msgs/action/NavigateToPose_Goal')).toBeNull();
+  });
+});
+
+describe('serviceOfSide', () => {
+  it("gives the service a request or response belongs to, an action's hidden services included", () => {
+    expect(serviceOfSide('std_srvs/srv/Trigger_Request')).toBe('std_srvs/srv/Trigger');
+    expect(serviceOfSide('nav2_msgs/action/NavigateToPose_GetResult_Response')).toBe(
+      'nav2_msgs/action/NavigateToPose_GetResult',
+    );
+  });
+
+  it('is null for a name with more than 3 parts or with text after the side', () => {
+    expect(serviceOfSide('extra/std_srvs/srv/Trigger_Request')).toBeNull();
+    expect(serviceOfSide('std_srvs/srv/Trigger_Request_Extra')).toBeNull();
   });
 });

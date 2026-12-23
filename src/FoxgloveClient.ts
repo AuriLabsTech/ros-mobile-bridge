@@ -123,6 +123,7 @@ import { jsonSchemaToTemplate } from './jsonSchemaToTemplate';
 import { SchemaSources } from './schemaSources';
 import { ProtobufReader } from './protobufReader';
 import { safeLogger } from './safeLogger';
+import { socketErrorText } from './socketErrorText';
 
 // Module-level singletons. `new TextEncoder()` / `new TextDecoder()` are
 // cheap but not free, and the per-message hot path constructs one per call
@@ -1604,7 +1605,17 @@ export class FoxgloveClient implements IProtocolClient {
       return;
     }
 
-    this.sendBinaryMessage(clientChannelId, data);
+    // After a control publish still pending on this channel (see
+    // ControlOutbox.sendDirect).
+    this.controlOutbox.sendDirect(
+      clientChannelId,
+      () => this.sendBinaryMessage(clientChannelId, data),
+      (err) =>
+        this.logger.error(
+          `[FoxgloveClient] A pending publish on "${topic}" could not be sent: ` +
+            (err instanceof Error ? err.message : String(err)),
+        ),
+    );
   }
 
   /**
@@ -2335,11 +2346,14 @@ export class FoxgloveClient implements IProtocolClient {
         };
 
         this.ws.onerror = (event: Event) => {
-          const detail =
-            (event as Event & { message?: string }).message ??
-            'Handshake failed or connection rejected by server';
+          const detail = socketErrorText(
+            event,
+            'Handshake failed or connection rejected by server',
+          );
           this.log(`WebSocket error: ${detail}`);
-          this.logger.error('[FoxgloveClient] WebSocket error:', event);
+          // The text, not the event: on Node the event prints the socket's
+          // internals, about 60 lines per failed attempt.
+          this.logger.error(`[FoxgloveClient] WebSocket error: ${detail}`);
           this.handleConnectionError(new Error(`WebSocket error: ${detail}`));
         };
 
@@ -3696,15 +3710,19 @@ export class FoxgloveClient implements IProtocolClient {
   }
 
   getSubscriptionStats(topic: string): SubscriptionStats | null {
-    const subId = this.topicToSubscriptionId.get(topic);
-    if (subId === undefined) return null;
-    const sub = this.subscriptions.get(subId);
-    if (!sub) return null;
     const mode = this.getThrottleMode();
+    const subId = this.topicToSubscriptionId.get(topic);
+    let bandwidth = subId === undefined ? undefined : this.subscriptions.get(subId)?.bandwidth;
+    // A pending subscription has received nothing yet, so it reports what a
+    // new one does.
+    if (!bandwidth && this.pendingSubscriptions.has(topic)) {
+      bandwidth = createBandwidthTracker(mode, this.presets);
+    }
+    if (!bandwidth) return null;
     return {
-      adaptiveMinIntervalMs: sub.bandwidth.adaptiveMinIntervalMs,
-      bucketLabel: getTrackerBucketLabel(sub.bandwidth, mode),
-      bytesPerSec: sub.bandwidth.bytesPerSec,
+      adaptiveMinIntervalMs: bandwidth.adaptiveMinIntervalMs,
+      bucketLabel: getTrackerBucketLabel(bandwidth, mode),
+      bytesPerSec: bandwidth.bytesPerSec,
     };
   }
 
@@ -3785,8 +3803,10 @@ export class FoxgloveClient implements IProtocolClient {
     this.fieldlessMismatchWarned.clear();
     this.undecodableEncodingWarned.clear();
     // Channel ids restart at 1 below, so a hold left running would fire its
-    // message into whichever topic claims that id on the next connection.
+    // message into whichever topic claims that id on the next connection, and
+    // so would a control publish left in the outbox.
     this.dropHeldTopics();
+    this.controlOutbox.clear();
     for (const advertised of this.advertisedTopics.values()) {
       if (advertised.advertiseTimer !== undefined) clearTimeout(advertised.advertiseTimer);
     }

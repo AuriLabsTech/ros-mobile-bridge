@@ -417,7 +417,13 @@ export interface PublishOptions {
    *   Insertion order across **distinct topics** is preserved.
    * - `'data'` (default): sent directly via synchronous `ws.send`. Most
    *   publishes don't share a tick with parse work and don't benefit from
-   *   the outbox indirection.
+   *   the outbox indirection. Every data publish is sent; none coalesce, so
+   *   one-off events (a button press, a goal) belong here.
+   *
+   * Publishes on one topic reach the wire in call order whatever their
+   * priority: a data publish made while a control publish on the same topic
+   * still waits in the outbox sends that control publish first. Control
+   * publishes on other topics keep their tick.
    *
    * The library targets ROS 2 explicitly; the names reflect the semantics
    * (Twist on `/cmd_vel`, E-Stop publishes) rather than a generic
@@ -1207,7 +1213,10 @@ export interface ProtocolClientOptions {
    * only when the goal ends; timing it would report the goal's duration under
    * the name latency, so it is excluded. If you issue such a long-polling call yourself through
    * {@link IProtocolClient.callService}, its duration is reported like any
-   * other call you make.
+   * other call you make. On rosbridge, a call the bridge itself gives up on
+   * ("Timeout exceeded while waiting for service response", sent after its
+   * `default_call_service_timeout`) yields no sample either: it times the
+   * bridge's wait for the service, not the connection.
    *
    * On rosbridge and Zenoh an idle connection is additionally measured by a
    * background probe (see {@link ProtocolClientOptions.latencyProbeMs}). On
@@ -1908,8 +1917,9 @@ export interface IProtocolClient {
    *
    * Every field advances on frame *receipt*, recomputed per received frame
    * (including frames the cap drops before parse), not on delivery to your
-   * callback. So a subscribed topic that receives no traffic never updates: it
-   * reports its initial, pessimistic cap until the first frame arrives, and
+   * callback. So a subscribed topic that receives no traffic, one still
+   * `'pending'` included, never updates: it reports its initial, pessimistic
+   * cap until the first frame arrives, and
    * `bytesPerSec` is an arrival rate, not a delivered rate.
    */
   getSubscriptionStats(topic: string): SubscriptionStats | null;

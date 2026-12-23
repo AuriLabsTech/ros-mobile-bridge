@@ -3,6 +3,8 @@
 - /fixture/empty (std_srvs/srv/Empty): the shape of a robot's button actions.
   foxglove_bridge answers it with uninitialised padding bytes, which is the
   case the fieldless decode must read as {}.
+- /fixture/stall (std_srvs/srv/Empty): answers after 10 s, so a call with a
+  shorter timeout draws the bridge's own timeout answer.
 - /fixture/slow (tf2_msgs/action/LookupTransform, the one action type in the
   base image): each goal runs 10 s unless cancelled. The goal's target_frame
   is its tag; EXEC <tag> and CANCELED <tag> lines go to /tmp/fixture_slow.log
@@ -63,11 +65,17 @@ def execute(handle):
     return LookupTransform.Result()
 
 
+def stall(_request, response):
+    time.sleep(10)
+    return response
+
+
 def main():
     rclpy.init()
     node = rclpy.create_node('fixture_nodes')
     group = ReentrantCallbackGroup()
     node.create_service(Empty, '/fixture/empty', lambda _req, resp: resp, callback_group=group)
+    node.create_service(Empty, '/fixture/stall', stall, callback_group=group)
     ActionServer(
         node,
         LookupTransform,

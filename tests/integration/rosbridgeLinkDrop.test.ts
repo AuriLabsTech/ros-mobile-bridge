@@ -147,4 +147,31 @@ describe('RosbridgeClient through a link that drops', () => {
     expect(client.isConnected).toBe(true);
     expect(logs.filter((l) => l.includes('probe disabled'))).toEqual([]);
   });
+
+  it('a stall that costs one probe its answer leaves the latency probe running', async () => {
+    const samples: number[] = [];
+    const client = makeClient({ latencyProbeMs: 1_000, onLatency: (rtt) => samples.push(rtt) });
+    const logs: string[] = [];
+    client.onLog((line) => logs.push(line));
+    await client.connect(relay.url);
+    await waitFor(() => samples.length > 0, 10_000, 'a first latency sample');
+
+    // The probe sent within the next second gets its answer only after its
+    // 5 s wait has run out: one miss. The next probe goes out after the
+    // resume and is answered.
+    relay.stall();
+    await sleep(6_500);
+    const beforeResume = samples.length;
+    relay.resume();
+    await waitFor(
+      () => samples.length > beforeResume,
+      5_000,
+      'a latency sample after the stall',
+      50,
+    );
+
+    expect(client.isConnected).toBe(true);
+    expect(relay.accepted).toBe(1);
+    expect(logs.filter((l) => l.includes('probe disabled'))).toEqual([]);
+  });
 });

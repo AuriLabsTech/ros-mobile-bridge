@@ -573,6 +573,20 @@ describe('publish: before the graph is read', () => {
     expect(data(router).map((d) => d.data)).toEqual(['go2', 'stop']);
   });
 
+  // PublishOptions.priority: one topic's publishes keep call order across
+  // priorities. Once the graph is read nothing holds them, so a data publish
+  // made while a control publish on its topic waits for its tick sends that
+  // control publish first.
+  it('after the graph view, a data publish goes after the control publish pending on its topic', async () => {
+    const { c } = client();
+    const router = await unread(c);
+    router.snapshot(nodeToken(node()), ...JAZZY);
+    c.publish('/cmd', 'std_msgs/msg/String', { data: 'go' }, { priority: 'control' });
+    c.publish('/cmd', 'std_msgs/msg/String', { data: 'stop' });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(data(router).map((d) => d.data)).toEqual(['go', 'stop']);
+  });
+
   it('a view with no domain in use refuses what it held at once, with the domain warning', async () => {
     const { c, warnings } = client();
     const router = await unread(c);

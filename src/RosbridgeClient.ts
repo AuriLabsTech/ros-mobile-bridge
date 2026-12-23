@@ -107,6 +107,7 @@ import {
   setTrackerToDeepest,
 } from './SubscriptionBandwidth';
 import { safeLogger } from './safeLogger';
+import { socketErrorText } from './socketErrorText';
 
 // Module-level decoder singleton — see the FoxgloveClient comment for the
 // rationale; same reasoning for the rosbridge binary-frame path.
@@ -1301,7 +1302,17 @@ export class RosbridgeClient implements IProtocolClient {
       return;
     }
 
-    this.send(payload);
+    // After a control publish still pending on this topic (see
+    // ControlOutbox.sendDirect).
+    this.controlOutbox.sendDirect(
+      topic,
+      () => this.send(payload),
+      (err) =>
+        this.logger.error(
+          `[RosbridgeClient] A pending publish on "${topic}" could not be sent: ` +
+            (err instanceof Error ? err.message : String(err)),
+        ),
+    );
   }
 
   ensureAdvertised(topic: string, schemaName: string): void {
@@ -1794,9 +1805,10 @@ export class RosbridgeClient implements IProtocolClient {
         };
 
         this.ws.onerror = (event: Event) => {
-          const detail = (event as Event & { message?: string }).message ?? 'Connection error';
+          const detail = socketErrorText(event, 'Connection error');
           this.log(`Rosbridge error: ${detail}`);
-          this.logger.error('[RosbridgeClient] Error:', event);
+          // The text, not the event, as in FoxgloveClient.
+          this.logger.error(`[RosbridgeClient] Error: ${detail}`);
 
           if (this.status === 'connecting') {
             this.failAttempt(new Error(`Rosbridge error: ${detail}`));
@@ -2392,15 +2404,20 @@ export class RosbridgeClient implements IProtocolClient {
 
     // A matched response frame is a completed round trip whether the service
     // succeeded or failed, so both report (ADR 0015 decision 1). A timeout
-    // does not: nothing came back, so there is no round trip to time.
-    if (pending.startedAt !== null) this.reportLatency(pending.startedAt);
-
+    // does not: nothing came back, so there is no round trip to time. Nor
+    // does rosbridge's own "Timeout exceeded": it arrives when the bridge
+    // gives up waiting on the service, so it times that wait, not the link
+    // (ADR 0016).
     const success = msg.result === true || msg.result === 'true';
+    const errorMsg = typeof msg.values === 'string' ? msg.values : 'Service call failed';
+    if (pending.startedAt !== null && (success || !isRosbridgeTimeout(errorMsg))) {
+      this.reportLatency(pending.startedAt);
+    }
+
     if (success) {
       const values = (msg.values ?? {}) as Record<string, unknown>;
       pending.resolve(values);
     } else {
-      const errorMsg = typeof msg.values === 'string' ? msg.values : 'Service call failed';
       if (isRosapiRefusal(pending.service, errorMsg)) this.noteRosapiRefusal();
       pending.reject(new Error(errorMsg));
     }
@@ -2600,8 +2617,8 @@ export class RosbridgeClient implements IProtocolClient {
     const id = `latency_probe:${++this.serviceCallCounter}`;
     // No timeout here: the probe's own 5 s wait owns it, and drops this entry
     // through the function returned below. No `reportLatency` either:
-    // `handleServiceResponse` reports every matched response frame, the
-    // probe's among them.
+    // `handleServiceResponse` reports the probe's response frame as it does
+    // any call's, and skips rosbridge's own "Timeout exceeded" for both.
     this.issueServiceCall({ id, service: ROSAPI_GET_TIME, args: {} }, null, Date.now(), {
       resolve: () => attempt.answered(),
       // Only "does not exist" says every retry will be refused too. rosbridge's
@@ -2629,6 +2646,8 @@ export class RosbridgeClient implements IProtocolClient {
     this.stopTopicsRetry();
     this.stopWaitingRereads();
     this.fragments.clear();
+    // A command from before the drop must not reach the next connection.
+    this.controlOutbox.clear();
     for (const sub of this.activeSubscriptions.values()) {
       this.cancelAllDrains(sub);
       // Destroy the breaker so its cooldown timer can't outlive the

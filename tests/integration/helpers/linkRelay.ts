@@ -34,6 +34,16 @@ export interface LinkRelay {
    */
   freezeUpstream(): void;
   /**
+   * Holds the bridge's bytes on every open connection until `resume()`, then
+   * passes them on in order: a link that stalls and recovers, as TCP does
+   * through a Wi-Fi stall of a few seconds. An answer the bridge sent during
+   * the stall reaches the client late. The client's bytes still reach the
+   * bridge. Connections opened later are not stalled.
+   */
+  stall(): void;
+  /** Passes on the bytes held by `stall()` and relays as usual from then on. */
+  resume(): void;
+  /**
    * Writes `bytes` to the bridge once on every open connection, right after
    * the client's next chunk has been passed on, so the bytes land between two
    * of the client's frames when its frames are small. Resolves once written.
@@ -69,6 +79,8 @@ export async function startLinkRelay(targetUrl: string): Promise<LinkRelay> {
     upstream: net.Socket;
     frozen: boolean;
     upstreamFrozen: boolean;
+    /** The bridge's bytes held by `stall()`, or null when not stalled. */
+    held: Buffer[] | null;
     /** Bytes to write to the bridge after the client's next chunk. */
     inject: { bytes: Uint8Array; done: () => void } | null;
   }
@@ -86,7 +98,14 @@ export async function startLinkRelay(targetUrl: string): Promise<LinkRelay> {
       return;
     }
     const upstream = net.connect(targetPort, target.hostname);
-    const pair: Pair = { client, upstream, frozen: false, upstreamFrozen: false, inject: null };
+    const pair: Pair = {
+      client,
+      upstream,
+      frozen: false,
+      upstreamFrozen: false,
+      held: null,
+      inject: null,
+    };
     pairs.add(pair);
     const end = (): void => {
       if (!pairs.delete(pair)) return;
@@ -117,7 +136,9 @@ export async function startLinkRelay(targetUrl: string): Promise<LinkRelay> {
         client.end(Buffer.from(head.slice(0, endOfHead + 4), 'latin1'), end);
         return;
       }
-      if (!pair.frozen) client.write(chunk);
+      if (pair.frozen) return;
+      if (pair.held) pair.held.push(chunk);
+      else client.write(chunk);
     });
   });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -145,6 +166,16 @@ export async function startLinkRelay(targetUrl: string): Promise<LinkRelay> {
     },
     freezeUpstream() {
       for (const pair of pairs) pair.upstreamFrozen = true;
+    },
+    stall() {
+      for (const pair of pairs) pair.held ??= [];
+    },
+    resume() {
+      for (const pair of pairs) {
+        const held = pair.held;
+        pair.held = null;
+        for (const chunk of held ?? []) pair.client.write(chunk);
+      }
     },
     injectUpstream(bytes) {
       if (pairs.size === 0) {

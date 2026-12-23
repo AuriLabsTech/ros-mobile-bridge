@@ -410,6 +410,43 @@ describe('onLatency — passive measurement from real round trips', () => {
       });
     });
 
+    it('rosbridge\'s own "Timeout exceeded" reports no sample: it times the bridge\'s wait, not the link', async () => {
+      // The frame comes back when rosbridge gives up waiting on the service
+      // (`default_call_service_timeout`), so its round trip is that wait, not
+      // the connection's (ADR 0016). Neither the probe nor an app's call
+      // reports it.
+      await withFakeTimers(async () => {
+        const samples: number[] = [];
+        const { client, socket } = await connected({
+          onLatency: (ms) => samples.push(ms),
+          discoveryRefreshMs: 0,
+        });
+        const timeoutFrame = (id: string): string =>
+          JSON.stringify({
+            op: 'service_response',
+            id,
+            result: false,
+            values: 'Timeout exceeded while waiting for service response',
+          });
+
+        await vi.advanceTimersByTimeAsync(30_000);
+        const probe = lastCall(socket, '/rosapi/get_time')!;
+        await vi.advanceTimersByTimeAsync(2_000);
+        socket.simulateMessage(timeoutFrame(probe.id));
+        await flush();
+
+        const call = client.callService('/dock', {});
+        const rejected = expect(call).rejects.toThrow(/Timeout exceeded/);
+        await flush();
+        const sent = lastCall(socket, '/dock')!;
+        await vi.advanceTimersByTimeAsync(2_000);
+        socket.simulateMessage(timeoutFrame(sent.id));
+        await rejected;
+
+        expect(samples).toEqual([]);
+      });
+    });
+
     it('one answer slower than 5 s does not stop the probe', async () => {
       // A Wi-Fi stall of about 6 s without a close. Up to 0.1.21 the single
       // missed wait switched the probe off until the next reconnect.

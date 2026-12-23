@@ -100,6 +100,7 @@ import { ZenohRobotClock } from './rmwZenoh/robotClock';
 import { RobotAskTimeout, RobotDefinitions } from './rmwZenoh/typeDescription';
 import { refuseRobotNow } from './robotTime';
 import { safeLogger } from './safeLogger';
+import { socketErrorText } from './socketErrorText';
 import { SchemaSources, type LocalDefinitions } from './schemaSources';
 import { toSchemaDefinition } from './schemaDefinition';
 import { serviceOfSide } from './schemaName';
@@ -1022,9 +1023,10 @@ export class ZenohClient implements IProtocolClient {
         };
 
         ws.onerror = (event: Event) => {
-          const detail =
-            (event as Event & { message?: string }).message ??
-            'Handshake failed or connection rejected by the router';
+          const detail = socketErrorText(
+            event,
+            'Handshake failed or connection rejected by the router',
+          );
           this.log(`WebSocket error: ${detail}`);
           if (this.ws !== ws) return;
           this.handleConnectionError(new Error(`WebSocket error: ${detail}`));
@@ -1945,7 +1947,17 @@ export class ZenohClient implements IProtocolClient {
       this.controlOutbox.enqueue({ pub, data });
       return;
     }
-    this.sendPublish(pub, data, 'throw');
+    // After a control publish still pending on this publisher (see
+    // ControlOutbox.sendDirect).
+    this.controlOutbox.sendDirect(
+      pub,
+      () => this.sendPublish(pub, data, 'throw'),
+      (err) =>
+        this.logger.error(
+          `[ZenohClient] A pending publish on "${topic}" could not be sent: ` +
+            (err instanceof Error ? err.message : String(err)),
+        ),
+    );
   }
 
   ensureAdvertised(topic: string, schemaName: string): void {
