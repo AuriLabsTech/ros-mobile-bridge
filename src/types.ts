@@ -935,7 +935,11 @@ export interface RobotTimeStatus {
  * - `'helper-missing'`: a helper the transport depends on is not answering.
  *   On rosbridge, that is the `rosapi` node: it has stopped while the bridge
  *   stays up. Restart the bridge, or launch it with `respawn:=true` so rosapi
- *   comes back on its own.
+ *   comes back on its own. The other cause is a rosapi the client cannot find:
+ *   it runs in a ROS namespace the bridge does not share, its node was
+ *   renamed, or it shares the bridge's namespace and the bridge's
+ *   `services_glob` does not list `rosapi/*`. Launch both nodes in one
+ *   namespace, under their default names.
  * - `'not-offered'`: the server was launched without the feature, such as a
  *   Foxglove bridge whose `capabilities` lack `services`. Relaunch it with the
  *   feature on.
@@ -2078,7 +2082,10 @@ export interface IProtocolClient {
    *
    * On rosbridge the list is a `/rosapi/services` call, which
    * `options.timeoutMs` bounds; a read that times out also rejects as
-   * `'discovery-unavailable'`, with the timeout as `cause`. On Foxglove
+   * `'discovery-unavailable'`, with the timeout as `cause`. When the robot
+   * says rosapi is not at that name and none is known yet, the call also
+   * waits for the client to try the other one ({@link getDiscoveryState}),
+   * within the same `timeoutMs`, or up to 5 s without one. On Foxglove
    * WebSocket the bridge pushes the list and the option has no request to
    * bound: right after `connect()` the call waits for the first list, up to
    * 2 s whatever `timeoutMs` says.
@@ -2349,6 +2356,15 @@ export interface IProtocolClient {
    *   the topics state clears when `getAvailableTopics()` reads again, and
    *   the services state when the client reconnects, since services have no
    *   read of their own.
+   *
+   *   The client asks rosapi at `/rosapi/...` first. When the robot says that
+   *   name does not exist, as on a bridge launched in a ROS namespace, it
+   *   tries `rosapi/...`, which the bridge resolves in its own namespace, and
+   *   uses the name that answers for the rest of the connection. Until one
+   *   answers, `getAvailableTopics()`, `getParameterNodes()`,
+   *   `getTopicEndpoints()` and `getSchemaDefinition()` wait up to 5 s for
+   *   that second name before they give up. A `callService()` you make to
+   *   `/rosapi/...` is sent as written.
    * - **Foxglove WebSocket:** both lists are `'unknown'` until the handshake
    *   completes (the bridge's `serverInfo`, then its first `advertise`), by
    *   which time the status is `'connected'`. Then topics are `'available'`.

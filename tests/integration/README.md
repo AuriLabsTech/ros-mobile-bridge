@@ -93,6 +93,8 @@ its strings hold no hostname, user name or local path.
   RMB-51), observed through `getSubscriptionState`.
 - Hinted subscribe (`SubscribeOptions.schemaName`) on a not-yet-published
   topic.
+- Discovery on a rosbridge launched in a ROS namespace, whose rosapi answers
+  at `/robot1/rosapi/...` from Jazzy on.
 - Aborting a connection attempt against a real server (`ConnectOptions.signal`).
 - Protobuf decoding against a real Foxglove SDK server: the SDK's own
   `CompressedImage` and `FrameTransform` channels, decoded from the
@@ -115,6 +117,10 @@ its strings hold no hostname, user name or local path.
   A third on port 8768 leaves `clientPublish` and `services` out of its
   `capabilities`, the setup of a robot that lets an app watch but not
   command; the suite's `'not-offered'` services test relies on it.
+- `rosapiName.test.ts` starts and stops a second `rosbridge_server` itself,
+  in the namespace `robot1` on port 9091 (`namespaced_bridge_launch.py`). It
+  runs on ROS domain 18: on the fixture's own domain the client would find
+  the first bridge's rosapi at `/rosapi/` and never look for the prefixed one.
 - Under `RMB_RMW=rmw_zenoh_cpp` the container first starts the distro's own
   `rmw_zenohd`, the router every node discovers through, so the bridges,
   `/chatter` and the fixture's services all run on a Zenoh graph. The router

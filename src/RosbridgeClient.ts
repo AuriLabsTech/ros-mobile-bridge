@@ -90,6 +90,7 @@ import { FragmentAssembler } from './rosbridgeFragments';
 import { ControlOutbox } from './ControlOutbox';
 import { PendingCalls } from './PendingCalls';
 import { LatencyProbe, type LatencyProbeAttempt } from './LatencyProbe';
+import { isRosapiRefusal, RosapiName, type RosapiCall } from './RosapiName';
 import { ReconnectCycle } from './ReconnectCycle';
 import { getMaxLagMs, setModeGetter } from './EventLoopMonitor';
 import { matchesSchema } from './schemaName';
@@ -150,13 +151,6 @@ const SERVICE_CALL_TIMEOUT_MS = 30_000;
 const TEARDOWN_FENCE_TIMEOUT_MS = 2_000;
 
 /**
- * The cheapest call rosapi answers, shared by the latency probe and the
- * teardown fence so the two cannot drift apart: a server that blocks it
- * blocks both, which is what each one's failure handling assumes.
- */
-const ROSAPI_GET_TIME = '/rosapi/get_time';
-
-/**
  * The wire timeout on each `rosapi` question of a topic-endpoints lookup.
  * rosbridge's own service timeout is 5 s, and under node churn the lab saw
  * answers take longer than that; a question that slow ends the lookup rather
@@ -170,16 +164,6 @@ const ROSAPI_LOOKUP_TIMEOUT_MS = 5_000;
  * missed rosbridge's 1.0 s readiness wait answers on the second ask.
  */
 const ROSAPI_CONFIRM_DELAY_MS = 2_000;
-
-/**
- * Whether a failed answer is rosapi saying the service is missing from the
- * bridge's graph: "Service /rosapi/... does not exist". rosbridge's own
- * "Timeout exceeded" reply is a timeout, never a refusal (ADR 0034, amendment
- * 2026-11-13), and only names under `/rosapi/` count.
- */
-function isRosapiRefusal(service: string, errorMessage: string): boolean {
-  return service.startsWith('/rosapi/') && errorMessage.includes('does not exist');
-}
 
 /**
  * Whether a failed answer is rosbridge's own "Timeout exceeded while waiting
@@ -196,7 +180,7 @@ function errorText(err: unknown): string {
 
 /** One `rosapi` question of a topic-endpoints lookup. */
 type RosapiAsk = (
-  service: string,
+  call: RosapiCall,
   args: Record<string, unknown>,
 ) => Promise<Record<string, unknown>>;
 
@@ -218,9 +202,9 @@ async function fillEndpoints(
       entry.subscribers = [];
       continue;
     }
-    const pubs = await ask('/rosapi/publishers', { topic: entry.topic });
+    const pubs = await ask('publishers', { topic: entry.topic });
     entry.publishers = withoutBridge(stringList(pubs.publishers), bridgeIds);
-    const subs = await ask('/rosapi/subscribers', { topic: entry.topic });
+    const subs = await ask('subscribers', { topic: entry.topic });
     entry.subscribers = withoutBridge(stringList(subs.subscribers), bridgeIds);
   }
 }
@@ -440,7 +424,7 @@ export class RosbridgeClient implements IProtocolClient {
     this.discoveryRefreshMs = options?.discoveryRefreshMs ?? DEFAULT_BACKGROUND_INTERVAL_MS;
     this.latencyProbe = new LatencyProbe({
       intervalMs: options?.latencyProbeMs ?? DEFAULT_BACKGROUND_INTERVAL_MS,
-      label: `via ${ROSAPI_GET_TIME}`,
+      label: 'via /rosapi/get_time',
       silenceHint: 'a restrictive services_glob dropped the call',
       send: (attempt) => this.sendLatencyProbe(attempt),
       log: (line) => this.log(line),
@@ -534,6 +518,12 @@ export class RosbridgeClient implements IProtocolClient {
   // most one at a time, so refusals arriving meanwhile add nothing.
   private rosapiConfirmTimer: ReturnType<typeof setTimeout> | null = null;
   private rosapiConfirmInFlight = false;
+
+  /** The name rosapi answers under, for every call the client makes itself. */
+  private readonly rosapi = new RosapiName({
+    ask: (service) => this.askRosapiName(service),
+    onFound: () => this.rosapiFound(),
+  });
 
   // In-flight goal dispatches, keyed by the client-invented op `id` — the
   // only correlation mechanism the wire provides (`action_result` and
@@ -776,9 +766,10 @@ export class RosbridgeClient implements IProtocolClient {
   /** Write one fence and resolve true on its answer, false at `timeoutMs`. */
   private sendFence(timeoutMs: number): Promise<boolean> {
     const id = `teardown_fence:${++this.serviceCallCounter}`;
+    const service = this.rosapi.service('get_time');
     return new Promise((resolve) => {
       // Any answer counts, a failure frame or the close included.
-      this.issueServiceCall({ id, service: ROSAPI_GET_TIME, args: {} }, timeoutMs, null, {
+      this.issueServiceCall({ id, service, args: {} }, timeoutMs, null, {
         resolve: () => resolve(true),
         reject: () => resolve(true),
         onTimeout: () => resolve(false),
@@ -813,7 +804,7 @@ export class RosbridgeClient implements IProtocolClient {
     }
 
     try {
-      const result = await this.callService('/rosapi/topics', {});
+      const result = await this.callRosapi('topics', {});
       this.applyTopicsRead(this.topicsResultToInfos(result));
       return this.topicsWithSource();
     } catch (err) {
@@ -867,7 +858,7 @@ export class RosbridgeClient implements IProtocolClient {
     const ask = this.rosapiAsker(socket);
 
     const listed = await this.lookupStep(socket, '/rosapi/topics', async () =>
-      this.topicsResultToInfos(await ask('/rosapi/topics', {})),
+      this.topicsResultToInfos(await ask('topics', {})),
     );
     if (!listed) return notKnown(named ?? this.discoveredTopics.map((t) => t.topic).sort());
     const answer = notKnown(named ?? listed.map((t) => t.topic).sort());
@@ -884,7 +875,7 @@ export class RosbridgeClient implements IProtocolClient {
   }
 
   /**
-   * A `callService` for one lookup's questions, with the lookup's timeout. A
+   * A `callRosapi` for one lookup's questions, with the lookup's timeout. A
    * lookup whose connection ended or changed discards what it learned and
    * rejects with "Not connected", whatever the call in flight answered.
    */
@@ -892,10 +883,10 @@ export class RosbridgeClient implements IProtocolClient {
     const ensureSameConnection = (): void => {
       if (!this.isOn(socket)) throw new Error('Not connected');
     };
-    return async (service, args) => {
+    return async (call, args) => {
       ensureSameConnection();
-      const result = await this.requestService(
-        service,
+      const result = await this.callRosapi(
+        call,
         args,
         { timeoutMs: ROSAPI_LOOKUP_TIMEOUT_MS },
         false,
@@ -948,7 +939,7 @@ export class RosbridgeClient implements IProtocolClient {
     }
     const ids = new Set<string>();
     for (const counter of counters) {
-      const result = await ask('/rosapi/publishers', { topic: counter.topic });
+      const result = await ask('publishers', { topic: counter.topic });
       for (const id of stringList(result.publishers)) ids.add(id);
     }
     return ids;
@@ -1091,7 +1082,7 @@ export class RosbridgeClient implements IProtocolClient {
    */
   private rediscoverTopics(attemptsLeft: number): void {
     if (!this.ws || !this.isConnected) return;
-    this.callService('/rosapi/topics', {})
+    this.readRosapiList('topics')
       .then((result) => {
         if (!this.isConnected) return;
         const next = this.topicsResultToInfos(result);
@@ -1149,7 +1140,7 @@ export class RosbridgeClient implements IProtocolClient {
       // (the answer waits on reading files on the robot, ADR 0016), and an
       // answer from a connection that has since changed is dropped.
       const ask = this.rosapiAsker(this.ws);
-      const robot = rawTypesDefinition(await ask('/rosapi/topics_and_raw_types', {}), schemaName);
+      const robot = rawTypesDefinition(await ask('topics_and_raw_types', {}), schemaName);
       return robot ?? fromLocal();
     } catch {
       return fromLocal();
@@ -1419,6 +1410,79 @@ export class RosbridgeClient implements IProtocolClient {
     });
   }
 
+  /**
+   * One of the client's own list reads, on connect or from a poll, under the
+   * name rosapi answers to (ADR 0040). A refusal rejects at once: the caller
+   * has its own retry, and {@link rosapiFound} reads both lists again.
+   */
+  private readRosapiList(list: DiscoveryList): Promise<Record<string, unknown>> {
+    return this.requestService(this.rosapi.service(list), {}, undefined, true);
+  }
+
+  /**
+   * One rosapi call the app is waiting on, under the name rosapi answers to
+   * (ADR 0040). A call refused while no name is known waits until one is, and
+   * is then made once more; otherwise it rejects with its own refusal. The
+   * wait ends with the trial, and with `timeoutMs`, which covers the first
+   * call, the wait and the repeat together.
+   *
+   * Not repeated while a `disconnect()` waits for its fence: a frame behind
+   * the fence would cost another one.
+   */
+  private async callRosapi(
+    call: RosapiCall,
+    request: Record<string, unknown>,
+    options?: CallServiceOptions,
+    sample = true,
+  ): Promise<Record<string, unknown>> {
+    const socket = this.ws;
+    const wasKnown = this.rosapi.known;
+    const asked = this.rosapi.service(call);
+    const startedAt = Date.now();
+    const timeoutMs = options?.timeoutMs;
+    const left = (): number =>
+      timeoutMs === undefined ? Infinity : timeoutMs - (Date.now() - startedAt);
+    try {
+      return await this.requestService(asked, request, options, sample);
+    } catch (err) {
+      if (wasKnown || !isRosapiRefusal(asked, errorText(err)) || left() <= 0) throw err;
+      await this.rosapi.settled(Math.min(left(), ROSAPI_LOOKUP_TIMEOUT_MS));
+      if (!this.isOn(socket)) throw new Error('Connection closed');
+      if (!this.rosapi.known || this.disconnecting || left() <= 0) throw err;
+      const rest = timeoutMs === undefined ? options : { ...options, timeoutMs: left() };
+      return this.requestService(this.rosapi.service(call), request, rest, sample);
+    }
+  }
+
+  /** Ask rosapi's clock under `service`: whether it answered. */
+  private askRosapiName(service: string): Promise<boolean> {
+    const id = `rosapi_name:${++this.serviceCallCounter}`;
+    return new Promise<boolean>((resolve) => {
+      this.issueServiceCall({ id, service, args: {} }, ROSAPI_LOOKUP_TIMEOUT_MS, null, {
+        resolve: () => resolve(true),
+        reject: () => resolve(false),
+        onTimeout: () => resolve(false),
+      });
+    }).catch(() => false); // a socket whose send throws gives no answer either
+  }
+
+  /**
+   * A trial found rosapi under the name relative to the bridge: do again what
+   * the refusals under the usual name ended. Neither list has been read on
+   * this connection yet, so both are, as on connect; the latency probe starts
+   * afresh; a confirming ask still waiting has nothing left to confirm.
+   */
+  private rosapiFound(): void {
+    if (this.disconnecting) return;
+    this.stopRosapiConfirm();
+    this.latencyProbe.start();
+    this.stopTopicsRetry();
+    void this.discoverServices();
+    this.rediscoverTopics(TOPICS_REDISCOVERY_ATTEMPTS);
+    const name = this.rosapi.service('get_time');
+    this.log(`rosapi answers as "${name}", not under "/rosapi/"; using that name.`);
+  }
+
   sendActionGoal(
     action: string,
     actionType: string,
@@ -1496,7 +1560,7 @@ export class RosbridgeClient implements IProtocolClient {
     serviceNames: async (options) => {
       if (!this.ws || !this.isConnected) throw new Error('Not connected');
       try {
-        const result = await this.callService('/rosapi/services', {}, options);
+        const result = await this.callRosapi('services', {}, options);
         return stringList(result.services);
       } catch (err) {
         // A connection lost meanwhile is that, not a robot without rosapi.
@@ -1557,7 +1621,7 @@ export class RosbridgeClient implements IProtocolClient {
   private async discoverServices(): Promise<void> {
     if (!this.isConnected) return;
     try {
-      const result = await this.callService('/rosapi/services', {});
+      const result = await this.readRosapiList('services');
       // A listener may have disconnected while the answer was on its way.
       if (!this.isConnected) return;
       const names: string[] = (result.services as string[]) ?? [];
@@ -1634,7 +1698,7 @@ export class RosbridgeClient implements IProtocolClient {
   private async pollTopics(): Promise<void> {
     if (!this.ws || !this.isConnected) return;
     try {
-      const result = await this.callService('/rosapi/topics', {});
+      const result = await this.readRosapiList('topics');
       if (!this.isConnected) return;
       const next = this.topicsResultToInfos(result);
       // Only apply a non-empty result. An empty mid-session read is almost
@@ -2381,6 +2445,7 @@ export class RosbridgeClient implements IProtocolClient {
 
     if (success) {
       const values = (msg.values ?? {}) as Record<string, unknown>;
+      this.rosapi.answered(pending.service);
       pending.resolve(values);
     } else {
       if (isRosapiRefusal(pending.service, errorMsg)) this.noteRosapiRefusal();
@@ -2391,14 +2456,22 @@ export class RosbridgeClient implements IProtocolClient {
   // ── Private: discovery state (ADR 0034) ────────────────────────────────
 
   /**
-   * A `/rosapi/*` call answered "does not exist". One refusal is not enough
-   * (a busy rosapi can miss rosbridge's 1.0 s readiness wait), so ask
-   * `/rosapi/get_time` once, {@link ROSAPI_CONFIRM_DELAY_MS} later; only a
-   * second refusal marks the lists (decision 5). Nothing is asked while a
-   * confirmation is pending, or once both lists are already marked: a dead
-   * rosapi then costs the refresh's own refused call and nothing more.
+   * A rosapi call answered "does not exist". While no name of rosapi's is
+   * known, the other name is tried (ADR 0040).
+   *
+   * One refusal is not enough to mark the lists (a busy rosapi can miss
+   * rosbridge's 1.0 s readiness wait), so ask `get_time` once,
+   * {@link ROSAPI_CONFIRM_DELAY_MS} later; only a second refusal marks them
+   * (decision 5), without waiting for a trial that gets no reply. Nothing is
+   * confirmed while a confirmation is pending, or once both lists are already
+   * marked: a dead rosapi then costs the refresh's own refused call, plus the
+   * trial when no name was ever found.
+   *
+   * Nothing is asked while a `disconnect()` waits for its fence.
    */
   private noteRosapiRefusal(): void {
+    if (this.disconnecting) return;
+    this.rosapi.refused();
     if (this.rosapiConfirmTimer || this.rosapiConfirmInFlight) return;
     if (this.rosapiMarkedGone()) return;
     this.rosapiConfirmTimer = setTimeout(() => {
@@ -2411,30 +2484,26 @@ export class RosbridgeClient implements IProtocolClient {
     if (!this.ws || this.status !== 'connected') return;
     this.rosapiConfirmInFlight = true;
     const id = `discovery_confirm:${++this.serviceCallCounter}`;
+    const service = this.rosapi.service('get_time');
     const settle = (): boolean => {
       // A confirmation cut short by a disconnect belongs to no connection.
       const current = this.rosapiConfirmInFlight;
       this.rosapiConfirmInFlight = false;
       return current;
     };
-    this.issueServiceCall(
-      { id, service: ROSAPI_GET_TIME, args: {} },
-      ROSAPI_LOOKUP_TIMEOUT_MS,
-      null,
-      {
-        resolve: () => {
-          settle();
-        },
-        reject: (err) => {
-          if (!settle() || !isRosapiRefusal(ROSAPI_GET_TIME, err.message)) return;
-          const gone = { state: 'unavailable', reason: 'helper-missing' } as const;
-          this.discovery.set({ topics: gone, services: gone });
-        },
-        onTimeout: () => {
-          settle();
-        },
+    this.issueServiceCall({ id, service, args: {} }, ROSAPI_LOOKUP_TIMEOUT_MS, null, {
+      resolve: () => {
+        settle();
       },
-    );
+      reject: (err) => {
+        if (!settle() || !isRosapiRefusal(service, err.message)) return;
+        const gone = { state: 'unavailable', reason: 'helper-missing' } as const;
+        this.discovery.set({ topics: gone, services: gone });
+      },
+      onTimeout: () => {
+        settle();
+      },
+    });
   }
 
   /**
@@ -2584,15 +2653,17 @@ export class RosbridgeClient implements IProtocolClient {
     // through the function returned below. No `reportLatency` either:
     // `handleServiceResponse` reports the probe's response frame as it does
     // any call's, and skips rosbridge's own "Timeout exceeded" for both.
-    this.issueServiceCall({ id, service: ROSAPI_GET_TIME, args: {} }, null, Date.now(), {
+    const service = this.rosapi.service('get_time');
+    this.issueServiceCall({ id, service, args: {} }, null, Date.now(), {
       resolve: () => attempt.answered(),
       // Only "does not exist" says every retry will be refused too. rosbridge's
       // own "Timeout exceeded" says rosapi gave no answer, so it is left to
       // the probe's wait to count as a miss: a robot whose
       // `default_call_service_timeout` is under 5 s sends it inside that wait.
       // Any other failure frame is the server answering: a round trip.
+      // Finding rosapi under its other name starts a stopped probe again.
       reject: (err) => {
-        if (isRosapiRefusal(ROSAPI_GET_TIME, err.message)) attempt.refused(err.message);
+        if (isRosapiRefusal(service, err.message)) attempt.refused(err.message);
         else if (!isRosbridgeTimeout(err.message)) attempt.answered();
       },
       onTimeout: () => {},
@@ -2627,6 +2698,7 @@ export class RosbridgeClient implements IProtocolClient {
     this.latencyProbe.stop();
     this.stopRosapiConfirm();
     this.pendingServiceCalls.rejectAll('Connection closed');
+    this.rosapi.reset();
 
     // Dispatch correlation is connection-scoped: the per-connection handler
     // server-side owns the goal, so once this connection ends the terminal

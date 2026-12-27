@@ -13,6 +13,8 @@ services:
       # Container ports only; the host side is ephemeral so parallel CI jobs
       # and local runs never collide. Tests resolve the mapping at startup.
       - '9090'
+      # The namespaced rosbridge, up only while rosapiName.test.ts runs.
+      - '9091'
       - '8765'
       - '8766'
       - '8767'
