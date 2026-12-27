@@ -49,7 +49,12 @@ after another, and prints one result line for each. Each takes about two
 minutes once its image is built, so the whole matrix takes about 22 minutes:
 start it in the background. Stopping it (Ctrl-C, or SIGTERM to the script or
 its process group) stops the combination in progress and takes its fixture
-down; with `RMB_INTEGRATION_KEEP=1` that fixture stays up.
+down; with `RMB_INTEGRATION_KEEP=1` that fixture stays up. To run less of it,
+name one middleware, pass arguments for Vitest, or both:
+
+```bash
+RMB_MATRIX_RMW=rmw_zenoh_cpp npm run test:integration:matrix -- tests/integration/parameters.test.ts
+```
 
 To compare a commit and its parent in CI, re-run one, wait for it, then the
 other: two re-runs on `main` at once cancel each other (the workflow's

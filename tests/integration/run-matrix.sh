@@ -2,7 +2,10 @@
 # Runs the integration suite on every combination CI runs, one after
 # another, and prints one result line per combination.
 #
-# Usage: npm run test:integration:matrix
+# Usage: npm run test:integration:matrix [-- <vitest arguments>]
+#
+# The arguments go to every run, for example one test file. With RMB_MATRIX_RMW
+# set to a middleware (rmw_zenoh_cpp), only its combinations run.
 #
 # Distros come from docker/bridge-versions.lock, each on the default
 # middleware and on Zenoh. Cyclone DDS runs on Jazzy only, as in the
@@ -83,16 +86,20 @@ for distro in $(awk '$2 == "base" { print $1 }' "$lock"); do
   combos+=("$distro rmw_zenoh_cpp")
 done
 
+only="${RMB_MATRIX_RMW:-}"
 failed=0
+ran=0
 for combo in "${combos[@]}"; do
   read -r distro rmw <<<"$combo"
+  [ -z "$only" ] || [ "$rmw" = "$only" ] || continue
+  ran=1
   log="$logs/$distro-$rmw.log"
   load_snapshot start >"$logs/$distro-$rmw.load.log"
   # In the background and waited on, so a stop is handled at once rather
   # than when the row ends.
   run_distro="$distro"
   run_rmw="$rmw"
-  RMB_ROS_DISTRO="$distro" RMB_RMW="$rmw" npm run --silent test:integration >"$log" 2>&1 &
+  RMB_ROS_DISTRO="$distro" RMB_RMW="$rmw" npm run --silent test:integration -- "$@" >"$log" 2>&1 &
   run_pid=$!
   if wait "$run_pid"; then
     result="ok  "
@@ -113,4 +120,9 @@ for combo in "${combos[@]}"; do
   printf '%s %-8s %-19s %s\n' "$result" "$distro" "$rmw" "${summary:-no test summary, see $log}"
 done
 
+if [ "$ran" = 0 ]; then
+  echo "run-matrix.sh: no combination runs on \"$only\"; RMB_MATRIX_RMW is one of:" \
+    "$(printf '%s\n' "${combos[@]}" | awk '{ print $2 }' | sort -u | xargs)" >&2
+  exit 1
+fi
 exit "$failed"
