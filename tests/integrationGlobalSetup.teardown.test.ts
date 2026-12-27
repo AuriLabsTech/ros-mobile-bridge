@@ -20,6 +20,7 @@ const fixture = vi.hoisted(() => ({
   composeDown: vi.fn(async () => {}),
   composeUp: vi.fn(async () => {}),
   mappedPort: vi.fn(async (_containerPort: number, _timeoutMs?: number) => 1),
+  stopOtherDomains: vi.fn(async (): Promise<string[]> => []),
 }));
 
 vi.mock('./integration/helpers/fixture', () => fixture);

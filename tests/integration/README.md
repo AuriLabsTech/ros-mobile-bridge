@@ -126,6 +126,10 @@ its strings hold no hostname, user name or local path.
   in the namespace `robot1` on port 9091 (`namespaced_bridge_launch.py`). It
   runs on ROS domain 18: on the fixture's own domain the client would find
   the first bridge's rosapi at `/rosapi/` and never look for the prefixed one.
+- A test that starts nodes on a domain of its own calls `stopOtherDomains()`
+  when it is done. `setup.ts` checks after every file and fails the one that
+  left a process there: under Zenoh all domains share the router, and one
+  leftover node breaks every later test of the Zenoh client.
 - Under `RMB_RMW=rmw_zenoh_cpp` the container first starts the distro's own
   `rmw_zenohd`, the router every node discovers through, so the bridges,
   `/chatter` and the fixture's services all run on a Zenoh graph. The router

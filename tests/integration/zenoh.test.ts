@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { afterEach, beforeEach, describe, expect, inject, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, inject, it, onTestFinished } from 'vitest';
 import { ZenohClient } from '../../src/ZenohClient';
 import { RobotTimeUnknownError } from '../../src/errors';
 import { ROBOT_NOW } from '../../src/robotTime';
@@ -16,6 +16,7 @@ import {
   startInBridge,
   startPublisher,
   stopInBridge,
+  stopOtherDomains,
   stopPublisher,
 } from './helpers/fixture';
 import { startLinkRelay, type LinkRelay } from './helpers/linkRelay';
@@ -242,6 +243,11 @@ describe.runIf(RMW === 'rmw_zenoh_cpp')('ZenohClient graph against rmw_zenohd', 
   }, 40_000);
 
   it('stays on domain 17 when a node on another domain shares the router, and warns once naming it', async () => {
+    // Runs after the afterEach, whose `stopInBridge` does not wait: the next
+    // test's client must not find domain 3 still there.
+    onTestFinished(async () => {
+      await stopOtherDomains();
+    });
     const client = await connectedWithLists();
     await startInBridge(
       "ROS_DOMAIN_ID=3 exec ros2 topic pub -r 2 /zenoh_graph_dom3 std_msgs/msg/String '{data: x}'",

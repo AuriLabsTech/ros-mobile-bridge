@@ -1,7 +1,13 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { RosbridgeClient } from '../../src/RosbridgeClient';
 import type { DiscoveryState } from '../../src/types';
-import { execInBridge, mappedPort, startInBridge, stopInBridge } from './helpers/fixture';
+import {
+  execInBridge,
+  mappedPort,
+  startInBridge,
+  stopInBridge,
+  stopOtherDomains,
+} from './helpers/fixture';
 import { waitFor } from './helpers/wait';
 
 /**
@@ -52,18 +58,9 @@ describe('RosbridgeClient on a rosbridge launched in a namespace (ADR 0040)', ()
     for (const client of clients.splice(0)) await client.disconnect();
   });
 
-  // Everything on domain 18 goes, the daemon `ros2 service list` leaves behind
-  // included, and is gone before the next file runs. Under Zenoh every domain
-  // shares the fixture's router: one node left here makes ZenohClient see two
-  // domains, use neither, and fail every later test of its own (2026-12-27).
   afterAll(async () => {
-    await execInBridge(
-      'left() { grep -lzx ROS_DOMAIN_ID=18 /proc/[0-9]*/environ 2>/dev/null | cut -d/ -f3; }; ' +
-        'for sig in TERM KILL; do kill -$sig $(left) 2>/dev/null; ' +
-        'for _ in $(seq 20); do [ -z "$(left)" ] && exit 0; sleep 0.25; done; done; ' +
-        'echo "still on domain 18: $(left)" >&2; exit 1',
-    );
-  }, 30_000);
+    await stopOtherDomains();
+  });
 
   function makeClient(discoveryRefreshMs: number): {
     client: RosbridgeClient;
