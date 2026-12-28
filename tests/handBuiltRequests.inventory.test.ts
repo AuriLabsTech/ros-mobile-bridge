@@ -385,7 +385,7 @@ describe('hand-built request inventory', () => {
         expectShapeMatches(parseRosMsgDef(schema, { ros2: true }), payload, `service ${serviceId}`);
       }
 
-      client.disconnect();
+      await client.disconnect();
     });
 
     it('the check is not vacuous: the shape this library shipped until 0.1.12 fails it', () => {

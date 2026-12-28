@@ -154,7 +154,7 @@ describe('FoxgloveClient send-goal request shape', () => {
       // Nothing is smuggled in under a `goal` key.
       expect(decoded.goal).toBeUndefined();
 
-      client.disconnect();
+      await client.disconnect();
     });
   }
 
@@ -198,7 +198,7 @@ describe('FoxgloveClient send-goal request shape', () => {
 
     expect(decoded.goal).toEqual({ target_id: 42, label: 'bay-3' });
 
-    client.disconnect();
+    await client.disconnect();
   });
 
   it('nests the goal for a ros2idl schema whose first definition is a constants module', async () => {
@@ -276,7 +276,7 @@ describe('FoxgloveClient send-goal request shape', () => {
 
     expect(decoded.goal).toEqual({ target_id: 42, label: 'bay-3' });
 
-    client.disconnect();
+    await client.disconnect();
   });
 
   /**
@@ -366,7 +366,7 @@ describe('FoxgloveClient send-goal request shape', () => {
     expect(decoded.planner_id).not.toBe('');
     expect(decoded.goal).toEqual(goal.goal);
 
-    client.disconnect();
+    await client.disconnect();
   });
 
   /**
@@ -428,7 +428,7 @@ describe('FoxgloveClient send-goal request shape', () => {
     expect(warned).toContain('goal_id');
     expect(warned).toContain('/dock');
 
-    client.disconnect();
+    await client.disconnect();
   });
 
   it('writes the declared defaults, not the caller values, when the shape is wrong (regression rationale)', () => {
