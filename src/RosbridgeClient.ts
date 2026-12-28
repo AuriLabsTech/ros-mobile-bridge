@@ -73,6 +73,7 @@ import { CircuitBreaker, DEFAULT_BREAKER_CONFIG } from './CircuitBreaker';
 import {
   ActionGoalError,
   connectAbortReason,
+  DiscoveryUnavailableError,
   ParameterServiceError,
   ProtocolMismatchError,
   validateBackgroundIntervalMs,
@@ -86,6 +87,7 @@ import { withSource } from './topicSource';
 import { connectAfterDisconnect } from './connectAfterDisconnect';
 import * as parameters from './parameters';
 import type { ParameterPort } from './parameters';
+import { readActionType, type ActionTypePort } from './rosbridgeActionType';
 import { FragmentAssembler } from './rosbridgeFragments';
 import { ControlOutbox } from './ControlOutbox';
 import { PendingCalls } from './PendingCalls';
@@ -159,6 +161,12 @@ const TEARDOWN_FENCE_TIMEOUT_MS = 2_000;
 const ROSAPI_LOOKUP_TIMEOUT_MS = 5_000;
 
 /**
+ * How long `getActionType` waits for a call to be refused. rosbridge refuses
+ * within milliseconds, and an allow list that silences the call never does.
+ */
+const ACTION_TYPE_CALL_TIMEOUT_MS = 5_000;
+
+/**
  * How long after a rosapi refusal the confirming `/rosapi/get_time` ask goes
  * out (ADR 0034 decision 5). A dead rosapi refuses every time; a busy one that
  * missed rosbridge's 1.0 s readiness wait answers on the second ask.
@@ -178,7 +186,10 @@ function errorText(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
-/** One `rosapi` question of a topic-endpoints lookup. */
+/** What the ask that confirms a rosapi refusal found; see `rosapiVerdict`. */
+type RosapiVerdict = 'gone' | 'answered' | 'unsettled';
+
+/** One `rosapi` question of a lookup the app asked for. */
 type RosapiAsk = (
   call: RosapiCall,
   args: Record<string, unknown>,
@@ -518,6 +529,8 @@ export class RosbridgeClient implements IProtocolClient {
   // most one at a time, so refusals arriving meanwhile add nothing.
   private rosapiConfirmTimer: ReturnType<typeof setTimeout> | null = null;
   private rosapiConfirmInFlight = false;
+  /** Calls waiting to hear what the confirming ask finds. */
+  private readonly verdictWaiters: Array<(verdict: RosapiVerdict) => void> = [];
 
   /** The name rosapi answers under, for every call the client makes itself. */
   private readonly rosapi = new RosapiName({
@@ -700,6 +713,7 @@ export class RosbridgeClient implements IProtocolClient {
     this.stopTopicsRetry();
     this.stopWaitingRereads();
     this.stopRosapiConfirm();
+    this.stopActionTypeReads();
     try {
       try {
         await this.fenceBeforeClose();
@@ -1474,6 +1488,7 @@ export class RosbridgeClient implements IProtocolClient {
    */
   private rosapiFound(): void {
     if (this.disconnecting) return;
+    this.tellVerdict('answered');
     this.stopRosapiConfirm();
     this.latencyProbe.start();
     this.stopTopicsRetry();
@@ -1550,6 +1565,84 @@ export class RosbridgeClient implements IProtocolClient {
   onServicesChange(cb: (services: ServiceInfo[]) => void): () => void {
     return this.servicesListeners.addWithInitialCall(cb, this.getAvailableServices());
   }
+
+  // ── Action discovery (ADR 0041) ──────────────────────────────────────────
+
+  async getActionNames(): Promise<string[]> {
+    const socket = this.ws;
+    const ask = this.rosapiAsker(socket);
+    const read = async (): Promise<string[]> =>
+      stringList((await ask('action_servers', {})).action_servers).sort();
+    const refused = (err: unknown): boolean =>
+      isRosapiRefusal(this.rosapi.service('action_servers'), errorText(err));
+    try {
+      return await read();
+    } catch (err) {
+      if (!refused(err)) throw err;
+      // A busy rosapi can refuse once (ADR 0034 decision 5): wait for the
+      // confirming ask the refusal started before giving a reason.
+      const verdict = await this.rosapiVerdict();
+      if (!this.isOn(socket) || this.disconnecting) throw new Error('Not connected');
+      if (verdict === 'gone') {
+        throw new DiscoveryUnavailableError(
+          'helper-missing',
+          'The robot does not list its actions: the rosapi node is not running, or was not ' +
+            'found. Restart the bridge with rosapi beside it.',
+          err,
+        );
+      }
+      if (verdict === 'unsettled') throw err;
+    }
+    try {
+      return await read();
+    } catch (err) {
+      if (!refused(err)) throw err;
+      throw new DiscoveryUnavailableError(
+        'not-offered',
+        'The robot does not list its actions: its rosapi has no action_servers service. ' +
+          'Update rosbridge_suite on the robot.',
+        err,
+      );
+    }
+  }
+
+  async getActionType(name: string): Promise<string | null> {
+    const socket = this.ws;
+    if (!this.isOn(socket) || this.disconnecting) throw new Error('Not connected');
+    const type = await readActionType(this.actionTypePort, name);
+    if (!this.isOn(socket) || this.disconnecting) throw new Error('Not connected');
+    return type;
+  }
+
+  /** End every read of an action's type from the log; each then gives `null`. */
+  private stopActionTypeReads(): void {
+    for (const { ended } of [...this.frameListeners.values()]) ended();
+  }
+
+  private readonly actionTypePort: ActionTypePort = {
+    refusalOf: (service) =>
+      new Promise((resolve) => {
+        const id = `action_type_call:${++this.serviceCallCounter}`;
+        this.issueServiceCall({ id, service, args: {} }, ACTION_TYPE_CALL_TIMEOUT_MS, null, {
+          resolve: () => resolve(null),
+          // During a disconnect() a refusal must not start the log read.
+          reject: (err) => resolve(this.disconnecting ? null : err.message),
+          onTimeout: () => resolve(null),
+        });
+      }),
+    send: (frame) => this.send(frame),
+    appHolds: (topic) => this.activeSubscriptions.has(topic),
+    listen: (id, heard, ended) => {
+      this.frameListeners.set(id, { heard, ended });
+      return () => this.frameListeners.delete(id);
+    },
+  };
+
+  /** Reads waiting for a frame that contains their id; see `ActionTypePort.listen`. */
+  private readonly frameListeners = new Map<
+    string,
+    { heard: (frame: string) => void; ended: () => void }
+  >();
 
   // ── Parameters (ADR 0021): the shared implementation in parameters.ts ────
 
@@ -1958,6 +2051,11 @@ export class RosbridgeClient implements IProtocolClient {
    * throttle fast path sees the joined publish, not the slices.
    */
   private dispatchFrame(data: string, byteSize: number): void {
+    // Before the throttle, which may drop the one frame a read waits for.
+    for (const [id, { heard }] of this.frameListeners) {
+      if (data.includes(id)) heard(data);
+    }
+
     // Compute mode once per incoming message and forward to the inner
     // handlers so we don't call the host's `getThrottleMode` twice on the
     // fast-path → dispatch flow.
@@ -2494,16 +2592,40 @@ export class RosbridgeClient implements IProtocolClient {
     this.issueServiceCall({ id, service, args: {} }, ROSAPI_LOOKUP_TIMEOUT_MS, null, {
       resolve: () => {
         settle();
+        this.tellVerdict('answered');
       },
       reject: (err) => {
-        if (!settle() || !isRosapiRefusal(service, err.message)) return;
+        if (!settle()) return;
+        if (!isRosapiRefusal(service, err.message)) {
+          this.tellVerdict('unsettled');
+          return;
+        }
         const gone = { state: 'unavailable', reason: 'helper-missing' } as const;
         this.discovery.set({ topics: gone, services: gone });
+        this.tellVerdict('gone');
       },
       onTimeout: () => {
         settle();
+        this.tellVerdict('unsettled');
       },
     });
+  }
+
+  /**
+   * What the confirming ask after a refusal finds: rosapi is `'gone'` (at
+   * once when the lists are already marked so), it `'answered'`, or nothing
+   * was learned: no answer came, the connection ended, or no ask is due.
+   */
+  private rosapiVerdict(): Promise<RosapiVerdict> {
+    if (this.rosapiMarkedGone()) return Promise.resolve('gone');
+    if (!this.rosapiConfirmTimer && !this.rosapiConfirmInFlight) {
+      return Promise.resolve('unsettled');
+    }
+    return new Promise((resolve) => this.verdictWaiters.push(resolve));
+  }
+
+  private tellVerdict(verdict: RosapiVerdict): void {
+    for (const resolve of this.verdictWaiters.splice(0)) resolve(verdict);
   }
 
   /**
@@ -2535,6 +2657,7 @@ export class RosbridgeClient implements IProtocolClient {
       this.rosapiConfirmTimer = null;
     }
     this.rosapiConfirmInFlight = false;
+    this.tellVerdict('unsettled');
   }
 
   getDiscoveryState(): DiscoveryState {
@@ -2698,6 +2821,7 @@ export class RosbridgeClient implements IProtocolClient {
     this.latencyProbe.stop();
     this.stopRosapiConfirm();
     this.pendingServiceCalls.rejectAll('Connection closed');
+    this.stopActionTypeReads();
     this.rosapi.reset();
 
     // Dispatch correlation is connection-scoped: the per-connection handler

@@ -1935,9 +1935,10 @@ export interface IProtocolClient {
    * evidence the transport provides, and never rejects. It is prompt on
    * Foxglove WebSocket, where the dispatch response carries the flag, and
    * late on rosbridge, where the bridge does not relay it and the first
-   * feedback frame or the terminal is the evidence. Cancel-by-UUID,
-   * cancel-all, and action discovery remain reachable via `callService` on
-   * the action's services where the transport exposes them.
+   * feedback frame or the terminal is the evidence. Cancel-by-UUID and
+   * cancel-all remain reachable via `callService` on the action's services
+   * where the transport exposes them. {@link getActionNames} lists the
+   * robot's actions and {@link getActionType} gives an action's type.
    *
    * If you do call `<action>/_action/send_goal` yourself, put the goal's own
    * fields at the **root** of the request beside `goal_id`, not under a
@@ -2003,6 +2004,83 @@ export interface IProtocolClient {
     goal: Record<string, unknown>,
     options?: SendActionGoalOptions,
   ): ActionGoalHandle;
+
+  /**
+   * The names of the robot's actions (`/dock`), sorted, read when you ask and
+   * at no other time.
+   *
+   * An empty array means the robot has no actions the client can see. A list
+   * that cannot be read rejects instead, with `DiscoveryUnavailableError` and
+   * a `reason`:
+   *
+   * - `'not-offered'`: on Foxglove WebSocket, the bridge hides actions. That is
+   *   its default: relaunch it with `include_hidden:=true`, which
+   *   {@link sendActionGoal} needs too. With no action listed, the client reads
+   *   the bridge's own `include_hidden` parameter to tell a robot without
+   *   actions from a bridge that hides them. A bridge whose
+   *   `service_whitelist` or capabilities leave out its own services cannot be
+   *   asked, so it rejects even with the setting on. A bridge node renamed to
+   *   something without `foxglove_bridge` in it cannot be asked, so it rejects
+   *   too, unless a second bridge that kept the name runs on the same robot:
+   *   the client then reads that one's setting. On rosbridge, rosapi is running but has no such call.
+   * - `'helper-missing'`: on rosbridge, the rosapi node is not running or not
+   *   found ({@link DiscoveryUnavailableReason}). The client asks a second time
+   *   about 2 s after the first refusal before it says so.
+   *
+   * A lost connection or a timeout rejects with its own error. On rosbridge
+   * each question waits up to 6 s. On Foxglove WebSocket a call right after
+   * `connect()` waits for the first service list, up to 2 s, and reading
+   * `include_hidden` waits up to 5 s for the bridge nodes listed, all asked at
+   * once. On Zenoh a call right after `connect()` waits for the robot's graph,
+   * up to 30 s.
+   *
+   * On rosbridge and Foxglove WebSocket an action that a node only uses, with
+   * no server running, is listed as well. On both, an action needs its topics
+   * to be listed, so a `topics_glob` (rosbridge) or `topic_whitelist`
+   * (Foxglove) that hides those makes the list empty. A Foxglove bridge whose
+   * `service_whitelist` leaves out the actions' services while it shows their
+   * topics rejects `'not-offered'`.
+   *
+   * @example
+   * ```ts
+   * for (const name of await client.getActionNames()) {
+   *   const type = await client.getActionType(name);
+   *   console.log(name, type ?? 'type not known, ask the user');
+   * }
+   * ```
+   */
+  getActionNames(): Promise<string[]>;
+
+  /**
+   * The type of the action `name`, in the form {@link sendActionGoal} takes
+   * (`nav2_msgs/action/DockRobot`), or `null` when it is not known, which
+   * includes an action the robot does not have. Give the name as
+   * {@link getActionNames} does, with its leading slash: any other name is
+   * `null`. Ask the user for the type then. Rejects only when the client is not connected, or loses the
+   * connection while asking.
+   *
+   * On Foxglove WebSocket and Zenoh the type is read from what the robot
+   * already lists, after the same wait as {@link getActionNames}. On Foxglove
+   * it needs a bridge launched with `include_hidden:=true`, and an action
+   * whose server has stopped can keep its type there.
+   *
+   * On rosbridge no safe call returns the type, so the client reads it from
+   * the server's own error text:
+   *
+   * - Each call leaves one or more error lines in the robot's log. Ask once
+   *   per action and keep the answer.
+   * - For an action whose package has no services, the client reads the
+   *   refusal back from the robot's `/rosout` topic, usually within
+   *   milliseconds. It asks every 0.4 s, up to 9 times, and then gives `null`:
+   *   a bridge that has run for a while can stop passing its log on. This
+   *   happens on ROS 2 Humble, above all while the app itself is subscribed
+   *   to `/rosout`. An app that is subscribed to that action's feedback topic
+   *   through the same bridge can get one message twice.
+   * - A server that says nothing gives `null` after about 5 s. A
+   *   `services_glob` that does not match the action's own
+   *   `_action/get_result` service has that effect on every action.
+   */
+  getActionType(name: string): Promise<string | null>;
 
   // ── Services ────────────────────────────────────────────────────────────
 

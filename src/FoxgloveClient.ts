@@ -74,6 +74,7 @@ import { CircuitBreaker, DEFAULT_BREAKER_CONFIG } from './CircuitBreaker';
 import {
   ActionGoalError,
   connectAbortReason,
+  DiscoveryUnavailableError,
   ParameterServiceError,
   ProtocolMismatchError,
   ServiceResponseDecodeError,
@@ -81,6 +82,7 @@ import {
   validateCallServiceTimeoutMs,
 } from './errors';
 import { abandonSocket } from './abandonSocket';
+import { actionNames, actionTypeOf, isHiddenName, sendGoalService } from './actionDiscovery';
 import {
   actionNameOf,
   requestNestsGoal,
@@ -488,6 +490,12 @@ const SERVICE_LIST_WAIT_MS = 2_000;
  * missing from the map could point the evidence at another node.
  */
 const TOUCH_SETTLE_MS = 2_000;
+
+/**
+ * How long `getActionNames()` waits for the bridge's `include_hidden`
+ * parameter, asked only when no hidden name is listed (ADR 0041).
+ */
+const BRIDGE_PARAMETER_TIMEOUT_MS = 5_000;
 
 /** The id the bridge reports for an endpoint whose node name it has not resolved yet. */
 const UNRESOLVED_NODE_ID = '_NODE_NAMESPACE_UNKNOWN_/_NODE_NAME_UNKNOWN_';
@@ -2240,6 +2248,109 @@ export class FoxgloveClient implements IProtocolClient {
 
   onServicesChange(cb: (services: ServiceInfo[]) => void): () => void {
     return this.servicesListeners.addWithInitialCall(cb, this.getAvailableServices());
+  }
+
+  // ── Action discovery (ADR 0041) ──────────────────────────────────────────
+
+  async getActionNames(): Promise<string[]> {
+    await this.listedForActions();
+    const socket = this.ws;
+    let hiddenShown = this.listsHiddenNames();
+    if (!hiddenShown) {
+      const ensureSameConnection = (): void => {
+        if (this.ws !== socket || this.status !== 'connected') throw new Error('Not connected');
+      };
+      hiddenShown = await this.bridgeShowsHiddenNames().catch((err: unknown) => {
+        ensureSameConnection();
+        throw err;
+      });
+      ensureSameConnection();
+    }
+    // Read after the bridge was asked: an action may have appeared meanwhile.
+    // The bridge keeps listing the services of a server that stopped and
+    // withdraws its topics, and a goal needs the status topic anyway.
+    const offered = actionNames(this.availableServices.keys());
+    const names = offered.filter((name) => this.topicToChannelId.has(`${name}/_action/status`));
+    if (names.length > 0) return names;
+    // A node that serves or uses an action has both, so a status topic alone
+    // means that the services were filtered out, not that there is no action.
+    // A feedback topic alone does not: a subscriber keeps it after the server
+    // stopped. Nor does either with a send_goal service listed.
+    if (
+      offered.length === 0 &&
+      Array.from(this.channels.values()).some((c) => c.topic.endsWith('/_action/status'))
+    ) {
+      throw new DiscoveryUnavailableError(
+        'not-offered',
+        "The Foxglove bridge lists action topics and not the actions' services. Check its " +
+          'service_whitelist, and that its capabilities include services.',
+      );
+    }
+    if (hiddenShown) return names;
+    throw new DiscoveryUnavailableError(
+      'not-offered',
+      'The Foxglove bridge does not list actions. Launch it with include_hidden:=true. If it ' +
+        "already is, the bridge's own parameter could not be read: check its node name, its " +
+        'service_whitelist, and that its capabilities include services.',
+    );
+  }
+
+  async getActionType(name: string): Promise<string | null> {
+    await this.listedForActions();
+    const service = this.availableServices.get(sendGoalService(name));
+    return service ? actionTypeOf(service.type) : null;
+  }
+
+  /** The bridge's first service list is in, or its wait is over (2 s). */
+  private async listedForActions(): Promise<void> {
+    await this.firstServiceList();
+    if (!this.ws || this.status !== 'connected') throw new Error('Not connected');
+  }
+
+  /**
+   * Whether a listed name is one ROS hides, which only `include_hidden:=true`
+   * shows. Without a service list no topic counts: the action names come from
+   * the services, so their absence there would say nothing.
+   */
+  private listsHiddenNames(): boolean {
+    if (this.availableServices.size === 0) return false;
+    for (const name of this.availableServices.keys()) if (isHiddenName(name)) return true;
+    for (const channel of this.channels.values()) if (isHiddenName(channel.topic)) return true;
+    return false;
+  }
+
+  /**
+   * Whether the bridge says it lists hidden names: a robot without actions
+   * may have none, and its lists then look like those of a bridge that hides
+   * them. The bridge's own node is found by the name its launch file gives it.
+   * With two such nodes the client cannot tell which one it talks to
+   * (`serverInfo.name` is empty on current bridges), so all that answer must
+   * agree. One that does not is taken for a stopped node, whose services the
+   * bridge keeps listing. A renamed bridge beside one of them is not seen.
+   * Rejects when none answers.
+   */
+  private async bridgeShowsHiddenNames(): Promise<boolean> {
+    const suffix = '/get_parameters';
+    const nodes = Array.from(this.availableServices.keys())
+      .filter((name) => name.endsWith(suffix))
+      .map((name) => name.slice(0, -suffix.length))
+      .filter((node) => node.slice(node.lastIndexOf('/') + 1).includes('foxglove_bridge'));
+    const answers: boolean[] = [];
+    const failures: unknown[] = [];
+    await Promise.all(
+      nodes.map((node) =>
+        parameters
+          .getParameters(this.parameterPort, node, ['include_hidden'], {
+            timeoutMs: BRIDGE_PARAMETER_TIMEOUT_MS,
+          })
+          .then(
+            ([reading]) => answers.push(reading?.state === 'set' && reading.value.value === true),
+            (err: unknown) => failures.push(err),
+          ),
+      ),
+    );
+    if (answers.length === 0 && failures.length > 0) throw failures[0];
+    return answers.length > 0 && answers.every(Boolean);
   }
 
   // ── Parameters (ADR 0021): the shared implementation in parameters.ts ────

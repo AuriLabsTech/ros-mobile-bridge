@@ -1712,6 +1712,13 @@ describe.runIf(RMW === 'rmw_zenoh_cpp')('ZenohClient actions against rmw_zenohd'
     expect(await slowLog()).toContain(`CANCELED ${tag}`);
   }, 45_000);
 
+  it('lists the actions right after connect, with their types (ADR 0041)', async () => {
+    const client = await connected();
+    await expect(client.getActionNames()).resolves.toContain('/fixture/slow');
+    await expect(client.getActionType('/fixture/slow')).resolves.toBe(LOOKUP_TRANSFORM);
+    await expect(client.getActionType('/no_such_action')).resolves.toBeNull();
+  });
+
   it('a goal for an action no server offers rejects unavailable', async () => {
     const client = await connected();
     const handle = client.sendActionGoal('/zenoh_no_such_action', LOOKUP_TRANSFORM, goal('x'));

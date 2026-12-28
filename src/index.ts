@@ -73,8 +73,11 @@ export { RosbridgeClient } from './RosbridgeClient';
 // client cannot read the answer; it carries the bytes.
 // `ParameterServiceError` is the rejection carried by the parameter methods
 // when the robot cannot answer at all (no such node, or no service list).
+// `DiscoveryUnavailableError` is the rejection carried by `getActionNames()`
+// when the robot's actions cannot be listed; its `reason` names the remedy.
 export {
   ActionGoalError,
+  DiscoveryUnavailableError,
   ParameterServiceError,
   ProtocolMismatchError,
   RobotTimeUnknownError,

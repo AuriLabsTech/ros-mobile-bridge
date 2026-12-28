@@ -22,6 +22,7 @@
 
 /** The rosapi services the client asks for itself. */
 export type RosapiCall =
+  | 'action_servers'
   | 'get_time'
   | 'publishers'
   | 'services'

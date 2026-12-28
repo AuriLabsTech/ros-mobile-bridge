@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- **`getActionNames()` lists the robot's actions, and `getActionType(name)` gives the type `sendActionGoal()` needs.** Both read the robot when you call them and at no other time, on every transport. `getActionType()` resolves `null` when the type is not known: ask the user for it then. A list that cannot be read rejects with the new `DiscoveryUnavailableError`, whose `reason` says why. It can still resolve empty when the bridge's own filters hide the action topics; the method's documentation names the cases.
+  - **Breaking for code that implements `IProtocolClient` itself.** Migration: nothing for code that uses a client. Code that implements the interface itself, such as a test double, adds `getActionNames(): Promise<string[]>` and `getActionType(name: string): Promise<string | null>`; `async () => []` and `async () => null` are enough. An app that read the type from a rosbridge error text, or from Foxglove's `_action/send_goal` service, can drop that code.
+  - On Foxglove WebSocket both need a bridge launched with `include_hidden:=true`, as `sendActionGoal()` does. On a default bridge the list rejects with reason `'not-offered'`.
+  - On rosbridge the type is read from rosbridge's own error messages, because the rosapi call for it stops rosapi on many installed releases. Each `getActionType()` leaves one or more error lines in the robot's log. On a robot with a `services_glob`, add `*/_action/get_result` to it, or every type is `null`.
+  - Fixed timings: on rosbridge the list says rosapi is missing only after a second refusal, about 2 s after the first. A type gives `null` after 5 s without an answer. For an action whose package has no services, the client reads the robot's log for up to 3.6 s more.
+
 ### Changed
 
 - **On Foxglove WebSocket and rosbridge, a socket error is logged as one line of text.** `ProtocolClientOptions.logger.error` used to get the whole error event as a second argument, which on Node with the `ws` package printed about 60 lines per failed attempt, reconnect attempts included. It now gets one string with the error's cause. The separate "Reconnect failed:" line of a failed reconnect still carries its `Error`. Migration: if your logger read the event from the second argument, read the text, or `getLastError()`.

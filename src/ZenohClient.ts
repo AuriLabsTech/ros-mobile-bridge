@@ -58,6 +58,7 @@ import type {
   ProtocolLogger,
 } from './types';
 import { abandonSocket } from './abandonSocket';
+import { actionNames, actionTypeOf, sendGoalService } from './actionDiscovery';
 import { sendActionGoalAfter, sendComposedActionGoal, type ActionGoalPort } from './actionGoal';
 import { cdrPayloadCodec, fieldlessCdrPayloadCodec, type CdrPayloadCodec } from './cdrPayload';
 import { ControlOutbox } from './ControlOutbox';
@@ -2868,6 +2869,36 @@ export class ZenohClient implements IProtocolClient {
 
   onServicesChange(cb: (services: ServiceInfo[]) => void): () => void {
     return this.servicesListeners.addWithInitialCall(cb, this.getAvailableServices());
+  }
+
+  // ── Action discovery (ADR 0041) ──────────────────────────────────────────
+
+  async getActionNames(): Promise<string[]> {
+    if (!(await this.graphForActions())) {
+      const seconds = DEFAULT_CALL_TIMEOUT_MS / 1000;
+      throw new Error(
+        `The robot's graph did not arrive within ${seconds} s, so no action is known.`,
+      );
+    }
+    return actionNames(this.graph.services().map((s) => s.name));
+  }
+
+  async getActionType(name: string): Promise<string | null> {
+    if (!(await this.graphForActions())) return null;
+    const service = sendGoalService(name);
+    // One entry per type its servers carry: with two, neither is the answer.
+    const [served, other] = this.graph.services().filter((s) => s.name === service);
+    return served && !other ? actionTypeOf(served.type) : null;
+  }
+
+  /** Whether the graph can be read, after the wait a service call makes for it. */
+  private async graphForActions(): Promise<boolean> {
+    const session = this.session;
+    await this.firstGraphView(DEFAULT_CALL_TIMEOUT_MS, () => this.graphReady());
+    if (!session || this.session !== session || this.status !== 'connected') {
+      throw new Error('Not connected');
+    }
+    return this.graphReady();
   }
 
   // ── Parameters (ADR 0021): the shared implementation in parameters.ts ────
