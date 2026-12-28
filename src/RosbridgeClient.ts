@@ -90,6 +90,7 @@ import type { ParameterPort } from './parameters';
 import { readActionType, type ActionTypePort } from './rosbridgeActionType';
 import { FragmentAssembler } from './rosbridgeFragments';
 import { ControlOutbox } from './ControlOutbox';
+import { FirstMessageWait, waitBeforeClose, type ClosingPort } from './messageWaits';
 import { PendingCalls } from './PendingCalls';
 import { LatencyProbe, type LatencyProbeAttempt } from './LatencyProbe';
 import { isRosapiRefusal, RosapiName, type RosapiCall } from './RosapiName';
@@ -119,8 +120,8 @@ const CONNECTION_TIMEOUT_MS = 10_000;
 const SERVICE_CALL_TIMEOUT_MS = 30_000;
 
 /**
- * The longest an intentional `disconnect()` waits for the server to answer the
- * teardown fence before it closes anyway.
+ * How long an intentional `disconnect()` keeps the connection after the server
+ * answered the teardown fence.
  *
  * `rosbridge_server` works through a connection's ops one at a time, in the
  * order they arrived, on one thread, and on close it discards every op it has
@@ -147,10 +148,12 @@ const SERVICE_CALL_TIMEOUT_MS = 30_000;
  * close falls back to what it did before the fence. It is deliberately not
  * configurable: a consumer cannot know the server's backlog any better.
  *
- * Not applied to the Foxglove path, where the same teardown passed on the rig
- * that failed here; unmeasured there under load.
+ * The cap is `CLOSE_ANSWER_LIMIT_MS` in `messageWaits.ts`, which runs the wait
+ * for this client and the Foxglove one (ADR 0042). No time is added after the
+ * answer here: rosbridge keeps a publisher for 10 s after its client left, so
+ * what it took off its queue is delivered (0 of 200 lost).
  */
-const TEARDOWN_FENCE_TIMEOUT_MS = 2_000;
+const CLOSE_QUIET_MS = 0;
 
 /**
  * The wire timeout on each `rosapi` question of a topic-endpoints lookup.
@@ -218,6 +221,20 @@ async function fillEndpoints(
     const subs = await ask('subscribers', { topic: entry.topic });
     entry.subscribers = withoutBridge(stringList(subs.subscribers), bridgeIds);
   }
+}
+
+/** A `publish` frame, ready for the socket. */
+interface PublishFrame extends Record<string, unknown> {
+  op: 'publish';
+  topic: string;
+  type: string;
+  msg: Record<string, unknown>;
+}
+
+/** A publish kept back by the first-message wait. */
+interface WaitingPublish {
+  payload: PublishFrame;
+  options: PublishOptions | undefined;
 }
 
 /** A `call_service` frame without its `op`, which `issueServiceCall` adds. */
@@ -479,19 +496,31 @@ export class RosbridgeClient implements IProtocolClient {
 
   /** Topics this client advertised, each with the type it advertised (ADR 0039). */
   private advertisedTopics = new Map<string, string>();
+  /**
+   * Topics the app unadvertised while their first message still waits: the
+   * frame is written behind that message. Publishing takes a topic back.
+   */
+  private leavingTopics = new Set<string>();
+  /** What was published on topics announced less than 150 ms ago (ADR 0042). */
+  private readonly firstMessages = new FirstMessageWait<WaitingPublish>((topic, messages) => {
+    messages.forEach(({ payload, options }, i) => {
+      this.sendWaitedLogged(topic, () => this.sendPublish(payload, i === 0 ? undefined : options));
+    });
+    if (this.leavingTopics.has(topic)) this.retireTopic(topic);
+  });
 
   // Control-priority outbox, flushed at the top of every incoming message.
-  private readonly controlOutbox = new ControlOutbox<{
-    op: 'publish';
-    topic: string;
-    type: string;
-    msg: Record<string, unknown>;
-  }>({
+  private readonly controlOutbox = new ControlOutbox<PublishFrame>({
     keyOf: (e) => e.topic,
     // No socket short-circuits before the global is read: a flush timer can
     // fire after teardown in a runtime whose global WebSocket is gone.
     isOpen: () => !!this.ws && this.ws.readyState === WebSocket.OPEN,
     send: (e) => this.send(e),
+    onSendError: (e, err) =>
+      this.logger.error(
+        `[RosbridgeClient] A pending publish on "${e.topic}" could not be sent: ` +
+          (err instanceof Error ? err.message : String(err)),
+      ),
   });
 
   private discoveredTopics: TopicInfo[] = [];
@@ -562,12 +591,9 @@ export class RosbridgeClient implements IProtocolClient {
   private readonly reconnect: ReconnectCycle;
   private connectionTimeoutTimer: ReturnType<typeof setTimeout> | null = null;
   private intentionalDisconnect = false;
-  // Set while disconnect() waits for the teardown fence, and settled once it
-  // has closed the socket, so a connect() made meanwhile can wait for it.
+  // Set from the call to disconnect() until the socket is closed. No new
+  // command is taken meanwhile (ADR 0042), and a connect() waits for it.
   private disconnecting: Promise<void> | null = null;
-  // Counts frames written to the socket, so the teardown fence can tell
-  // whether anything was written behind it.
-  private writeCount = 0;
   // Counts disconnect() calls, so a connect() parked on `disconnecting` can
   // tell that a later disconnect() cancelled it.
   private disconnectGeneration = 0;
@@ -690,14 +716,14 @@ export class RosbridgeClient implements IProtocolClient {
     // drop one tick later.
     this.controlOutbox.flush('all');
 
-    // A disconnect() already waiting on the fence covers this one too: what
-    // was written since sits behind its fence, so it fences again.
+    // A disconnect() already waiting covers this one too: no command is taken
+    // once it was called, so nothing was written since.
     if (this.disconnecting) return this.disconnecting;
 
     // Writing an op is not the same as the robot receiving it. Wait for the
     // server to work through what is queued, the drain and anything the
     // consumer wrote just before it, before the close takes the connection
-    // away; see TEARDOWN_FENCE_TIMEOUT_MS. The status stays 'connected'
+    // away; see CLOSE_QUIET_MS. The status stays 'connected'
     // meanwhile, so a connect() made now waits on `disconnecting` instead of
     // being a no-op.
     let finished!: () => void;
@@ -706,7 +732,7 @@ export class RosbridgeClient implements IProtocolClient {
     });
     this.disconnecting = disconnecting;
     // The library's own background calls stop now rather than at the close: a
-    // tick during the wait would queue behind the fence and cost another round.
+    // tick during the wait would queue in front of the fence and delay it.
     this.latencyProbe.stop();
     this.stopServicesPoll();
     this.stopTopicsPoll();
@@ -716,7 +742,7 @@ export class RosbridgeClient implements IProtocolClient {
     this.stopActionTypeReads();
     try {
       try {
-        await this.fenceBeforeClose();
+        if (this.ws) await waitBeforeClose(this.firstMessages, this.closingPort(this.ws));
       } catch (err) {
         // A socket whose send throws still has to close.
         this.logger.warn('[RosbridgeClient] Teardown fence failed; closing anyway:', err);
@@ -730,10 +756,10 @@ export class RosbridgeClient implements IProtocolClient {
   }
 
   /**
-   * Before an intentional teardown closes an open socket, write one
-   * `/rosapi/get_time` call behind everything else and wait for its answer, or
-   * for {@link TEARDOWN_FENCE_TIMEOUT_MS}, so what was just written is
-   * processed rather than discarded (ADR 0026).
+   * How this client closes on the server's answers: one `/rosapi/get_time`
+   * call behind everything else, so what was just written is processed rather
+   * than discarded (ADR 0026). While a first message waits, the same call is
+   * repeated to time that wait (ADR 0042 decision 5).
    *
    * Any answer releases the close, a failure frame included: a server without
    * rosapi answers "does not exist" only once its queue reaches the call, so
@@ -746,10 +772,9 @@ export class RosbridgeClient implements IProtocolClient {
    * rosbridge 2.7.1's close does not stop (its `CallService` has no teardown),
    * so a cancel taken off the queue still reaches the action server.
    *
-   * The status stays 'connected' during the wait, so the consumer can still
-   * write, and a second `disconnect()` joins this one. Anything written after a
-   * fence sits behind it, so its answer sends another fence; the cap bounds the
-   * whole wait, not each fence.
+   * The status stays 'connected' during the wait, and a second `disconnect()`
+   * joins this one. The app's commands are refused meanwhile, so nothing of
+   * its own is written behind the fence.
    *
    * Scoped to `disconnect()`. Every other path into `cleanup()` is either a
    * socket that is already gone (an involuntary close, an error) or an attempt
@@ -763,18 +788,24 @@ export class RosbridgeClient implements IProtocolClient {
    * window behaves like any other moment on a live connection rather than
    * introducing a half-closed state.
    */
-  private async fenceBeforeClose(): Promise<void> {
-    const deadline = Date.now() + TEARDOWN_FENCE_TIMEOUT_MS;
-    for (;;) {
-      if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
-      const remaining = deadline - Date.now();
-      if (remaining <= 0) return;
-      const answer = this.sendFence(remaining);
-      const fenceWrite = this.writeCount; // the fence's own frame is now the last write
-      if (!(await answer)) return;
-      // Nothing written behind this fence: its answer covers everything.
-      if (this.writeCount === fenceWrite) return;
-    }
+  private closingPort(socket: WebSocket): ClosingPort {
+    return {
+      isOpen: () => this.ws === socket && socket.readyState === WebSocket.OPEN,
+      canAsk: () => true,
+      ask: (limitMs) => this.sendFence(limitMs),
+      announceDue: () => {}, // every advertise is written at once here
+      writeQueued: () => this.controlOutbox.flush('all'),
+      quietMs: CLOSE_QUIET_MS,
+    };
+  }
+
+  /**
+   * Whether the app may still send: connected, and `disconnect()` not called.
+   * The status stays `'connected'` while a `disconnect()` waits, so every
+   * public command asks this and not the status (ADR 0042 decision 7).
+   */
+  private takesCommands(): boolean {
+    return this.ws !== null && this.status === 'connected' && !this.disconnecting;
   }
 
   /** Write one fence and resolve true on its answer, false at `timeoutMs`. */
@@ -1276,9 +1307,7 @@ export class RosbridgeClient implements IProtocolClient {
     data: Record<string, unknown>,
     options?: PublishOptions,
   ): void {
-    if (!this.ws || this.status !== 'connected') {
-      return;
-    }
+    if (!this.takesCommands()) return;
 
     this.advertiseAs(topic, schemaName);
 
@@ -1294,6 +1323,15 @@ export class RosbridgeClient implements IProtocolClient {
       msg: this.robotClock.stamp(data),
     };
 
+    // On a topic announced less than 150 ms ago the message waits, behind any
+    // other that does: the robot's listeners have not found the publisher yet
+    // (ADR 0042).
+    if (this.firstMessages.keep(topic, { payload, options })) return;
+    this.sendPublish(payload, options);
+  }
+
+  /** Put one publish on the wire, or in the outbox at priority `'control'`. */
+  private sendPublish(payload: PublishFrame, options: PublishOptions | undefined): void {
     if (options?.priority === 'control') {
       // Conflates by topic: a pending publish on this topic is replaced in
       // place (see ControlOutbox.enqueue).
@@ -1303,19 +1341,27 @@ export class RosbridgeClient implements IProtocolClient {
 
     // After a control publish still pending on this topic (see
     // ControlOutbox.sendDirect).
-    this.controlOutbox.sendDirect(
-      topic,
-      () => this.send(payload),
-      (err) =>
-        this.logger.error(
-          `[RosbridgeClient] A pending publish on "${topic}" could not be sent: ` +
-            (err instanceof Error ? err.message : String(err)),
-        ),
-    );
+    this.controlOutbox.sendDirect(payload.topic, () => this.send(payload));
+  }
+
+  /**
+   * Run one send of a publish that waited. A send that throws here has no
+   * caller to reach (the wait's timer) or must not stop a teardown, so it is
+   * logged, and it does not keep the publishes behind it from going out.
+   */
+  private sendWaitedLogged(topic: string, send: () => void): void {
+    try {
+      send();
+    } catch (err) {
+      this.logger.error(
+        `[RosbridgeClient] A waiting publish on "${topic}" could not be sent: ` +
+          (err instanceof Error ? err.message : String(err)),
+      );
+    }
   }
 
   ensureAdvertised(topic: string, schemaName: string): void {
-    if (!this.ws || this.status !== 'connected') return;
+    if (!this.takesCommands()) return;
     this.advertiseAs(topic, schemaName);
   }
 
@@ -1327,8 +1373,11 @@ export class RosbridgeClient implements IProtocolClient {
    */
   private advertiseAs(topic: string, schemaName: string): void {
     const current = this.advertisedTopics.get(topic);
-    if (current !== undefined && matchesSchema(current, schemaName)) return;
-    if (current !== undefined) this.unadvertise(topic);
+    if (current !== undefined && matchesSchema(current, schemaName)) {
+      this.leavingTopics.delete(topic); // unadvertised, and taken back
+      return;
+    }
+    if (current !== undefined) this.retireTopic(topic);
 
     this.send({
       op: 'advertise',
@@ -1336,24 +1385,26 @@ export class RosbridgeClient implements IProtocolClient {
       type: schemaName,
     });
     this.advertisedTopics.set(topic, schemaName);
+    this.firstMessages.announced(topic);
   }
 
   unadvertise(topic: string): void {
-    if (!this.advertisedTopics.has(topic)) return;
+    // A disconnect() that is waiting takes every topic down itself.
+    if (!this.takesCommands() || !this.advertisedTopics.has(topic)) return;
+    if (this.firstMessages.holds(topic)) this.leavingTopics.add(topic);
+    else this.retireTopic(topic);
+  }
 
+  /** Take `topic` down at the server now, behind what was published on it. */
+  private retireTopic(topic: string): void {
     this.advertisedTopics.delete(topic);
+    this.leavingTopics.delete(topic);
+    for (const { payload } of this.firstMessages.end(topic)) {
+      this.sendWaitedLogged(topic, () => this.send(payload));
+    }
     // The app's last control publish on this topic (a stop, typically) is
     // still waiting for its tick; sent after the teardown it would be lost.
-    // A send that throws must not stop the teardown below: the client has
-    // already forgotten the advertisement, and the server would keep it.
-    try {
-      this.controlOutbox.sendNow(topic);
-    } catch (err) {
-      this.logger.error(
-        `[RosbridgeClient] A pending publish on "${topic}" could not be sent before unadvertise: ` +
-          (err instanceof Error ? err.message : String(err)),
-      );
-    }
+    this.controlOutbox.sendNow(topic);
 
     if (this.ws && this.status === 'connected') {
       this.send({
@@ -1390,7 +1441,7 @@ export class RosbridgeClient implements IProtocolClient {
     const timeoutMs = options?.timeoutMs;
     validateCallServiceTimeoutMs(timeoutMs);
 
-    if (!this.ws || this.status !== 'connected') {
+    if (!this.takesCommands()) {
       return Promise.reject(new Error('Not connected'));
     }
 
@@ -1440,8 +1491,8 @@ export class RosbridgeClient implements IProtocolClient {
    * wait ends with the trial, and with `timeoutMs`, which covers the first
    * call, the wait and the repeat together.
    *
-   * Not repeated while a `disconnect()` waits for its fence: a frame behind
-   * the fence would cost another one.
+   * Not repeated while a `disconnect()` waits for its fence: the connection is
+   * about to close.
    */
   private async callRosapi(
     call: RosapiCall,
@@ -1505,7 +1556,7 @@ export class RosbridgeClient implements IProtocolClient {
     options?: SendActionGoalOptions,
   ): ActionGoalHandle {
     refuseRobotNow(goal, 'sendActionGoal');
-    if (!this.ws || this.status !== 'connected') {
+    if (!this.takesCommands()) {
       throw new Error('Not connected');
     }
 
@@ -1545,7 +1596,14 @@ export class RosbridgeClient implements IProtocolClient {
       // cancel and no frame is sent.
       cancel: () => {
         if (!this.pendingActionGoals.has(id)) return;
-        this.send({ op: 'cancel_action_goal', id, action });
+        // Never throws: a throw in a loop of cancels would skip the rest and
+        // any stop behind it (ADR 0042 decision 8).
+        try {
+          if (!this.takesCommands()) throw new Error('Not connected');
+          this.send({ op: 'cancel_action_goal', id, action });
+        } catch (err) {
+          this.log(`cancel for a goal on "${action}" was not sent: ${errorText(err)}`);
+        }
       },
     };
   }
@@ -1651,7 +1709,7 @@ export class RosbridgeClient implements IProtocolClient {
     // Read fresh rather than from the poll: right after connect the polled
     // list is still empty, and empty would read as "no such node".
     serviceNames: async (options) => {
-      if (!this.ws || !this.isConnected) throw new Error('Not connected');
+      if (!this.takesCommands()) throw new Error('Not connected');
       try {
         const result = await this.callRosapi('services', {}, options);
         return stringList(result.services);
@@ -2807,6 +2865,8 @@ export class RosbridgeClient implements IProtocolClient {
     this.fragments.clear();
     // A command from before the drop must not reach the next connection.
     this.controlOutbox.clear();
+    this.firstMessages.clear();
+    this.leavingTopics.clear();
     for (const sub of this.activeSubscriptions.values()) {
       this.cancelAllDrains(sub);
       // Destroy the breaker so its cooldown timer can't outlive the
@@ -2901,7 +2961,6 @@ export class RosbridgeClient implements IProtocolClient {
   private send(msg: Record<string, unknown>): void {
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.ws.send(JSON.stringify(msg));
-      this.writeCount++;
     }
   }
 

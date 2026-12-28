@@ -20,6 +20,12 @@ export interface ControlOutboxOptions<E> {
   isOpen: () => boolean;
   /** Put one entry on the wire. */
   send: (entry: E) => void;
+  /**
+   * `send` threw for `entry` (a message that cannot be encoded). Its publish
+   * has returned, so there is no caller to throw to: the entry is reported
+   * here and dropped, and whatever is behind it still goes out.
+   */
+  onSendError: (entry: E, err: unknown) => void;
 }
 
 /** Entries sent per live flush. */
@@ -93,7 +99,7 @@ export class ControlOutbox<E> {
     while (this.entries.length > 0 && drained < budget) {
       const entry = this.entries.shift();
       if (entry === undefined) break;
-      this.options.send(entry);
+      this.sendReported(entry);
       drained++;
     }
     if (this.entries.length > 0) {
@@ -130,7 +136,7 @@ export class ControlOutbox<E> {
     if (index < 0) return;
     const [entry] = this.entries.splice(index, 1);
     if (entry === undefined || !this.options.isOpen()) return;
-    this.options.send(entry);
+    this.sendReported(entry);
   }
 
   /**
@@ -144,17 +150,22 @@ export class ControlOutbox<E> {
    * sent early, as in {@link ControlOutbox.sendNow}; other destinations keep
    * their tick, since ROS keeps no order between topics.
    *
-   * A pending entry whose send throws is handed to `onPendingError` and
-   * `send` still runs: that failure belongs to the earlier publish, and
-   * must not cost the robot this one (often the final value or a stop).
+   * A pending entry that cannot be sent is reported and `send` still runs:
+   * that failure belongs to the earlier publish, and must not cost the robot
+   * this one (often the final value or a stop). What `send` itself throws
+   * reaches the caller.
    */
-  sendDirect(key: unknown, send: () => void, onPendingError: (err: unknown) => void): void {
-    try {
-      this.sendNow(key);
-    } catch (err) {
-      onPendingError(err);
-    }
+  sendDirect(key: unknown, send: () => void): void {
+    this.sendNow(key);
     send();
+  }
+
+  private sendReported(entry: E): void {
+    try {
+      this.options.send(entry);
+    } catch (err) {
+      this.options.onSendError(entry, err);
+    }
   }
 
   private scheduleFlush(): void {

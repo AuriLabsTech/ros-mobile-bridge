@@ -5,6 +5,7 @@ import { FoxgloveClient } from '../src/FoxgloveClient';
 import { ActionGoalError } from '../src/errors';
 import type { ProtocolLogger } from '../src/types';
 import {
+  disconnectUnderFakeTimers,
   installMockWebSocket,
   foxgloveMessageDataFrame,
   foxgloveServiceCallResponseFrame,
@@ -448,7 +449,7 @@ describe('FoxgloveClient sendActionGoal', () => {
       next.outcome.catch((e: unknown) => (nextErr = e));
       await vi.advanceTimersByTimeAsync(0);
       expect((nextErr as ActionGoalError).reason).toBe('unavailable');
-      await client.disconnect();
+      await disconnectUnderFakeTimers(client);
     } finally {
       vi.useRealTimers();
     }

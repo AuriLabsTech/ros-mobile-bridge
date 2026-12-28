@@ -77,14 +77,14 @@ client.publish('/cmd_vel', 'geometry_msgs/msg/Twist', zeroTwist, { priority: 'co
 
 ### Safety: stopping the robot on disconnect
 
-The library sends no stop of its own. Which topics move your robot, and when a stop is due, are your application's decision. What the library guarantees is delivery: `disconnect()` sends every pending control-priority publish before it closes the socket. To stop on the way out, publish a zero to each velocity topic you drove, then disconnect:
+The library sends no stop of its own. Which topics move your robot, and when a stop is due, are your application's decision. What the library does is get your last message out: `disconnect()` sends everything you published before it, waits until the bridge has worked through it, and then closes the socket. To stop on the way out, publish a zero to each velocity topic you drove, then disconnect, in that order: after `disconnect()` is called, the client sends no new command.
 
 ```typescript
 client.publish('/cmd_vel', 'geometry_msgs/msg/Twist', zeroTwist, { priority: 'control' });
 await client.disconnect();
 ```
 
-Use `priority: 'control'` for the zero. A publish at the default `'data'` priority does not wait in that queue, so it gets no delivery guarantee on disconnect.
+Use `priority: 'control'` for the zero: under load it goes out ahead of incoming-message work.
 
 Your stop can only leave the device while the connection is open, so publish it yourself wherever your app tears down on purpose: before `disconnect()`, when the app goes to the background, on an E-Stop. Nothing can stop the robot on an *unexpected* loss of connectivity (network drop, app kill, crash): the transport is already gone, so no command can leave the device. Halting on network loss must be enforced robot-side, by a `cmd_vel` timeout or watchdog on the robot that stops when commands stop arriving. The library delivers the stop you publish before an intentional teardown; it is not a substitute for that watchdog.
 

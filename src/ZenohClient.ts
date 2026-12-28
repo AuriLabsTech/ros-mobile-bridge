@@ -707,6 +707,11 @@ export class ZenohClient implements IProtocolClient {
     keyOf: (e) => e.pub,
     isOpen: () => this.session !== null && this.status === 'connected',
     send: (e) => this.sendPublish(e.pub, e.data, 'log', true),
+    onSendError: (e, err) =>
+      this.logger.error(
+        `[ZenohClient] A pending publish on "${e.pub.topic}" could not be sent: ` +
+          (err instanceof Error ? err.message : String(err)),
+      ),
   });
 
   private readonly schemaSources: SchemaSources;
@@ -1912,7 +1917,7 @@ export class ZenohClient implements IProtocolClient {
 
   /**
    * Stage 4. A PUT of the message's CDR on the topic's data key, with the
-   * rmw attachment, reliable. No first-publish hold as on Foxglove: the
+   * rmw attachment, reliable. No first-message wait as on the bridges: the
    * router hands a PUT to the subscribers already declared, with no
    * publisher to create on the robot first.
    */
@@ -1932,15 +1937,7 @@ export class ZenohClient implements IProtocolClient {
     }
     // After a control publish still pending on this publisher (see
     // ControlOutbox.sendDirect).
-    this.controlOutbox.sendDirect(
-      pub,
-      () => this.sendPublish(pub, data, 'throw'),
-      (err) =>
-        this.logger.error(
-          `[ZenohClient] A pending publish on "${topic}" could not be sent: ` +
-            (err instanceof Error ? err.message : String(err)),
-        ),
-    );
+    this.controlOutbox.sendDirect(pub, () => this.sendPublish(pub, data, 'throw'));
   }
 
   ensureAdvertised(topic: string, schemaName: string): void {
@@ -1954,16 +1951,8 @@ export class ZenohClient implements IProtocolClient {
     // The app's last control publish on this topic (a stop, typically) goes
     // out under this publisher before its token is undeclared (ADR 0039
     // decision 3). It must go before the delete: `sendPublish` sends only
-    // for the topic's current publisher. A send that throws must not stop the
-    // teardown below, or the token would stay declared on the router.
-    try {
-      this.controlOutbox.sendNow(pub);
-    } catch (err) {
-      this.logger.error(
-        `[ZenohClient] A pending publish on "${topic}" could not be sent before unadvertise: ` +
-          (err instanceof Error ? err.message : String(err)),
-      );
-    }
+    // for the topic's current publisher.
+    this.controlOutbox.sendNow(pub);
     // Held for the graph, the stop above included, they have no key to go to
     // before the token goes.
     this.dropHeldPublishes(

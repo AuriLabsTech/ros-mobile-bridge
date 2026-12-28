@@ -1,6 +1,10 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { FoxgloveClient } from '../src/FoxgloveClient';
-import { installMockWebSocket, type MockWebSocketHandle } from './_helpers/mock-websocket';
+import {
+  disconnectUnderFakeTimers,
+  installMockWebSocket,
+  type MockWebSocketHandle,
+} from './_helpers/mock-websocket';
 
 /**
  * The advertise that completes the handshake carries the first topic list.
@@ -80,7 +84,7 @@ describe('FoxgloveClient onTopicsChange', () => {
 
       expect(client.isConnected).toBe(true);
       expect(seen).toEqual([['/a'], ['/c']]);
-      await client.disconnect();
+      await disconnectUnderFakeTimers(client);
     } finally {
       vi.useRealTimers();
     }
@@ -88,8 +92,9 @@ describe('FoxgloveClient onTopicsChange', () => {
 
   it('survives a listener that disconnects from inside the first-list call', async () => {
     const client = new FoxgloveClient();
+    let closing: Promise<void> | undefined;
     client.onTopicsChange(() => {
-      void client.disconnect();
+      closing = client.disconnect();
     });
 
     const connected = client.connect('ws://localhost:8765');
@@ -100,6 +105,7 @@ describe('FoxgloveClient onTopicsChange', () => {
       socket.simulateMessage(JSON.stringify({ op: 'advertise', channels: [channel(1, '/a')] })),
     ).not.toThrow();
     await expect(connected).resolves.toBeUndefined();
+    await closing;
     expect(client.isConnected).toBe(false);
   });
 });

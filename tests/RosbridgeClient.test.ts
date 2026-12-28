@@ -1,6 +1,12 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { RosbridgeClient } from '../src/RosbridgeClient';
-import { installMockWebSocket, type MockWebSocketHandle } from './_helpers/mock-websocket';
+import {
+  advertiseAhead,
+  FIRST_MESSAGE_WAIT_MS,
+  installMockWebSocket,
+  withFakeTimers,
+  type MockWebSocketHandle,
+} from './_helpers/mock-websocket';
 
 describe('RosbridgeClient', () => {
   let ws: MockWebSocketHandle;
@@ -34,9 +40,12 @@ describe('RosbridgeClient', () => {
   it('publish auto-advertises and emits a publish op', async () => {
     const { client, socket } = await connectedClient();
 
-    client.publish('/cmd_vel', 'geometry_msgs/msg/Twist', {
-      linear: { x: 0, y: 0, z: 0 },
-      angular: { x: 0, y: 0, z: 0 },
+    await withFakeTimers(async () => {
+      client.publish('/cmd_vel', 'geometry_msgs/msg/Twist', {
+        linear: { x: 0, y: 0, z: 0 },
+        angular: { x: 0, y: 0, z: 0 },
+      });
+      await vi.advanceTimersByTimeAsync(FIRST_MESSAGE_WAIT_MS);
     });
 
     const ops = socket.sentJson;
@@ -57,8 +66,11 @@ describe('RosbridgeClient', () => {
 
   it('does not re-advertise on the second publish to the same topic', async () => {
     const { client, socket } = await connectedClient();
-    client.publish('/foo', 'std_msgs/msg/Int32', { data: 1 });
-    client.publish('/foo', 'std_msgs/msg/Int32', { data: 2 });
+    await withFakeTimers(async () => {
+      client.publish('/foo', 'std_msgs/msg/Int32', { data: 1 });
+      client.publish('/foo', 'std_msgs/msg/Int32', { data: 2 });
+      await vi.advanceTimersByTimeAsync(FIRST_MESSAGE_WAIT_MS);
+    });
 
     const advertiseCount = socket.sentJson.filter(
       (m) => m.op === 'advertise' && m.topic === '/foo',
@@ -158,6 +170,7 @@ describe('RosbridgeClient', () => {
 
   it('control-priority publishes drain through the outbox on the next tick', async () => {
     const { client, socket } = await connectedClient();
+    await advertiseAhead(client, { '/cmd_vel': 'geometry_msgs/msg/Twist' });
 
     client.publish(
       '/cmd_vel',
@@ -178,6 +191,7 @@ describe('RosbridgeClient', () => {
 
   it('control-priority publishes for the same topic conflate to the latest value (regression guard for safety: joystick-release zero-Twist must drain in one WS send even when N stale-value Twists are queued)', async () => {
     const { client, socket } = await connectedClient();
+    await advertiseAhead(client, { '/cmd_vel': 'geometry_msgs/msg/Twist' });
 
     // Five stale control-priority publishes followed by a zero-Twist release.
     // Without conflation, all six drain. With conflation, only the zero does.
@@ -212,6 +226,10 @@ describe('RosbridgeClient', () => {
 
   it('control-priority publishes preserve insertion order across distinct topics (intra-topic conflation; inter-topic FIFO)', async () => {
     const { client, socket } = await connectedClient();
+    await advertiseAhead(client, {
+      '/cmd_vel': 'geometry_msgs/msg/Twist',
+      '/e_stop': 'std_msgs/msg/Bool',
+    });
 
     // /cmd_vel first appears at slot 0, /e_stop at slot 1. Subsequent /cmd_vel
     // publishes replace slot 0 (do not move to back), so drain order is

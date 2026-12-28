@@ -26,12 +26,17 @@
  * behind everything else (`/rosapi/get_time`), capped. 20 ms was outrun by a
  * subscription teardown in front of an E-Stop's cancels on a slow server
  * (measured 2026-10-13 against rosbridge 2.7.1).
+ *
+ * ADR 0042 closed the client to new commands from the call to `disconnect()`
+ * on, so nothing the app does during the wait lands behind the fence and one
+ * fence covers it all. Foxglove waits too, by its own rule; both are in
+ * `firstAndLastMessage.clients.test.ts`.
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { FoxgloveClient } from '../src/FoxgloveClient';
 import { RosbridgeClient } from '../src/RosbridgeClient';
 import {
+  FIRST_MESSAGE_WAIT_MS,
   installMockWebSocket,
   withFakeTimers,
   type MockWebSocketHandle,
@@ -40,22 +45,13 @@ import {
 
 const TWIST = 'geometry_msgs/msg/Twist';
 
-/** The fence's cap. Kept in step with TEARDOWN_FENCE_TIMEOUT_MS in the client. */
+/** The fence's cap. Kept in step with CLOSE_ANSWER_LIMIT_MS in the client. */
 const FENCE_TIMEOUT_MS = 2_000;
 
 function fenceFrames(socket: MockWebSocket): Array<Record<string, unknown>> {
   return socket.sentJson.filter(
     (m) => m.op === 'call_service' && String(m.id).startsWith('teardown_fence:'),
   );
-}
-
-/** Index of the last teardown fence among the frames sent, or -1. */
-function lastFenceIndex(socket: MockWebSocket): number {
-  const frames = socket.sentJson;
-  for (let i = frames.length - 1; i >= 0; i--) {
-    if (String(frames[i]?.id).startsWith('teardown_fence:')) return i;
-  }
-  return -1;
 }
 
 /** Answer the teardown fence the way rosbridge does, success or failure. */
@@ -95,6 +91,12 @@ describe('RosbridgeClient — fence between the teardown drain and the close', (
     return { client, socket };
   }
 
+  /** Advertised long enough ago that a publish is no first message, which waits. */
+  async function advertised(client: RosbridgeClient, ...topics: string[]): Promise<void> {
+    for (const topic of topics) client.ensureAdvertised(topic, TWIST);
+    await vi.advanceTimersByTimeAsync(FIRST_MESSAGE_WAIT_MS);
+  }
+
   function publishedTopics(socket: MockWebSocket): string[] {
     return socket.sentJson.filter((m) => m.op === 'publish').map((m) => m.topic as string);
   }
@@ -102,6 +104,7 @@ describe('RosbridgeClient — fence between the teardown drain and the close', (
   it('holds the socket open until the server answers the fence', async () => {
     await withFakeTimers(async () => {
       const { client, socket } = await connectedClient();
+      await advertised(client, '/cmd_vel');
       client.publish('/cmd_vel', TWIST, { linear: { x: 0.5 } }, { priority: 'control' });
 
       const teardown = client.disconnect();
@@ -129,6 +132,7 @@ describe('RosbridgeClient — fence between the teardown drain and the close', (
     // if nothing that matters is written after it.
     await withFakeTimers(async () => {
       const { client, socket } = await connectedClient();
+      await advertised(client, '/cmd_vel');
       client
         .callService('/navigate_to_pose/_action/cancel_goal', {}, { timeoutMs: 2000 })
         .catch(() => {});
@@ -155,7 +159,9 @@ describe('RosbridgeClient — fence between the teardown drain and the close', (
   it('the fence does not cost the drain: every control topic is written before the close', async () => {
     await withFakeTimers(async () => {
       const { client, socket } = await connectedClient();
-      for (const topic of ['/cmd_vel', '/robot2/cmd_vel', '/robot3/cmd_vel']) {
+      const topics = ['/cmd_vel', '/robot2/cmd_vel', '/robot3/cmd_vel'];
+      await advertised(client, ...topics);
+      for (const topic of topics) {
         client.publish(topic, TWIST, { linear: { x: 0.5 } }, { priority: 'control' });
       }
 
@@ -165,9 +171,7 @@ describe('RosbridgeClient — fence between the teardown drain and the close', (
       answerFence(socket);
       await teardown;
 
-      expect(writtenBeforeClose).toEqual(
-        new Set(['/cmd_vel', '/robot2/cmd_vel', '/robot3/cmd_vel']),
-      );
+      expect(writtenBeforeClose).toEqual(new Set(topics));
     });
   });
 
@@ -249,87 +253,49 @@ describe('RosbridgeClient — fence between the teardown drain and the close', (
     });
   });
 
-  it('a write made while the fence is out is fenced again before the close', async () => {
-    // The status stays 'connected' through the wait, so a screen's unmount can
-    // still publish its zero or cancel a goal after disconnect() started. That
-    // write sits behind the first fence, so its answer proves nothing about it.
-    await withFakeTimers(async () => {
-      const { client, socket } = await connectedClient();
-
-      const teardown = client.disconnect();
-      client
-        .callService('/navigate_to_pose/_action/cancel_goal', {}, { timeoutMs: 2000 })
-        .catch(() => {});
-      answerFence(socket);
-      await vi.advanceTimersByTimeAsync(0);
-
-      // Still open, with a second fence behind the late cancel.
-      expect(socket.readyState).toBe(1);
-      const frames = socket.sentJson;
-      const lateCancelAt = frames.findIndex(
-        (m) => m.service === '/navigate_to_pose/_action/cancel_goal',
-      );
-      expect(fenceFrames(socket)).toHaveLength(2);
-      expect(lastFenceIndex(socket)).toBeGreaterThan(lateCancelAt);
-
-      answerFence(socket);
-      await teardown;
-      expect(socket.readyState).toBe(3);
-    });
-  });
-
-  it('a second disconnect() during the fence covers what was written in between', async () => {
+  it('a second disconnect() during the fence joins the first: one fence, one answer for both', async () => {
+    // A call made in between is refused (ADR 0042), so the first fence is
+    // still behind everything on the wire.
     await withFakeTimers(async () => {
       const { client, socket } = await connectedClient();
 
       const first = client.disconnect();
-      client
-        .callService('/navigate_to_pose/_action/cancel_goal', {}, { timeoutMs: 2000 })
-        .catch(() => {});
+      const between = client.callService('/navigate_to_pose/_action/cancel_goal', {});
+      await expect(between).rejects.toThrow('Not connected');
       const second = client.disconnect();
-
-      // The first fence's answer proves nothing about the cancel behind it.
-      const [firstFence] = fenceFrames(socket);
-      socket.simulateMessage(
-        JSON.stringify({ op: 'service_response', id: firstFence?.id, result: true, values: {} }),
-      );
-      await vi.advanceTimersByTimeAsync(0);
+      expect(fenceFrames(socket)).toHaveLength(1);
+      expect(String(socket.sentJson.at(-1)?.id)).toMatch(/^teardown_fence:/);
       expect(socket.readyState).toBe(1);
 
-      // A fence behind the cancel is out; its answer releases both calls.
-      const frames = socket.sentJson;
-      const cancelAt = frames.findIndex(
-        (m) => m.service === '/navigate_to_pose/_action/cancel_goal',
-      );
-      expect(lastFenceIndex(socket)).toBeGreaterThan(cancelAt);
       answerFence(socket);
       await Promise.all([first, second]);
+      expect(fenceFrames(socket)).toHaveLength(1);
       expect(socket.readyState).toBe(3);
     });
   });
 
-  it('the fence wait never exceeds the cap, however many writes arrive during it', async () => {
+  it('commands made while the fence is out neither reach the wire nor move the cap', async () => {
     await withFakeTimers(async () => {
       const { client, socket } = await connectedClient();
 
       const teardown = client.disconnect();
+      const written = socket.sentMessages.length;
       let closedAt: number | null = null;
       for (let t = 0; t < FENCE_TIMEOUT_MS + 500 && closedAt === null; t += 100) {
         client.publish('/cmd_vel', TWIST, { linear: { x: 0 } }, { priority: 'control' });
-        answerFence(socket);
         await vi.advanceTimersByTimeAsync(100);
         if (socket.readyState === 3) closedAt = t + 100;
       }
       await teardown;
-      expect(closedAt).not.toBeNull();
-      expect(closedAt).toBeLessThanOrEqual(FENCE_TIMEOUT_MS + 100);
+      expect(closedAt).toBe(FENCE_TIMEOUT_MS);
+      expect(socket.sentMessages).toHaveLength(written);
     });
   });
 
-  it("the library's own polls stop while the fence is out, so they cannot add rounds", async () => {
+  it("the library's own polls stop while the fence is out, so they write nothing behind it", async () => {
     // The polls are torn down at the close anyway. Left running, a tick inside
-    // the wait writes a call behind the fence and costs another round trip on
-    // exactly the slow server the fence exists for.
+    // the wait gives exactly the slow server the fence exists for more work,
+    // for an answer nobody will read.
     await withFakeTimers(async () => {
       const client = new RosbridgeClient({ discoveryRefreshMs: 1000, latencyProbeMs: 1000 });
       const promise = client.connect('ws://localhost:9090');
@@ -453,52 +419,5 @@ describe('RosbridgeClient — fence between the teardown drain and the close', (
       expect(statuses[0]).toBe('connected');
       expect(statuses[statuses.length - 1]).not.toBe('connected');
     });
-  });
-});
-
-describe('FoxgloveClient — teardown is deliberately not delayed', () => {
-  let ws: MockWebSocketHandle;
-
-  beforeEach(() => {
-    ws = installMockWebSocket();
-  });
-  afterEach(() => {
-    ws.restore();
-  });
-
-  it('closes in the same tick as the drain, as it always has', async () => {
-    const client = new FoxgloveClient();
-    const promise = client.connect('ws://localhost:8765');
-    const socket = ws.last();
-    socket.simulateOpen('foxglove.websocket.v1');
-    socket.simulateMessage(
-      JSON.stringify({ op: 'serverInfo', name: 'test-server', capabilities: ['publish'] }),
-    );
-    socket.simulateMessage(
-      JSON.stringify({
-        op: 'advertise',
-        channels: [
-          {
-            id: 1,
-            topic: '/chatter',
-            encoding: 'json',
-            schemaName: 'std_msgs/msg/String',
-            schema: '',
-          },
-        ],
-      }),
-    );
-    await promise;
-
-    client.ensureAdvertised('/cmd_vel', TWIST);
-    client.publish('/cmd_vel', TWIST, { linear: { x: 0.5 } }, { priority: 'control' });
-
-    // The settle is a rosbridge fix for a rosbridge behaviour: the server
-    // discarding ops it has not yet processed. The same teardown row passed on
-    // Foxglove on the rig that failed here, so this path is left alone rather
-    // than given an unmeasured delay. Revisit only with a measurement.
-    await client.disconnect();
-
-    expect(socket.readyState).toBe(3);
   });
 });

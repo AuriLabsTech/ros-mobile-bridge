@@ -230,7 +230,7 @@ describe('Foxglove: breaker wiring', () => {
     client.onBreakerStateChange(TOPIC, (s) => heard.push(s));
 
     await foxgloveTrip(socket, id);
-    await client.disconnect();
+    await disconnectUnderFakeTimers(client);
     await vi.advanceTimersByTimeAsync(31_000);
 
     expect(heard).toEqual(['tripped_auto']);
@@ -282,7 +282,7 @@ const harnesses: Harness[] = [
       return {
         client,
         trip: () => foxgloveTrip(socket, id),
-        teardown: () => client.disconnect(),
+        teardown: () => disconnectUnderFakeTimers(client),
       };
     },
   },

@@ -10,14 +10,15 @@
  * the old command: a robot could start moving on a joystick value from before
  * the drop.
  *
- * No timer fires in these tests: faking the clock and never advancing it is
- * the late timer.
+ * No timer fires after the publish in these tests: faking the clock and not
+ * advancing it from there is the late timer.
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { FoxgloveClient } from '../src/FoxgloveClient';
 import { RosbridgeClient } from '../src/RosbridgeClient';
 import {
+  FIRST_MESSAGE_WAIT_MS,
   installMockWebSocket,
   type MockWebSocket,
   type MockWebSocketHandle,
@@ -51,6 +52,10 @@ describe('a control publish waiting when the link drops', () => {
     };
 
     const first = await connect();
+    // Advertised ahead, so the publish is in the outbox and not a first
+    // message, which waits apart from it.
+    client.ensureAdvertised('/cmd_vel', TWIST);
+    await vi.advanceTimersByTimeAsync(FIRST_MESSAGE_WAIT_MS);
     client.publish('/cmd_vel', TWIST, MOVE, { priority: 'control' });
     first.simulateClose(1006);
 
@@ -75,8 +80,8 @@ describe('a control publish waiting when the link drops', () => {
     };
 
     const first = await connect();
-    // Advertised ahead, so the publish skips the first-message hold.
     client.ensureAdvertised('/cmd_vel', TWIST);
+    await vi.advanceTimersByTimeAsync(FIRST_MESSAGE_WAIT_MS);
     client.publish('/cmd_vel', TWIST, MOVE, { priority: 'control' });
     first.simulateClose(1006);
 

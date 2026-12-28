@@ -20,6 +20,8 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { FoxgloveClient } from '../src/FoxgloveClient';
 import { RosbridgeClient } from '../src/RosbridgeClient';
 import {
+  advertiseAhead,
+  FIRST_MESSAGE_WAIT_MS,
   installMockWebSocket,
   withFakeTimers,
   type MockWebSocketHandle,
@@ -30,7 +32,7 @@ const TWIST = 'geometry_msgs/msg/Twist';
 const MOVE = { linear: { x: 0.5, y: 0, z: 0 }, angular: { x: 0, y: 0, z: 0.2 } };
 const ZERO = { linear: { x: 0, y: 0, z: 0 }, angular: { x: 0, y: 0, z: 0 } };
 
-/** Longer than the Foxglove first-publish hold and the rosbridge fence's cap. */
+/** Longer than the first-message wait and the cap on the wait before a close. */
 const PAST_ALL_TIMERS_MS = 3000;
 
 describe('disconnect() sends no stop of its own', () => {
@@ -78,8 +80,8 @@ describe('disconnect() sends no stop of its own', () => {
     it('after driving /cmd_vel, disconnect() sends nothing more on /cmd_vel', async () => {
       await withFakeTimers(async () => {
         const { client, socket } = await connected();
-        client.ensureAdvertised('/cmd_vel', TWIST);
         client.publish('/cmd_vel', TWIST, MOVE);
+        await vi.advanceTimersByTimeAsync(FIRST_MESSAGE_WAIT_MS);
         const id = channelIdOf(socket, '/cmd_vel');
         expect(payloadsOn(socket, id)).toEqual([MOVE]);
 
@@ -93,7 +95,8 @@ describe('disconnect() sends no stop of its own', () => {
 
     it("a consumer's control-priority zero published just before disconnect() reaches the wire", async () => {
       const { client, socket } = await connected();
-      client.ensureAdvertised('/robot1/cmd_vel', TWIST);
+      // Past the first-message wait, so the zero is in the control outbox.
+      await advertiseAhead(client, { '/robot1/cmd_vel': TWIST });
       client.publish('/robot1/cmd_vel', TWIST, MOVE);
       client.publish('/robot1/cmd_vel', TWIST, ZERO, { priority: 'control' });
 
@@ -124,6 +127,7 @@ describe('disconnect() sends no stop of its own', () => {
       await withFakeTimers(async () => {
         const { client, socket } = await connected();
         client.publish('/cmd_vel', TWIST, MOVE);
+        await vi.advanceTimersByTimeAsync(FIRST_MESSAGE_WAIT_MS);
         expect(payloadsOn(socket, '/cmd_vel')).toEqual([MOVE]);
 
         const teardown = client.disconnect();
@@ -138,6 +142,7 @@ describe('disconnect() sends no stop of its own', () => {
       await withFakeTimers(async () => {
         const { client, socket } = await connected();
         client.publish('/robot1/cmd_vel', TWIST, MOVE);
+        await vi.advanceTimersByTimeAsync(FIRST_MESSAGE_WAIT_MS);
         client.publish('/robot1/cmd_vel', TWIST, ZERO, { priority: 'control' });
 
         const teardown = client.disconnect();

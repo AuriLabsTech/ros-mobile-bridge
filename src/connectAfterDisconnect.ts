@@ -7,9 +7,9 @@ import { connectAbortReason } from './errors';
  * Run a `connect()` that was made while a `disconnect()` is still closing,
  * once that close is done.
  *
- * Both clients can spend a moment in `disconnect()` with the status still
- * `'connected'`: Foxglove while a first-publish hold runs out, rosbridge while
- * it waits for the server to answer the teardown fence. A `connect()` made in that window must neither read
+ * Both bridge clients spend a moment in `disconnect()` with the status still
+ * `'connected'`, while a first message waits and until the bridge answered
+ * (ADR 0042). A `connect()` made in that window must neither read
  * `'connected'` as done nor be lost when the close lands, so it waits here.
  *
  * Two promises the plain `closing.then(connect)` would break:

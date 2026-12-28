@@ -11,7 +11,11 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { FoxgloveClient } from '../src/FoxgloveClient';
 import type { DiscoveryState } from '../src/types';
-import { installMockWebSocket, type MockWebSocketHandle } from './_helpers/mock-websocket';
+import {
+  CLOSE_QUIET_MS,
+  installMockWebSocket,
+  type MockWebSocketHandle,
+} from './_helpers/mock-websocket';
 
 const UNKNOWN: DiscoveryState = { topics: { state: 'unknown' }, services: { state: 'unknown' } };
 
@@ -108,7 +112,7 @@ describe('FoxgloveClient discovery state (ADR 0034)', () => {
     expect(lists).toEqual([0, 0]);
   });
 
-  it('does not mark services available while a disconnect waits on a held first publish', async () => {
+  it('does not mark services available while a disconnect waits on a first message', async () => {
     vi.useFakeTimers();
     try {
       const client = new FoxgloveClient();
@@ -116,7 +120,7 @@ describe('FoxgloveClient discovery state (ADR 0034)', () => {
       const seen: DiscoveryState[] = [];
       client.onDiscoveryStateChange((s) => seen.push(s));
 
-      // A first publish holds about 150 ms; the disconnect waits for it, and the
+      // A first message waits 150 ms; the disconnect waits for it, and the
       // 2 s list wait runs out inside that window.
       await vi.advanceTimersByTimeAsync(1_950);
       client.publish('/cmd', 'std_msgs/msg/String', { data: 'x' });
@@ -254,6 +258,7 @@ describe('FoxgloveClient discovery state (ADR 0034)', () => {
         if (s.topics.state === 'available' && !closing) closing = client.disconnect();
       });
       await connectWith(client, ['services']);
+      await vi.advanceTimersByTimeAsync(CLOSE_QUIET_MS);
       await closing;
       off();
 
@@ -281,6 +286,7 @@ describe('FoxgloveClient discovery state (ADR 0034)', () => {
         if (s.topics.state === 'available' && !closing) closing = client.disconnect();
       });
       await connectWith(client, ['services']);
+      await vi.advanceTimersByTimeAsync(CLOSE_QUIET_MS);
       await closing;
 
       // An intentional disconnect leaves nothing armed: a Node script exits at once.

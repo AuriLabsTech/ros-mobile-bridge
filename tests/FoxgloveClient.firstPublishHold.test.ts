@@ -4,15 +4,20 @@
 /**
  * The first publish on a topic is held, and nothing overtakes it.
  *
- * On Foxglove the first `publish()` to a topic advertises a client channel and
- * holds the message for about 150 ms, so `foxglove_bridge` has created the ROS
- * publisher before data arrives. Up to 0.1.15 the topic counted as advertised
+ * The first `publish()` to a topic advertises a client channel and holds the
+ * message until 150 ms after that, so the robot's subscribers have found the
+ * new ROS publisher before data arrives. Up to 0.1.15 the topic counted as advertised
  * the moment the hold began, so a second publish inside the window went
  * straight to the wire, ahead of the held one, and a `disconnect()` inside the
  * window closed the socket with the held message still on its timer. A stop
  * published right after a move could be overtaken by the move; a stop
  * published as the first message of a fresh connection could be lost
  * (ADR 0018, 2026-10-07 amendment).
+ *
+ * A `disconnect()` lets the hold end, then keeps the socket 20 ms more: the
+ * mock server here offers no `parameters`, so there is nothing to ask it
+ * (ADR 0042). What the two bridges share is in
+ * `firstAndLastMessage.clients.test.ts`.
  *
  * The mock socket ignores every send after `close()`, so a frame present in
  * `sentMessages` is a frame that went out before the close.
@@ -21,6 +26,9 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { FoxgloveClient } from '../src/FoxgloveClient';
 import {
+  CLOSE_QUIET_MS,
+  disconnectUnderFakeTimers,
+  FIRST_MESSAGE_WAIT_MS,
   installMockWebSocket,
   withFakeTimers,
   type MockWebSocketHandle,
@@ -32,7 +40,7 @@ const MOVE = { linear: { x: 0.5, y: 0, z: 0 }, angular: { x: 0, y: 0, z: 0 } };
 const ZERO = { linear: { x: 0, y: 0, z: 0 }, angular: { x: 0, y: 0, z: 0 } };
 
 /** The first-publish hold in the client. */
-const HOLD_MS = 150;
+const HOLD_MS = FIRST_MESSAGE_WAIT_MS;
 
 describe('FoxgloveClient — first-publish hold', () => {
   let ws: MockWebSocketHandle;
@@ -99,13 +107,14 @@ describe('FoxgloveClient — first-publish hold', () => {
       // promised (the outbox may flush on its own tick during the wait), only
       // that both are on the wire before the close.
       client.ensureAdvertised('/robot2/cmd_vel', TWIST);
+      await vi.advanceTimersByTimeAsync(HOLD_MS);
       client.publish('/cmd_vel', TWIST, ZERO, { priority: 'control' });
       client.publish('/robot2/cmd_vel', TWIST, MOVE, { priority: 'control' });
 
       const teardown = client.disconnect();
       expect(socket.readyState).toBe(1);
 
-      await vi.advanceTimersByTimeAsync(HOLD_MS);
+      await vi.advanceTimersByTimeAsync(HOLD_MS + CLOSE_QUIET_MS);
       await teardown;
 
       expect(payloads(socket)).toHaveLength(2);
@@ -121,7 +130,7 @@ describe('FoxgloveClient — first-publish hold', () => {
       client.publish('/cmd_vel', TWIST, ZERO, { priority: 'control' });
 
       const teardown = client.disconnect();
-      await vi.advanceTimersByTimeAsync(HOLD_MS);
+      await vi.advanceTimersByTimeAsync(HOLD_MS + CLOSE_QUIET_MS);
       await teardown;
 
       expect(payloads(socket)).toEqual([MOVE, ZERO]);
@@ -129,14 +138,14 @@ describe('FoxgloveClient — first-publish hold', () => {
     });
   });
 
-  it('disconnect() waits no longer than the rest of the hold', async () => {
+  it('disconnect() waits no longer than the rest of the hold and 20 ms more', async () => {
     await withFakeTimers(async () => {
       const { client, socket } = await connected();
       client.publish('/cmd_vel', TWIST, ZERO);
       await vi.advanceTimersByTimeAsync(HOLD_MS - 10);
 
       const teardown = client.disconnect();
-      await vi.advanceTimersByTimeAsync(10);
+      await vi.advanceTimersByTimeAsync(10 + CLOSE_QUIET_MS);
       await teardown;
 
       expect(payloads(socket)).toEqual([ZERO]);
@@ -168,42 +177,22 @@ describe('FoxgloveClient — first-publish hold', () => {
 
       expect(payloads(socket)).toEqual([]);
       expect(payloads(nextSocket)).toEqual([]);
-      await client.disconnect();
+      await disconnectUnderFakeTimers(client);
     });
   });
 
-  it('a held message that cannot be sent does not hang disconnect() or swallow the stop behind it', async () => {
+  it('a first message that cannot be sent throws to its caller, and the stop behind it still goes out', async () => {
     await withFakeTimers(async () => {
       const { client, socket } = await connected();
-      // JSON cannot carry a bigint, so sending this throws inside the hold's
-      // timer, where nothing reaches the caller.
-      client.publish('/cmd_vel', TWIST, { linear: { x: 1n } });
+      // JSON cannot carry a bigint.
+      expect(() => client.publish('/cmd_vel', TWIST, { linear: { x: 1n } })).toThrow(TypeError);
       client.publish('/cmd_vel', TWIST, ZERO, { priority: 'control' });
 
       const teardown = client.disconnect();
-      await vi.advanceTimersByTimeAsync(HOLD_MS);
+      await vi.advanceTimersByTimeAsync(HOLD_MS + CLOSE_QUIET_MS);
       await teardown;
 
       expect(payloads(socket)).toEqual([ZERO]);
-      expect(socket.readyState).toBe(3);
-    });
-  });
-
-  it('waits for a hold that begins while disconnect() is already waiting', async () => {
-    await withFakeTimers(async () => {
-      const { client, socket } = await connected();
-      client.publish('/robot1/cmd_vel', TWIST, MOVE);
-
-      const teardown = client.disconnect();
-      // The app's stop handler runs after disconnect() began, and this is its
-      // first publish on the second robot's topic.
-      await vi.advanceTimersByTimeAsync(100);
-      client.publish('/robot2/cmd_vel', TWIST, ZERO, { priority: 'control' });
-
-      await vi.advanceTimersByTimeAsync(HOLD_MS);
-      await teardown;
-
-      expect(payloads(socket)).toEqual([MOVE, ZERO]);
       expect(socket.readyState).toBe(3);
     });
   });
@@ -216,7 +205,7 @@ describe('FoxgloveClient — first-publish hold', () => {
       // Switching robots without awaiting the disconnect.
       const teardown = client.disconnect();
       const next = client.connect('ws://other-robot:8765');
-      await vi.advanceTimersByTimeAsync(HOLD_MS);
+      await vi.advanceTimersByTimeAsync(HOLD_MS + CLOSE_QUIET_MS);
       await teardown;
 
       const nextSocket = ws.last();
@@ -231,7 +220,7 @@ describe('FoxgloveClient — first-publish hold', () => {
       expect(payloads(socket)).toEqual([ZERO]);
       expect(client.isConnected).toBe(true);
       expect(nextSocket.readyState).toBe(1);
-      await client.disconnect();
+      await disconnectUnderFakeTimers(client);
     });
   });
 
@@ -247,7 +236,7 @@ describe('FoxgloveClient — first-publish hold', () => {
         (e: unknown) => (e as Error).name,
       );
       const second = client.disconnect();
-      await vi.advanceTimersByTimeAsync(HOLD_MS);
+      await vi.advanceTimersByTimeAsync(HOLD_MS + CLOSE_QUIET_MS);
       await Promise.all([first, second]);
 
       // The user's last call was disconnect(), so no new socket may open.

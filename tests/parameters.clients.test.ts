@@ -10,7 +10,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { FoxgloveClient } from '../src/FoxgloveClient';
 import { RosbridgeClient } from '../src/RosbridgeClient';
-import { installMockWebSocket, type MockWebSocketHandle } from './_helpers/mock-websocket';
+import {
+  CLOSE_QUIET_MS,
+  disconnectUnderFakeTimers,
+  installMockWebSocket,
+  type MockWebSocketHandle,
+} from './_helpers/mock-websocket';
 
 type Socket = ReturnType<MockWebSocketHandle['last']>;
 
@@ -75,7 +80,7 @@ describe('parameter service lists', () => {
     void client.getParameterNodes().then(() => (again = true));
     await vi.advanceTimersByTimeAsync(0);
     expect(again).toBe(true);
-    await client.disconnect();
+    await disconnectUnderFakeTimers(client);
   });
 
   it('Foxglove: callService made right after connect waits for the first service list', async () => {
@@ -112,7 +117,11 @@ describe('parameter service lists', () => {
         client.getParameterNodes().catch((e: unknown) => (teardownError = e));
       }
     });
-    await client.disconnect();
+    // Only as far as the close: a wait opened by it must still be running when
+    // the next connection asks.
+    const closing = client.disconnect();
+    await vi.advanceTimersByTimeAsync(CLOSE_QUIET_MS);
+    await closing;
     // Not connected any more, so nothing to wait for.
     await vi.advanceTimersByTimeAsync(0);
     expect(asked).toBe(true);
@@ -137,7 +146,7 @@ describe('parameter service lists', () => {
     advertiseServices(next, ['/b/list_parameters']);
     await vi.advanceTimersByTimeAsync(0);
     expect(next.sentBinary.length).toBe(1);
-    await client.disconnect();
+    await disconnectUnderFakeTimers(client);
   });
 
   it('Foxglove: a bridge without the services capability is discovery-unavailable', async () => {

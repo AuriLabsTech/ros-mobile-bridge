@@ -11,7 +11,9 @@
  * advertisement down and advertises the new type.
  *
  * Second rule, same ADR: a control-priority publish waits in the outbox for
- * the next tick, while a teardown writes its frame at once. Before this fix a
+ * the next tick, while a teardown for a new type writes its frame at once (as
+ * the app's own unadvertise() does on rosbridge; on Foxglove that one is
+ * written a second later, ADR 0042). Before this fix a
  * stop published at `priority: 'control'` just before `unadvertise()` reached
  * the wire after the teardown, on a released channel. The topic's pending
  * control publish now goes out before any teardown of that topic.
@@ -21,6 +23,8 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { FoxgloveClient } from '../src/FoxgloveClient';
 import { RosbridgeClient } from '../src/RosbridgeClient';
 import {
+  CLOSE_QUIET_MS,
+  FIRST_MESSAGE_WAIT_MS,
   installMockWebSocket,
   withFakeTimers,
   type MockWebSocket,
@@ -29,9 +33,13 @@ import {
 
 const TWIST = 'geometry_msgs/msg/Twist';
 const STAMPED = 'geometry_msgs/msg/TwistStamped';
-const HOLD_MS = 150;
+const HOLD_MS = FIRST_MESSAGE_WAIT_MS;
+/** Foxglove: the app's own unadvertise() is written this long after the call (ADR 0042). */
+const UNADVERTISE_MS = 1_000;
 /** Foxglove: a new type's advertise waits this long after the old type's teardown (ADR 0039, 2026-12-08 amendment). */
 const RETYPE_GAP_MS = 100;
+/** Foxglove: the old type stays this long after its last message on a server that cannot be asked (ADR 0042). */
+const DELIVERY_MS = CLOSE_QUIET_MS;
 
 const twist = (x: number) => ({ linear: { x, y: 0, z: 0 }, angular: { x: 0, y: 0, z: 0 } });
 const stamped = (x: number) => ({ header: { frame_id: 'base' }, twist: twist(x) });
@@ -71,7 +79,9 @@ describe('advertising by type (ADR 0039)', () => {
       await withFakeTimers(async () => {
         const { client, socket } = await connected();
         client.publish('/cmd_vel', TWIST, twist(1));
+        await vi.advanceTimersByTimeAsync(HOLD_MS);
         client.publish('/cmd_vel', STAMPED, stamped(2));
+        await vi.advanceTimersByTimeAsync(HOLD_MS);
         expect(frames(socket)).toEqual([
           `advertise:${TWIST}`,
           'publish:1',
@@ -86,6 +96,7 @@ describe('advertising by type (ADR 0039)', () => {
       await withFakeTimers(async () => {
         const { client, socket } = await connected();
         client.publish('/cmd_vel', TWIST, twist(1));
+        await vi.advanceTimersByTimeAsync(HOLD_MS);
         client.publish('/cmd_vel', 'geometry_msgs/Twist', twist(2));
         client.ensureAdvertised('/cmd_vel', TWIST);
         expect(frames(socket)).toEqual([`advertise:${TWIST}`, 'publish:1', 'publish:2']);
@@ -109,6 +120,7 @@ describe('advertising by type (ADR 0039)', () => {
       await withFakeTimers(async () => {
         const { client, socket } = await connected();
         client.publish('/cmd_vel', TWIST, twist(0.5));
+        await vi.advanceTimersByTimeAsync(HOLD_MS);
         client.publish('/cmd_vel', TWIST, twist(0), { priority: 'control' });
         client.unadvertise('/cmd_vel');
         await vi.advanceTimersByTimeAsync(50);
@@ -125,9 +137,10 @@ describe('advertising by type (ADR 0039)', () => {
       await withFakeTimers(async () => {
         const { client, socket } = await connected();
         client.publish('/cmd_vel', TWIST, twist(0.5));
+        await vi.advanceTimersByTimeAsync(HOLD_MS);
         client.publish('/cmd_vel', TWIST, twist(0), { priority: 'control' });
         client.publish('/cmd_vel', STAMPED, stamped(0.3), { priority: 'control' });
-        await vi.advanceTimersByTimeAsync(50);
+        await vi.advanceTimersByTimeAsync(HOLD_MS + 50);
         expect(frames(socket)).toEqual([
           `advertise:${TWIST}`,
           'publish:0.5',
@@ -143,9 +156,11 @@ describe('advertising by type (ADR 0039)', () => {
       await withFakeTimers(async () => {
         const { client, socket } = await connected();
         client.publish('/cmd_vel', TWIST, twist(0.5));
+        await vi.advanceTimersByTimeAsync(HOLD_MS);
         // JSON cannot encode a BigInt: the send throws when the entry leaves.
         client.publish('/cmd_vel', TWIST, { bad: 1n }, { priority: 'control' });
         expect(() => client.publish('/cmd_vel', STAMPED, stamped(2))).not.toThrow();
+        await vi.advanceTimersByTimeAsync(HOLD_MS);
         expect(frames(socket)).toEqual([
           `advertise:${TWIST}`,
           'publish:0.5',
@@ -165,9 +180,10 @@ describe('advertising by type (ADR 0039)', () => {
       await withFakeTimers(async () => {
         const { client, socket } = await connected();
         client.publish('/cmd_vel', TWIST, twist(1));
+        await vi.advanceTimersByTimeAsync(HOLD_MS);
         client.publish('/cmd_vel', STAMPED, stamped(2));
         client.publish('/cmd_vel', STAMPED, stamped(0), { priority: 'control' });
-        await vi.advanceTimersByTimeAsync(50);
+        await vi.advanceTimersByTimeAsync(HOLD_MS + 50);
         const types = socket.sentJson
           .filter((m) => m.op === 'publish' && m.topic === '/cmd_vel')
           .map((m) => m.type);
@@ -178,6 +194,9 @@ describe('advertising by type (ADR 0039)', () => {
     it("another topic's pending control publish keeps its tick", async () => {
       await withFakeTimers(async () => {
         const { client, socket } = await connected();
+        client.ensureAdvertised('/other', TWIST);
+        client.ensureAdvertised('/cmd_vel', TWIST);
+        await vi.advanceTimersByTimeAsync(HOLD_MS);
         client.publish('/other', TWIST, twist(9), { priority: 'control' });
         client.publish('/cmd_vel', TWIST, twist(0), { priority: 'control' });
         client.unadvertise('/cmd_vel');
@@ -239,7 +258,7 @@ describe('advertising by type (ADR 0039)', () => {
         client.publish('/cmd_vel', TWIST, twist(1));
         await vi.advanceTimersByTimeAsync(HOLD_MS + 10);
         client.publish('/cmd_vel', STAMPED, stamped(2));
-        await vi.advanceTimersByTimeAsync(RETYPE_GAP_MS + HOLD_MS + 10);
+        await vi.advanceTimersByTimeAsync(DELIVERY_MS + RETYPE_GAP_MS + HOLD_MS + 10);
         const seen = frames(socket, from);
         const oldId = Number(seen[0]?.split(':')[1]);
         const newId = Number(seen[3]?.split(':')[1]);
@@ -275,7 +294,7 @@ describe('advertising by type (ADR 0039)', () => {
         const from = socket.sentMessages.length;
         client.ensureAdvertised('/cmd_vel', TWIST);
         client.ensureAdvertised('/cmd_vel', STAMPED);
-        await vi.advanceTimersByTimeAsync(RETYPE_GAP_MS);
+        await vi.advanceTimersByTimeAsync(DELIVERY_MS + RETYPE_GAP_MS);
         const seen = frames(socket, from);
         const oldId = Number(seen[0]?.split(':')[1]);
         expect(seen).toEqual([
@@ -294,7 +313,7 @@ describe('advertising by type (ADR 0039)', () => {
         const from = socket.sentMessages.length;
         client.publish('/cmd_vel', TWIST, twist(0), { priority: 'control' });
         client.unadvertise('/cmd_vel');
-        await vi.advanceTimersByTimeAsync(50);
+        await vi.advanceTimersByTimeAsync(UNADVERTISE_MS);
         const seen = frames(socket, from);
         const id = Number(seen[0]?.split(':')[1]);
         expect(seen).toEqual([`data:${id}:0`, `unadvertise:${id}`]);
@@ -309,7 +328,7 @@ describe('advertising by type (ADR 0039)', () => {
         const from = socket.sentMessages.length;
         client.publish('/cmd_vel', TWIST, twist(0), { priority: 'control' });
         client.publish('/cmd_vel', STAMPED, stamped(0.3), { priority: 'control' });
-        await vi.advanceTimersByTimeAsync(RETYPE_GAP_MS + HOLD_MS + 10);
+        await vi.advanceTimersByTimeAsync(DELIVERY_MS + RETYPE_GAP_MS + HOLD_MS + 10);
         const seen = frames(socket, from);
         const oldId = Number(seen[0]?.split(':')[1]);
         const newId = Number(seen[2]?.split(':')[1]);
@@ -337,11 +356,14 @@ describe('advertising by type (ADR 0039)', () => {
         const from = socket.sentMessages.length;
         // JSON cannot encode a BigInt: the send throws when the entry leaves.
         client.publish('/cmd_vel', TWIST, { bad: 1n }, { priority: 'control' });
-        expect(() => client.unadvertise('/cmd_vel')).not.toThrow();
+        // A type switch writes the entry at once; an unadvertise() leaves it a
+        // second to go out on its own tick.
+        expect(() => client.publish('/cmd_vel', STAMPED, stamped(2))).not.toThrow();
+        await vi.advanceTimersByTimeAsync(DELIVERY_MS);
         expect(frames(socket, from)).toEqual([expect.stringMatching(/^unadvertise:\d+$/)]);
-        // The control entry, not a first-publish hold, names the failure.
+        // The control entry, not a first message's wait, names the failure.
         expect(lines.join('\n')).toContain('A pending publish on "/cmd_vel"');
-        expect(lines.join('\n')).not.toContain('held publish');
+        expect(lines.join('\n')).not.toContain('waiting publish');
       });
     });
 
@@ -352,7 +374,7 @@ describe('advertising by type (ADR 0039)', () => {
         client.publish('/cmd_vel', TWIST, twist(1));
         client.publish('/cmd_vel', TWIST, twist(0));
         client.publish('/cmd_vel', STAMPED, stamped(2));
-        await vi.advanceTimersByTimeAsync(RETYPE_GAP_MS + HOLD_MS + 10);
+        await vi.advanceTimersByTimeAsync(DELIVERY_MS + RETYPE_GAP_MS + HOLD_MS + 10);
         const seen = frames(socket, from);
         const oldId = Number(seen[0]?.split(':')[1]);
         const newId = Number(seen[4]?.split(':')[1]);
@@ -381,7 +403,7 @@ describe('advertising by type (ADR 0039)', () => {
           const from = socket.sentMessages.length;
           client.publish('/cmd_vel', STAMPED, stamped(2));
           client.publish('/cmd_vel', STAMPED, stamped(3));
-          await vi.advanceTimersByTimeAsync(RETYPE_GAP_MS - 1);
+          await vi.advanceTimersByTimeAsync(DELIVERY_MS + RETYPE_GAP_MS - 1);
           expect(frames(socket, from)).toEqual([expect.stringMatching(/^unadvertise:\d+$/)]);
           await vi.advanceTimersByTimeAsync(1);
           const newAdvertise = frames(socket, from)[1];
@@ -402,9 +424,28 @@ describe('advertising by type (ADR 0039)', () => {
           await vi.advanceTimersByTimeAsync(HOLD_MS + 10);
           const from = socket.sentMessages.length;
           client.unadvertise('/cmd_vel');
-          await vi.advanceTimersByTimeAsync(40);
+          await vi.advanceTimersByTimeAsync(UNADVERTISE_MS + 40);
           client.publish('/cmd_vel', STAMPED, stamped(2));
           await vi.advanceTimersByTimeAsync(RETYPE_GAP_MS - 40 - 1);
+          expect(frames(socket, from)).toHaveLength(1);
+          await vi.advanceTimersByTimeAsync(1);
+          expect(frames(socket, from)[1]).toMatch(new RegExp(`^advertise:\\d+:${STAMPED}$`));
+        });
+      });
+
+      it('a publish in another type before that unadvertise is written does not wait out its second, and waits from there', async () => {
+        await withFakeTimers(async () => {
+          const { client, socket } = await connected();
+          client.publish('/cmd_vel', TWIST, twist(1));
+          await vi.advanceTimersByTimeAsync(HOLD_MS + 10);
+          const from = socket.sentMessages.length;
+          client.unadvertise('/cmd_vel');
+          await vi.advanceTimersByTimeAsync(40);
+          expect(frames(socket, from)).toEqual([]);
+          client.publish('/cmd_vel', STAMPED, stamped(2));
+          await vi.advanceTimersByTimeAsync(DELIVERY_MS);
+          expect(frames(socket, from)).toEqual([expect.stringMatching(/^unadvertise:\d+$/)]);
+          await vi.advanceTimersByTimeAsync(RETYPE_GAP_MS - 1);
           expect(frames(socket, from)).toHaveLength(1);
           await vi.advanceTimersByTimeAsync(1);
           expect(frames(socket, from)[1]).toMatch(new RegExp(`^advertise:\\d+:${STAMPED}$`));
@@ -418,6 +459,7 @@ describe('advertising by type (ADR 0039)', () => {
           await vi.advanceTimersByTimeAsync(HOLD_MS + 10);
           const from = socket.sentMessages.length;
           client.unadvertise('/cmd_vel');
+          await vi.advanceTimersByTimeAsync(UNADVERTISE_MS);
           client.publish('/cmd_vel', 'geometry_msgs/Twist', twist(2));
           expect(frames(socket, from)[1]).toMatch(
             new RegExp(`^advertise:\\d+:geometry_msgs/Twist$`),
@@ -431,7 +473,7 @@ describe('advertising by type (ADR 0039)', () => {
           client.publish('/cmd_vel', TWIST, twist(1));
           await vi.advanceTimersByTimeAsync(HOLD_MS + 10);
           client.unadvertise('/cmd_vel');
-          await vi.advanceTimersByTimeAsync(RETYPE_GAP_MS);
+          await vi.advanceTimersByTimeAsync(UNADVERTISE_MS + RETYPE_GAP_MS);
           const from = socket.sentMessages.length;
           client.publish('/cmd_vel', STAMPED, stamped(2));
           expect(frames(socket, from)).toEqual([
@@ -440,7 +482,7 @@ describe('advertising by type (ADR 0039)', () => {
         });
       });
 
-      it('an unadvertise() inside the gap advertises at once, so a queued stop goes out on a live channel', async () => {
+      it('an unadvertise() inside the gap waits for the advertise and a queued stop, then takes the channel down', async () => {
         await withFakeTimers(async () => {
           const { client, socket } = await connected();
           client.publish('/cmd_vel', TWIST, twist(1));
@@ -448,8 +490,10 @@ describe('advertising by type (ADR 0039)', () => {
           const from = socket.sentMessages.length;
           client.publish('/cmd_vel', STAMPED, stamped(2));
           client.publish('/cmd_vel', STAMPED, stamped(0), { priority: 'control' });
-          await vi.advanceTimersByTimeAsync(20);
+          await vi.advanceTimersByTimeAsync(DELIVERY_MS + 20);
           client.unadvertise('/cmd_vel');
+          expect(frames(socket, from)).toEqual([expect.stringMatching(/^unadvertise:\d+$/)]);
+          await vi.advanceTimersByTimeAsync(RETYPE_GAP_MS - 20 + HOLD_MS + UNADVERTISE_MS);
           const seen = frames(socket, from);
           const newId = Number(seen[1]?.split(':')[1]);
           expect(seen).toEqual([
@@ -460,7 +504,7 @@ describe('advertising by type (ADR 0039)', () => {
             `unadvertise:${newId}`,
           ]);
           // Nothing left to fire: no second advertise, no late data.
-          await vi.advanceTimersByTimeAsync(RETYPE_GAP_MS + HOLD_MS);
+          await vi.advanceTimersByTimeAsync(RETYPE_GAP_MS + HOLD_MS + UNADVERTISE_MS);
           expect(frames(socket, from)).toHaveLength(5);
         });
       });
@@ -473,7 +517,7 @@ describe('advertising by type (ADR 0039)', () => {
           const from = socket.sentMessages.length;
           client.publish('/cmd_vel', STAMPED, stamped(0));
           const done = client.disconnect();
-          await vi.advanceTimersByTimeAsync(RETYPE_GAP_MS + HOLD_MS + 10);
+          await vi.advanceTimersByTimeAsync(DELIVERY_MS + RETYPE_GAP_MS + HOLD_MS + CLOSE_QUIET_MS);
           await done;
           const seen = frames(socket, from);
           const newId = Number(seen[1]?.split(':')[1]);
@@ -491,6 +535,7 @@ describe('advertising by type (ADR 0039)', () => {
           client.publish('/cmd_vel', TWIST, twist(1));
           await vi.advanceTimersByTimeAsync(HOLD_MS + 10);
           client.unadvertise('/cmd_vel');
+          await vi.advanceTimersByTimeAsync(UNADVERTISE_MS);
           // A clock resync steps the wall clock back an hour.
           vi.setSystemTime(Date.now() - 3_600_000);
           const from = socket.sentMessages.length;
@@ -500,6 +545,7 @@ describe('advertising by type (ADR 0039)', () => {
           const seen = frames(socket, from);
           const newId = Number(seen[0]?.split(':')[1]);
           expect(seen.slice(0, 2)).toEqual([`advertise:${newId}:${STAMPED}`, `data:${newId}:0`]);
+          await vi.advanceTimersByTimeAsync(CLOSE_QUIET_MS);
           await done;
         });
       });
@@ -512,7 +558,7 @@ describe('advertising by type (ADR 0039)', () => {
           client.ensureAdvertised('/cmd_vel', STAMPED);
           await vi.advanceTimersByTimeAsync(30);
           client.publish('/cmd_vel', STAMPED, stamped(2), { priority: 'control' });
-          await vi.advanceTimersByTimeAsync(RETYPE_GAP_MS - 30 + HOLD_MS - 1);
+          await vi.advanceTimersByTimeAsync(DELIVERY_MS + RETYPE_GAP_MS - 30 + HOLD_MS - 1);
           const seen = frames(socket, from);
           expect(seen).toHaveLength(2);
           expect(seen[1]).toMatch(new RegExp(`^advertise:\\d+:${STAMPED}$`));
@@ -530,7 +576,9 @@ describe('advertising by type (ADR 0039)', () => {
           client.ensureAdvertised('/cmd_vel', TWIST);
           const from = socket.sentMessages.length;
           client.ensureAdvertised('/cmd_vel', STAMPED);
-          await client.disconnect();
+          const done = client.disconnect();
+          await vi.advanceTimersByTimeAsync(CLOSE_QUIET_MS);
+          await done;
           await vi.advanceTimersByTimeAsync(RETYPE_GAP_MS + HOLD_MS);
           const seen = frames(socket, from);
           expect(seen.filter((f) => f.includes(STAMPED))).toEqual([]);

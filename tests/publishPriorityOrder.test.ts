@@ -14,6 +14,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { FoxgloveClient } from '../src/FoxgloveClient';
 import { RosbridgeClient } from '../src/RosbridgeClient';
 import {
+  advertiseAhead,
   installMockWebSocket,
   type MockWebSocketHandle,
   type MockWebSocket,
@@ -55,9 +56,8 @@ async function foxglove(): Promise<{ client: FoxgloveClient; socket: MockWebSock
     }),
   );
   await promise;
-  // Advertised ahead, so no publish below takes the first-message hold.
-  client.ensureAdvertised('/button', BOOL);
-  client.ensureAdvertised('/other', BOOL);
+  // Advertised ahead, so no publish below is a first message, which waits.
+  await advertiseAhead(client, { '/button': BOOL, '/other': BOOL });
   return { client, socket };
 }
 
@@ -87,6 +87,7 @@ async function rosbridge(): Promise<{ client: RosbridgeClient; socket: MockWebSo
   const socket = ws.last();
   socket.simulateOpen();
   await promise;
+  await advertiseAhead(client, { '/button': BOOL, '/other': BOOL });
   return { client, socket };
 }
 

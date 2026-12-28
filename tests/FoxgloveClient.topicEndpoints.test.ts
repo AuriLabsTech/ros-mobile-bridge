@@ -15,7 +15,11 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { FoxgloveClient } from '../src/FoxgloveClient';
 import type { ProtocolClientOptions } from '../src/types';
-import { installMockWebSocket, type MockWebSocketHandle } from './_helpers/mock-websocket';
+import {
+  disconnectUnderFakeTimers,
+  installMockWebSocket,
+  type MockWebSocketHandle,
+} from './_helpers/mock-websocket';
 
 type Socket = ReturnType<MockWebSocketHandle['last']>;
 
@@ -279,6 +283,7 @@ describe('FoxgloveClient — getTopicEndpoints', () => {
     const { client, socket } = await connected();
     await touchAndSettle(client, socket);
     client.unadvertise('/cmd_in');
+    await vi.advanceTimersByTimeAsync(1_000); // the topic leaves the bridge
 
     const answer = await ask(
       client,
@@ -352,8 +357,7 @@ describe('FoxgloveClient — getTopicEndpoints', () => {
     pending.catch(() => {});
     await vi.advanceTimersByTimeAsync(0);
 
-    await client.disconnect();
-    await vi.advanceTimersByTimeAsync(5_000);
+    await disconnectUnderFakeTimers(client);
 
     await expect(pending).rejects.toThrow('Not connected');
   });
@@ -361,7 +365,7 @@ describe('FoxgloveClient — getTopicEndpoints', () => {
   it('starts over on reconnect: no rebuild seen on the new connection yet', async () => {
     const { client, socket } = await connected();
     await touchAndSettle(client, socket);
-    await client.disconnect();
+    await disconnectUnderFakeTimers(client);
 
     const again = client.connect('ws://localhost:8765');
     const socket2 = ws.last();

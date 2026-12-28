@@ -11,7 +11,11 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { FoxgloveClient } from '../src/FoxgloveClient';
 import { RosbridgeClient } from '../src/RosbridgeClient';
-import { installMockWebSocket, type MockWebSocketHandle } from './_helpers/mock-websocket';
+import {
+  disconnectUnderFakeTimers,
+  installMockWebSocket,
+  type MockWebSocketHandle,
+} from './_helpers/mock-websocket';
 
 describe('getPublishPermission', () => {
   let ws: MockWebSocketHandle;
@@ -53,7 +57,7 @@ describe('getPublishPermission', () => {
   it("Foxglove: back to 'unknown' after disconnect, and re-read on reconnect", async () => {
     const client = new FoxgloveClient();
     await foxgloveConnect(client, ['clientPublish']);
-    await client.disconnect();
+    await disconnectUnderFakeTimers(client);
     expect(client.getPublishPermission()).toBe('unknown');
 
     await foxgloveConnect(client, []);

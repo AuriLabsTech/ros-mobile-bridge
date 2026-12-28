@@ -4,6 +4,7 @@ import { MessageReader, MessageWriter } from '@foxglove/rosmsg2-serialization';
 import { FoxgloveClient } from '../src/FoxgloveClient';
 import type { RosMessage } from '../src/types';
 import {
+  advertiseAhead,
   installMockWebSocket,
   foxgloveMessageDataFrame,
   foxgloveServiceCallResponseFrame,
@@ -306,9 +307,9 @@ describe('FoxgloveClient', () => {
     socket.simulateMessage(JSON.stringify({ op: 'advertise', channels: [] }));
     await connectPromise;
 
-    // Pre-advertise so the publish path skips the 150 ms first-message delay
-    // and lands in the outbox immediately.
-    client.ensureAdvertised('/cmd_vel', 'geometry_msgs/msg/Twist');
+    // Advertised past the first-message wait, so each publish lands in the
+    // outbox immediately.
+    await advertiseAhead(client, { '/cmd_vel': 'geometry_msgs/msg/Twist' });
 
     // Five stale control-priority publishes followed by a zero-Twist release.
     // Without conflation, all six drain and the robot moves until the last
@@ -356,8 +357,10 @@ describe('FoxgloveClient', () => {
     socket.simulateMessage(JSON.stringify({ op: 'advertise', channels: [] }));
     await connectPromise;
 
-    client.ensureAdvertised('/cmd_vel', 'geometry_msgs/msg/Twist');
-    client.ensureAdvertised('/e_stop', 'std_msgs/msg/Bool');
+    await advertiseAhead(client, {
+      '/cmd_vel': 'geometry_msgs/msg/Twist',
+      '/e_stop': 'std_msgs/msg/Bool',
+    });
 
     // /cmd_vel first appears at slot 0, /e_stop at slot 1. Subsequent /cmd_vel
     // publishes replace slot 0 (do not move to back), so drain order is

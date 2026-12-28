@@ -13,6 +13,8 @@ import { FoxgloveClient } from '../src/FoxgloveClient';
 import { RosbridgeClient } from '../src/RosbridgeClient';
 import { ROBOT_NOW, RobotTimeUnknownError } from '../src';
 import {
+  disconnectUnderFakeTimers,
+  FIRST_MESSAGE_WAIT_MS,
   installMockWebSocket,
   withFakeTimers,
   type MockWebSocketHandle,
@@ -180,7 +182,7 @@ describe('ROBOT_NOW on Foxglove', () => {
     await withFakeTimers(async () => {
       const { client, socket } = await connected();
       await twoFrames(socket);
-      await client.disconnect();
+      await disconnectUnderFakeTimers(client);
       expect(client.getRobotTimeStatus()).toEqual({
         source: 'unknown',
         simTime: null,
@@ -200,21 +202,27 @@ describe('ROBOT_NOW on rosbridge', () => {
   });
 
   it('sends the placeholder as "now" for the bridge to stamp, and reports source bridge', async () => {
-    const client = new RosbridgeClient();
-    const promise = client.connect('ws://localhost:9090');
-    const socket = ws.last();
-    socket.simulateOpen();
-    await promise;
+    await withFakeTimers(async () => {
+      const client = new RosbridgeClient();
+      const promise = client.connect('ws://localhost:9090');
+      const socket = ws.last();
+      socket.simulateOpen();
+      await promise;
 
-    expect(client.getRobotTimeStatus()).toEqual({
-      source: 'bridge',
-      simTime: null,
-      sampleAgeMs: null,
+      expect(client.getRobotTimeStatus()).toEqual({
+        source: 'bridge',
+        simTime: null,
+        sampleAgeMs: null,
+      });
+      client.publish('/servo/twist', STAMPED, MSG);
+      await vi.advanceTimersByTimeAsync(FIRST_MESSAGE_WAIT_MS);
+      const publish = socket.sentJson.find((m) => m.op === 'publish');
+      expect(publish?.msg).toEqual({
+        header: { stamp: 'now', frame_id: 'base_link' },
+        twist: TWIST,
+      });
+      expect(MSG.header.stamp).toBe(ROBOT_NOW);
     });
-    client.publish('/servo/twist', STAMPED, MSG);
-    const publish = socket.sentJson.find((m) => m.op === 'publish');
-    expect(publish?.msg).toEqual({ header: { stamp: 'now', frame_id: 'base_link' }, twist: TWIST });
-    expect(MSG.header.stamp).toBe(ROBOT_NOW);
   });
 });
 
