@@ -109,6 +109,27 @@ describe('onLatency — passive measurement from real round trips', () => {
       expect(samples[0]).toBeGreaterThanOrEqual(0);
     });
 
+    it('a device clock set back during the call changes no sample', async () => {
+      await withFakeTimers(async () => {
+        const samples: number[] = [];
+        const { client, socket } = await connected((ms) => samples.push(ms));
+        const call = client.callService(SERVICE, { data: true });
+        await flush();
+        const sent = findSentServiceCallRequest(socket);
+        await vi.advanceTimersByTimeAsync(12);
+        vi.setSystemTime(Date.now() - 5_000);
+        const payload = new MessageWriter(parseRosMsgDef(RESP_DEF, { ros2: true })).writeMessage({
+          success: true,
+          message: 'ok',
+        });
+        socket.simulateMessage(
+          foxgloveServiceCallResponseFrame(SERVICE_ID, sent!.callId, 'cdr', payload),
+        );
+        await call;
+        expect(samples).toEqual([12]);
+      });
+    });
+
     it('reports a sample for a failure frame too: the round trip completed', async () => {
       // A `serviceCallFailure` means the request reached the bridge and an
       // answer came back. That the service failed is a different fact from how
@@ -216,6 +237,48 @@ describe('onLatency — passive measurement from real round trips', () => {
       // The connect path's own `/rosapi/topics` and `/rosapi/services` reads
       // are round trips too and are still unanswered here, so this is the one.
       expect(samples).toHaveLength(1);
+    });
+
+    it('a device clock set back during the call changes no sample', async () => {
+      await withFakeTimers(async () => {
+        const samples: number[] = [];
+        const { client, socket } = await connected({ onLatency: (ms) => samples.push(ms) });
+        const call = client.callService('/dock', {});
+        await flush();
+        const sent = lastCall(socket, '/dock');
+        await vi.advanceTimersByTimeAsync(12);
+        vi.setSystemTime(Date.now() - 5_000);
+        socket.simulateMessage(
+          JSON.stringify({ op: 'service_response', id: sent!.id, result: true, values: {} }),
+        );
+        await call;
+        expect(samples).toEqual([12]);
+      });
+    });
+
+    it('with no monotonic clock in the runtime, a clock set back gives no sample', async () => {
+      await withFakeTimers(async () => {
+        vi.stubGlobal('performance', undefined);
+        try {
+          const samples: number[] = [];
+          const { client, socket } = await connected({ onLatency: (ms) => samples.push(ms) });
+          const answer = async (step: () => void): Promise<void> => {
+            const call = client.callService('/dock', {});
+            await flush();
+            const sent = lastCall(socket, '/dock');
+            step();
+            socket.simulateMessage(
+              JSON.stringify({ op: 'service_response', id: sent!.id, result: true, values: {} }),
+            );
+            await call;
+          };
+          await answer(() => vi.setSystemTime(Date.now() + 12));
+          await answer(() => vi.setSystemTime(Date.now() - 5_000));
+          expect(samples).toEqual([12]);
+        } finally {
+          vi.unstubAllGlobals();
+        }
+      });
     });
 
     it('probes an idle connection on /rosapi/get_time, not /rosapi/topics', async () => {

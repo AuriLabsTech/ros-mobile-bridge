@@ -98,6 +98,7 @@ import {
   type LinkBacklogTracker,
 } from './LinkBacklog';
 import { EstimatedClock, refuseRobotNow } from './robotTime';
+import { roundTripMs, roundTripStart } from './roundTrip';
 import { withSource } from './topicSource';
 import { connectAfterDisconnect } from './connectAfterDisconnect';
 import { base64ToUint8 } from './base64';
@@ -1039,34 +1040,20 @@ export class FoxgloveClient implements IProtocolClient {
     this.lastError = null;
 
     this.log(`Opening WebSocket to ${this.url}...`);
-    let attempt = this.performConnect();
-    if (signal) {
-      const onAbort = (): void => {
-        this.abortPendingConnect(connectAbortReason(signal));
-      };
-      signal.addEventListener('abort', onAbort);
-      // Remove the listener as soon as the attempt settles either way, so a
-      // long-lived signal neither accumulates listeners across attempts nor
-      // can touch the established connection (the signal governs the
-      // attempt, not the connection).
-      attempt = attempt.finally(() => {
-        signal.removeEventListener('abort', onAbort);
-      });
-    }
-    this.pendingConnect = attempt;
-    return attempt;
+    return this.performConnect(signal);
   }
 
   /**
    * Settle the in-flight connect attempt as cancelled: close the socket,
    * clear all attempt state, and reject the caller's promise with `reason`.
-   * No-op when no attempt is pending. An abort is not an error: `lastError`
-   * stays untouched, status lands on 'disconnected', and no reconnect is
-   * scheduled.
+   * Returns false when no attempt is pending. An abort is not an error:
+   * `lastError` stays untouched, status lands on 'disconnected', and no
+   * reconnect is scheduled. A listener may connect() on that status, so the
+   * caller must touch nothing of the connection after a true.
    */
-  private abortPendingConnect(reason: unknown): void {
+  private abortPendingConnect(reason: unknown): boolean {
     const reject = this.connectReject;
-    if (!reject) return;
+    if (!reject) return false;
     this.connectResolve = null;
     this.connectReject = null;
     this.pendingConnect?.catch(() => {}); // pre-handled cancellation (ADR 0003)
@@ -1076,6 +1063,7 @@ export class FoxgloveClient implements IProtocolClient {
     this.reconnect.end();
     this.setStatus('disconnected');
     reject(reason as Error);
+    return true;
   }
 
   async disconnect(): Promise<void> {
@@ -1084,11 +1072,10 @@ export class FoxgloveClient implements IProtocolClient {
 
     // A disconnect() while a connect attempt is in flight is a cancellation
     // of that attempt: settle the caller's promise instead of orphaning it
-    // (pre-ADR-0003 behavior left it pending forever). No-op when nothing
-    // is pending.
-    this.abortPendingConnect(
-      connectAbortReason(undefined, 'Connection attempt cancelled by disconnect()'),
-    );
+    // (pre-ADR-0003 behavior left it pending forever). That is the whole
+    // teardown, so nothing is left to close.
+    const cancelled = connectAbortReason(undefined, 'Connection attempt cancelled by disconnect()');
+    if (this.abortPendingConnect(cancelled)) return;
     // A reconnect waiting for its delay ends here too: no cycle runs after a
     // disconnect(), so reconnectAttempt reads 0, as its TSDoc says.
     this.reconnect.end();
@@ -1226,8 +1213,9 @@ export class FoxgloveClient implements IProtocolClient {
     // Every source compares names by `sameTypeName` (ADR 0002), and a
     // source that matches but cannot be read gives way to the next one
     // rather than ending the search.
-    for (const ch of this.channels.values()) {
-      if (!sameTypeName(ch.schemaName, schemaName)) continue;
+    for (const ch of this.channelsOfType(schemaName)) {
+      const local = this.localChannelDefs(ch);
+      if (local) return schemaToTemplate(local);
       // ADR 0010: `cdr` with no schema text is a fieldless type; without
       // `cdr` an empty schema is a failed lookup on the bridge's side.
       if (isFieldlessSchema(ch.schema) && ch.encoding === 'cdr') return {};
@@ -1236,6 +1224,31 @@ export class FoxgloveClient implements IProtocolClient {
       if (template) return template;
     }
     return this.serviceSchemaTemplate(schemaName) ?? this.actionGoalTemplate(schemaName);
+  }
+
+  /** The channels of a type, those the bridge sent a schema text for first: its text wins. */
+  private channelsOfType(schemaName: string): FoxgloveChannel[] {
+    const all = [...this.channels.values()].filter((ch) => sameTypeName(ch.schemaName, schemaName));
+    return [
+      ...all.filter((ch) => !isFieldlessSchema(ch.schema)),
+      ...all.filter((ch) => isFieldlessSchema(ch.schema)),
+    ];
+  }
+
+  /**
+   * The definitions the library holds itself (`schemaTexts` first) for a
+   * channel the bridge sent no schema text for, or `null`. The one rule for
+   * the decoder and both schema getters.
+   *
+   * A bridge that could not find the type's definition leaves the message
+   * encoding empty too (ADR 0010), so an empty encoding counts here: ROS 2
+   * messages are CDR, and a payload too short for the supplied type, or any
+   * data under a type supplied with no fields, is delivered raw.
+   */
+  private localChannelDefs(ch: FoxgloveChannel): MessageDefinition[] | null {
+    if (!isFieldlessSchema(ch.schema) || hasProtobufDescriptor(ch)) return null;
+    if (ch.encoding !== '' && !decodesAsRosMessage(ch)) return null;
+    return this.schemaSources.local(ch.schemaName)?.defs ?? null;
   }
 
   /** Template from a channel's schema text, or `null` for a channel the decoder delivers raw. */
@@ -1252,9 +1265,11 @@ export class FoxgloveClient implements IProtocolClient {
     // Only the service sources wait for the first service list, so a lookup
     // right after connect() does not miss a service the bridge is about to
     // describe, and a topic type already advertised answers at once.
-    for (const ch of this.channels.values()) {
-      if (!sameTypeName(ch.schemaName, schemaName)) continue;
-      const def = channelDefinition(ch);
+    for (const ch of this.channelsOfType(schemaName)) {
+      const local = this.localChannelDefs(ch);
+      const def = local
+        ? toSchemaDefinition(local, withKind(ch.schemaName, 'msg'))
+        : channelDefinition(ch);
       if (def) return def;
     }
     await this.firstServiceList();
@@ -1544,6 +1559,7 @@ export class FoxgloveClient implements IProtocolClient {
     channelId: number,
     channel: FoxgloveChannel,
   ): void {
+    if (this.attachLocalReader(subscriptionId, topic, channel)) return;
     if (channel.encoding === 'protobuf' && hasProtobufDescriptor(channel)) {
       this.attachProtobufReader(subscriptionId, topic, channelId, channel);
     } else if (channel.encoding === 'protobuf') {
@@ -1578,6 +1594,27 @@ export class FoxgloveClient implements IProtocolClient {
     }
   }
 
+  /** Build the reader from {@link localChannelDefs}. False when there are none. */
+  private attachLocalReader(
+    subscriptionId: number,
+    topic: string,
+    channel: FoxgloveChannel,
+  ): boolean {
+    const defs = this.localChannelDefs(channel);
+    if (!defs) return false;
+    if ((defs[0]?.definitions.length ?? 0) === 0) {
+      this.messageReaders.set(subscriptionId, FIELDLESS_CODEC);
+    } else {
+      this.setCdrReader(subscriptionId, topic, defs);
+    }
+    return true;
+  }
+
+  private setCdrReader(subscriptionId: number, topic: string, defs: MessageDefinition[]): void {
+    this.messageReaders.set(subscriptionId, cdrPayloadCodec(defs));
+    if (topic.endsWith('/_action/feedback')) this.feedbackReaderDefs.set(subscriptionId, defs);
+  }
+
   /** Build a CDR reader from the channel's `ros2idl` or `ros2msg` schema text. */
   private attachCdrReader(
     subscriptionId: number,
@@ -1591,8 +1628,7 @@ export class FoxgloveClient implements IProtocolClient {
     );
     try {
       const msgDefs = parseCdrChannelSchema({ ...channel, schema });
-      this.messageReaders.set(subscriptionId, cdrPayloadCodec(msgDefs));
-      if (topic.endsWith('/_action/feedback')) this.feedbackReaderDefs.set(subscriptionId, msgDefs);
+      this.setCdrReader(subscriptionId, topic, msgDefs);
       this.log(`  CDR reader created successfully for "${topic}"`);
     } catch (err) {
       this.log(`  CDR reader FAILED for "${topic}": ${String(err)}`);
@@ -2082,7 +2118,7 @@ export class FoxgloveClient implements IProtocolClient {
           reject,
           actionOwned: options?.actionOwned === true,
           workGoverned: options?.workGoverned === true,
-          startedAt: Date.now(),
+          startedAt: roundTripStart(),
           service,
         },
         timeoutMs === null ? null : (timeoutMs ?? 30_000),
@@ -2542,74 +2578,99 @@ export class FoxgloveClient implements IProtocolClient {
 
   // ── Private: connection lifecycle ────────────────────────────────────────
 
-  private performConnect(): Promise<void> {
+  /**
+   * One connect attempt, settled through `connectResolve` and `connectReject`.
+   * All that a cancellation needs is in place before 'connecting' goes out: a
+   * listener may disconnect() or abort the signal right there, and then no
+   * socket is opened.
+   */
+  private performConnect(signal?: AbortSignal): Promise<void> {
     this.cleanup();
-    this.setStatus('connecting');
 
-    return new Promise<void>((resolve, reject) => {
-      this.connectResolve = resolve;
-      this.connectReject = reject;
-
-      try {
-        this.ws = new WebSocket(this.url, SUBPROTOCOLS);
-        this.ws.binaryType = 'arraybuffer';
-
-        this.ws.onopen = () => {
-          const negotiated = this.ws?.protocol ?? 'unknown';
-          this.log(
-            `WebSocket handshake successful (protocol: ${negotiated}), waiting for serverInfo...`,
-          );
-          // The connection timeout is deliberately NOT cleared here: it must
-          // cover the full handshake (WS open → serverInfo → advertise), not
-          // just the TCP/WS open. It is cleared on success in handleAdvertise
-          // and on failure in handleConnectionError. Clearing it here let a
-          // socket that opens but never speaks the protocol hang forever.
-        };
-
-        this.ws.onmessage = (event: MessageEvent) => {
-          this.handleWsMessage(event);
-        };
-
-        this.ws.onerror = (event: Event) => {
-          const detail = socketErrorText(
-            event,
-            'Handshake failed or connection rejected by server',
-          );
-          this.log(`WebSocket error: ${detail}`);
-          // The text, not the event: on Node the event prints the socket's
-          // internals, about 60 lines per failed attempt.
-          this.logger.error(`[FoxgloveClient] WebSocket error: ${detail}`);
-          this.handleConnectionError(new Error(`WebSocket error: ${detail}`));
-        };
-
-        this.ws.onclose = (event: CloseEvent) => {
-          this.log(`WebSocket closed: code=${event.code}, reason=${event.reason || 'none'}`);
-          this.handleClose(event.code ?? 1000, event.reason ?? '');
-        };
-
-        this.connectionTimeoutTimer = setTimeout(() => {
-          // If the WebSocket opened but no `serverInfo` ever arrived, the
-          // endpoint completed the WS handshake yet never spoke Foxglove WS:
-          // a protocol mismatch (e.g. a rosbridge server). The Foxglove side
-          // cannot positively identify the real protocol (rosbridge shares the
-          // `status` op), so `detectedProtocol` is 'unknown'. A socket still in
-          // CONNECTING is a plain timeout.
-          const opened = this.ws?.readyState === WebSocket.OPEN;
-          const error =
-            opened && !this.serverInfoReceived
-              ? new ProtocolMismatchError(
-                  'foxglove-ws',
-                  'unknown',
-                  'No Foxglove WebSocket handshake (serverInfo) was received. ' +
-                    'The server may speak a different protocol. Check the protocol and port.',
-                )
-              : new Error(`Connection timeout after ${CONNECTION_TIMEOUT_MS}ms`);
-          this.handleConnectionError(error);
-        }, CONNECTION_TIMEOUT_MS);
-      } catch (err) {
-        this.handleConnectionError(err instanceof Error ? err : new Error(String(err)));
-      }
+    let reject!: (e: Error) => void;
+    let attempt = new Promise<void>((res, rej) => {
+      this.connectResolve = res;
+      this.connectReject = reject = rej;
     });
+    if (signal) {
+      const onAbort = (): void => {
+        // Not a later attempt, begun by a listener that cancelled this one.
+        if (this.connectReject !== reject) return;
+        this.abortPendingConnect(connectAbortReason(signal));
+      };
+      signal.addEventListener('abort', onAbort);
+      // Remove the listener as soon as the attempt settles either way, so a
+      // long-lived signal neither accumulates listeners across attempts nor
+      // can touch the established connection (the signal governs the
+      // attempt, not the connection).
+      attempt = attempt.finally(() => {
+        signal.removeEventListener('abort', onAbort);
+      });
+    }
+    this.pendingConnect = attempt;
+
+    this.setStatus('connecting');
+    if (this.connectReject === reject) this.openSocket();
+    return attempt;
+  }
+
+  private openSocket(): void {
+    try {
+      this.ws = new WebSocket(this.url, SUBPROTOCOLS);
+      this.ws.binaryType = 'arraybuffer';
+
+      this.ws.onopen = () => {
+        const negotiated = this.ws?.protocol ?? 'unknown';
+        this.log(
+          `WebSocket handshake successful (protocol: ${negotiated}), waiting for serverInfo...`,
+        );
+        // The connection timeout is deliberately NOT cleared here: it must
+        // cover the full handshake (WS open → serverInfo → advertise), not
+        // just the TCP/WS open. It is cleared on success in handleAdvertise
+        // and on failure in handleConnectionError. Clearing it here let a
+        // socket that opens but never speaks the protocol hang forever.
+      };
+
+      this.ws.onmessage = (event: MessageEvent) => {
+        this.handleWsMessage(event);
+      };
+
+      this.ws.onerror = (event: Event) => {
+        const detail = socketErrorText(event, 'Handshake failed or connection rejected by server');
+        this.log(`WebSocket error: ${detail}`);
+        // The text, not the event: on Node the event prints the socket's
+        // internals, about 60 lines per failed attempt.
+        this.logger.error(`[FoxgloveClient] WebSocket error: ${detail}`);
+        this.handleConnectionError(new Error(`WebSocket error: ${detail}`));
+      };
+
+      this.ws.onclose = (event: CloseEvent) => {
+        this.log(`WebSocket closed: code=${event.code}, reason=${event.reason || 'none'}`);
+        this.handleClose(event.code ?? 1000, event.reason ?? '');
+      };
+
+      this.connectionTimeoutTimer = setTimeout(() => {
+        // If the WebSocket opened but no `serverInfo` ever arrived, the
+        // endpoint completed the WS handshake yet never spoke Foxglove WS:
+        // a protocol mismatch (e.g. a rosbridge server). The Foxglove side
+        // cannot positively identify the real protocol (rosbridge shares the
+        // `status` op), so `detectedProtocol` is 'unknown'. A socket still in
+        // CONNECTING is a plain timeout.
+        const opened = this.ws?.readyState === WebSocket.OPEN;
+        const error =
+          opened && !this.serverInfoReceived
+            ? new ProtocolMismatchError(
+                'foxglove-ws',
+                'unknown',
+                'No Foxglove WebSocket handshake (serverInfo) was received. ' +
+                  'The server may speak a different protocol. Check the protocol and port.',
+              )
+            : new Error(`Connection timeout after ${CONNECTION_TIMEOUT_MS}ms`);
+        this.handleConnectionError(error);
+      }, CONNECTION_TIMEOUT_MS);
+    } catch (err) {
+      this.handleConnectionError(err instanceof Error ? err : new Error(String(err)));
+    }
   }
 
   // ── Private: WebSocket message handling ──────────────────────────────────
@@ -3781,9 +3842,10 @@ export class FoxgloveClient implements IProtocolClient {
    * observer of the connection, never a participant in it.
    */
   private reportLatency(startedAt: number): void {
-    if (!this.onLatency) return;
+    const ms = roundTripMs(startedAt);
+    if (!this.onLatency || ms === null) return;
     try {
-      this.onLatency(Date.now() - startedAt);
+      this.onLatency(ms);
     } catch {
       // metrics must never affect protocol operation
     }

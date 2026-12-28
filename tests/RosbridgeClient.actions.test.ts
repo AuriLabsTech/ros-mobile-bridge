@@ -49,6 +49,27 @@ describe('RosbridgeClient actions (send_action_goal op family)', () => {
     expect((frame?.id as string).length).toBeGreaterThan(0);
   });
 
+  it('a goal that cannot be encoded throws and leaves nothing to reject at disconnect', async () => {
+    const { client } = await connectedClient();
+    const unhandled: unknown[] = [];
+    const onUnhandled = (err: unknown): void => void unhandled.push(err);
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      // JSON holds no BigInt. The throw leaves the app with no handle, so a
+      // goal kept as pending would reject an outcome nobody can catch.
+      expect(() => client.sendActionGoal('/dock', 'my_robot/action/Dock', { id: 1n })).toThrow(
+        /BigInt/,
+      );
+      const closing = client.disconnect();
+      ws.last().simulateClose();
+      await closing;
+      await new Promise((r) => setTimeout(r, 20));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  });
+
   it('sends the feedback wire flag only when an onFeedback callback is supplied', async () => {
     const { client, socket } = await connectedClient();
 

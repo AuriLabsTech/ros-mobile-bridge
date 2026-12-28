@@ -105,6 +105,16 @@ describe('the Zenoh latency probe', () => {
     expect(samples).toEqual([12]);
   });
 
+  it('a device clock set back while a probe waits changes no sample', async () => {
+    const { client, samples } = harness();
+    const router = await connected(client);
+    await vi.advanceTimersByTimeAsync(30_000);
+    await vi.advanceTimersByTimeAsync(12);
+    vi.setSystemTime(Date.now() - 5_000);
+    router.send(dFinal(GRAPH_INTEREST + 1));
+    expect(samples).toEqual([12]);
+  });
+
   it("names this session's zid in the probe key", async () => {
     const { client } = harness({ latencyProbeMs: 1_000 });
     const router = await connected(client);

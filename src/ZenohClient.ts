@@ -100,6 +100,7 @@ import {
 import { ZenohRobotClock } from './rmwZenoh/robotClock';
 import { RobotAskTimeout, RobotDefinitions } from './rmwZenoh/typeDescription';
 import { refuseRobotNow } from './robotTime';
+import { roundTripMs, roundTripStart } from './roundTrip';
 import { safeLogger } from './safeLogger';
 import { socketErrorText } from './socketErrorText';
 import { SchemaSources, type LocalDefinitions } from './schemaSources';
@@ -895,19 +896,7 @@ export class ZenohClient implements IProtocolClient {
     this.graph.reset({ keepDomain: false });
 
     this.log(`Opening WebSocket to ${this.url}...`);
-    let attempt = this.performConnect();
-    if (signal) {
-      const onAbort = (): void => {
-        this.abortPendingConnect(connectAbortReason(signal));
-      };
-      signal.addEventListener('abort', onAbort);
-      // The signal governs the attempt, never the connection.
-      attempt = attempt.finally(() => {
-        signal.removeEventListener('abort', onAbort);
-      });
-    }
-    this.pendingConnect = attempt;
-    return attempt;
+    return this.performConnect(signal);
   }
 
   async disconnect(): Promise<void> {
@@ -967,79 +956,104 @@ export class ZenohClient implements IProtocolClient {
     reject(reason as Error);
   }
 
-  private performConnect(): Promise<void> {
+  /**
+   * One connect attempt, settled through `connectResolve` and `connectReject`.
+   * All that a cancellation needs is in place before 'connecting' goes out: a
+   * listener may disconnect() or abort the signal right there, and then no
+   * socket is opened.
+   */
+  private performConnect(signal?: AbortSignal): Promise<void> {
     this.cleanup();
-    this.setStatus('connecting');
 
-    return new Promise<void>((resolve, reject) => {
-      this.connectResolve = resolve;
-      this.connectReject = reject;
-
-      try {
-        const ws = new WebSocket(this.url);
-        ws.binaryType = 'arraybuffer';
-        this.ws = ws;
-
-        // onerror and onclose log first, then act only if `ws` is still the
-        // current socket: a log listener may have called disconnect().
-        ws.onopen = () => {
-          this.log('WebSocket open, opening the Zenoh session...');
-          const session = this.openSession(ws);
-          this.session = session;
-          try {
-            session.start();
-          } catch (err) {
-            // A throw must not escape the socket handler (see onmessage).
-            this.handleConnectionError(err instanceof Error ? err : new Error(String(err)));
-          }
-        };
-
-        ws.onmessage = (event: MessageEvent) => {
-          const session = this.session;
-          if (!session || !(event.data instanceof ArrayBuffer)) return;
-          // Control publishes that waited while the thread was busy go out
-          // before this batch is parsed (ADR 0018), as on Foxglove.
-          if (this.controlOutbox.size > 0) this.controlOutbox.flush();
-          if (this.session !== session) return;
-          try {
-            session.receive(new Uint8Array(event.data));
-          } catch (err) {
-            // Never let a malformed batch escape the socket handler: on Node it
-            // kills the process, on React Native release builds it is fatal.
-            this.logger.error('[ZenohClient] Error handling inbound batch:', err);
-          }
-        };
-
-        ws.onerror = (event: Event) => {
-          const detail = socketErrorText(
-            event,
-            'Handshake failed or connection rejected by the router',
-          );
-          this.log(`WebSocket error: ${detail}`);
-          if (this.ws !== ws) return;
-          this.handleConnectionError(new Error(`WebSocket error: ${detail}`));
-        };
-
-        ws.onclose = (event: CloseEvent) => {
-          this.log(`WebSocket closed: code=${event.code}, reason=${event.reason || 'none'}`);
-          if (this.ws !== ws) return;
-          this.handleClose(event.code);
-        };
-
-        // Covers the whole attempt, socket open to session open.
-        this.connectionTimeoutTimer = setTimeout(() => {
-          this.handleConnectionError(
-            new Error(
-              `Connection timeout after ${CONNECTION_TIMEOUT_MS}ms: ` +
-                'the Zenoh session did not open. Check the address and that the ' +
-                "router's ws listener is on.",
-            ),
-          );
-        }, CONNECTION_TIMEOUT_MS);
-      } catch (err) {
-        this.handleConnectionError(err instanceof Error ? err : new Error(String(err)));
-      }
+    let reject!: (err: Error) => void;
+    let attempt = new Promise<void>((res, rej) => {
+      this.connectResolve = res;
+      this.connectReject = reject = rej;
     });
+    if (signal) {
+      const onAbort = (): void => {
+        // Not a later attempt, begun by a listener that cancelled this one.
+        if (this.connectReject !== reject) return;
+        this.abortPendingConnect(connectAbortReason(signal));
+      };
+      signal.addEventListener('abort', onAbort);
+      // The signal governs the attempt, never the connection.
+      attempt = attempt.finally(() => {
+        signal.removeEventListener('abort', onAbort);
+      });
+    }
+    this.pendingConnect = attempt;
+
+    this.setStatus('connecting');
+    if (this.connectReject === reject) this.openSocket();
+    return attempt;
+  }
+
+  private openSocket(): void {
+    try {
+      const ws = new WebSocket(this.url);
+      ws.binaryType = 'arraybuffer';
+      this.ws = ws;
+
+      // onerror and onclose log first, then act only if `ws` is still the
+      // current socket: a log listener may have called disconnect().
+      ws.onopen = () => {
+        this.log('WebSocket open, opening the Zenoh session...');
+        const session = this.openSession(ws);
+        this.session = session;
+        try {
+          session.start();
+        } catch (err) {
+          // A throw must not escape the socket handler (see onmessage).
+          this.handleConnectionError(err instanceof Error ? err : new Error(String(err)));
+        }
+      };
+
+      ws.onmessage = (event: MessageEvent) => {
+        const session = this.session;
+        if (!session || !(event.data instanceof ArrayBuffer)) return;
+        // Control publishes that waited while the thread was busy go out
+        // before this batch is parsed (ADR 0018), as on Foxglove.
+        if (this.controlOutbox.size > 0) this.controlOutbox.flush();
+        if (this.session !== session) return;
+        try {
+          session.receive(new Uint8Array(event.data));
+        } catch (err) {
+          // Never let a malformed batch escape the socket handler: on Node it
+          // kills the process, on React Native release builds it is fatal.
+          this.logger.error('[ZenohClient] Error handling inbound batch:', err);
+        }
+      };
+
+      ws.onerror = (event: Event) => {
+        const detail = socketErrorText(
+          event,
+          'Handshake failed or connection rejected by the router',
+        );
+        this.log(`WebSocket error: ${detail}`);
+        if (this.ws !== ws) return;
+        this.handleConnectionError(new Error(`WebSocket error: ${detail}`));
+      };
+
+      ws.onclose = (event: CloseEvent) => {
+        this.log(`WebSocket closed: code=${event.code}, reason=${event.reason || 'none'}`);
+        if (this.ws !== ws) return;
+        this.handleClose(event.code);
+      };
+
+      // Covers the whole attempt, socket open to session open.
+      this.connectionTimeoutTimer = setTimeout(() => {
+        this.handleConnectionError(
+          new Error(
+            `Connection timeout after ${CONNECTION_TIMEOUT_MS}ms: ` +
+              'the Zenoh session did not open. Check the address and that the ' +
+              "router's ws listener is on.",
+          ),
+        );
+      }, CONNECTION_TIMEOUT_MS);
+    } catch (err) {
+      this.handleConnectionError(err instanceof Error ? err : new Error(String(err)));
+    }
   }
 
   /** A session over `ws`. Its callbacks act only while it is the current one. */
@@ -1670,7 +1684,7 @@ export class ZenohClient implements IProtocolClient {
     const session = this.session;
     if (!session) return null;
     const interestId = session.interest(latencyProbeKey(this.sessionZid), 'current');
-    const wait = { interestId, startedAt: Date.now(), attempt };
+    const wait = { interestId, startedAt: roundTripStart(), attempt };
     this.latencyProbeWait = wait;
     return () => {
       if (this.latencyProbeWait === wait) this.latencyProbeWait = null;
@@ -2481,7 +2495,7 @@ export class ZenohClient implements IProtocolClient {
       return;
     }
     client.sequence += 1n;
-    call.startedAt = Date.now();
+    call.startedAt = roundTripStart();
     // An ERR reply and a final with no reply are answers too: the round trip
     // completed, so each yields a latency sample, as a failure response does
     // on the other clients. The link's end yields none.
@@ -2718,9 +2732,10 @@ export class ZenohClient implements IProtocolClient {
 
   /** Report one round trip to `onLatency`; a throwing listener changes nothing. */
   private reportLatency(startedAt: number): void {
-    if (!this.onLatency) return;
+    const ms = roundTripMs(startedAt);
+    if (!this.onLatency || ms === null) return;
     try {
-      this.onLatency(Date.now() - startedAt);
+      this.onLatency(ms);
     } catch {
       // metrics must never affect protocol operation
     }

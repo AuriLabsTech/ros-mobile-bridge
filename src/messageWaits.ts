@@ -15,7 +15,12 @@
  * The client supplies how it writes and how it asks the bridge a question.
  * This module owns the order, the timings and what ends each wait. Zenoh uses
  * neither: there the client is itself the publisher.
+ *
+ * Both are timed on the clock that never steps, so a phone that syncs its
+ * time meanwhile does not cut them short.
  */
+
+import { steadyNowMs } from './robotTime';
 
 /**
  * How long after its announcement a topic's first message waits. Measured:
@@ -85,7 +90,7 @@ export class FirstMessageWait<M> {
   announced(topic: string): void {
     const waiting = this.topics.get(topic) ?? { messages: [], dueAt: null, timer: null };
     if (waiting.timer !== null) clearTimeout(waiting.timer);
-    waiting.dueAt = Date.now() + FIRST_MESSAGE_WAIT_MS;
+    waiting.dueAt = steadyNowMs() + FIRST_MESSAGE_WAIT_MS;
     waiting.timer = setTimeout(() => this.release(topic), FIRST_MESSAGE_WAIT_MS);
     this.topics.set(topic, waiting);
   }
@@ -115,10 +120,9 @@ export class FirstMessageWait<M> {
     for (const topic of [...this.topics.keys()]) this.releaseIfDue(topic);
   }
 
-  /** A clock that stepped back leaves the wait to its timer. */
   private releaseIfDue(topic: string): void {
     const dueAt = this.topics.get(topic)?.dueAt ?? null;
-    if (dueAt !== null && dueAt <= Date.now()) this.release(topic);
+    if (dueAt !== null && dueAt <= steadyNowMs()) this.release(topic);
   }
 
   /** End the wait of `topic` now and give its messages to the caller to write. */
@@ -220,7 +224,7 @@ export async function waitBeforeClose(wait: ClosingWait, port: ClosingPort): Pro
  * already written. The first question is written before this returns.
  */
 export async function waitForDelivery(port: DeliveryPort): Promise<void> {
-  const deadline = Date.now() + CLOSE_ANSWER_LIMIT_MS;
+  const deadline = steadyNowMs() + CLOSE_ANSWER_LIMIT_MS;
   if (port.canAsk() && !(await port.ask(CLOSE_ANSWER_LIMIT_MS))) return;
   if (port.quietMs > 0) await stayQuiet(port, deadline);
 }
@@ -255,7 +259,7 @@ async function finishFirstMessages(wait: ClosingWait, port: ClosingPort): Promis
  * answers, whichever ends first. Asks nothing past `deadline`.
  */
 async function stayQuiet(port: DeliveryPort, deadline: number): Promise<void> {
-  const quietUntil = Date.now() + port.quietMs;
+  const quietUntil = steadyNowMs() + port.quietMs;
   const quiet = delay(port.quietMs);
   let timedOut = false;
   const quietOver = quiet.over.then(() => {
@@ -263,8 +267,8 @@ async function stayQuiet(port: DeliveryPort, deadline: number): Promise<void> {
     return false;
   });
   try {
-    while (port.isOpen() && !timedOut && Date.now() < quietUntil) {
-      const left = deadline - Date.now();
+    while (port.isOpen() && !timedOut && steadyNowMs() < quietUntil) {
+      const left = deadline - steadyNowMs();
       const asked = port.canAsk() && left > 0;
       if (!(await (asked ? Promise.race([port.ask(left), quietOver]) : quietOver))) return;
     }

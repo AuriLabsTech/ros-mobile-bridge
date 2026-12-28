@@ -68,6 +68,7 @@ import {
   type TopicInfo,
 } from './types';
 import { BridgeStampedClock, refuseRobotNow } from './robotTime';
+import { roundTripMs, roundTripStart } from './roundTrip';
 import { distinctTopics, LookupGate, notKnown, stringList, withoutBridge } from './topicEndpoints';
 import { CircuitBreaker, DEFAULT_BREAKER_CONFIG } from './CircuitBreaker';
 import {
@@ -677,22 +678,7 @@ export class RosbridgeClient implements IProtocolClient {
     this.lastError = null;
 
     this.log(`Connecting to rosbridge at ${this.url}...`);
-    let attempt = this.performConnect();
-    if (signal) {
-      const onAbort = (): void => {
-        this.abortPendingConnect(connectAbortReason(signal));
-      };
-      signal.addEventListener('abort', onAbort);
-      // Remove the listener as soon as the attempt settles either way, so a
-      // long-lived signal neither accumulates listeners across attempts nor
-      // can touch the established connection (the signal governs the
-      // attempt, not the connection).
-      attempt = attempt.finally(() => {
-        signal.removeEventListener('abort', onAbort);
-      });
-    }
-    this.pendingConnect = attempt;
-    return attempt;
+    return this.performConnect(signal);
   }
 
   async disconnect(): Promise<void> {
@@ -701,11 +687,10 @@ export class RosbridgeClient implements IProtocolClient {
 
     // A disconnect() while a connect attempt is in flight is a cancellation
     // of that attempt: settle the caller's promise instead of orphaning it
-    // (pre-ADR-0003 behavior left it pending forever). No-op when nothing
-    // is pending.
-    this.abortPendingConnect(
-      connectAbortReason(undefined, 'Connection attempt cancelled by disconnect()'),
-    );
+    // (pre-ADR-0003 behavior left it pending forever). That is the whole
+    // teardown, so nothing is left to close.
+    const cancelled = connectAbortReason(undefined, 'Connection attempt cancelled by disconnect()');
+    if (this.abortPendingConnect(cancelled)) return;
     // A reconnect waiting for its delay ends here too: no cycle runs after a
     // disconnect(), so reconnectAttempt reads 0, as its TSDoc says.
     this.reconnect.end();
@@ -825,13 +810,14 @@ export class RosbridgeClient implements IProtocolClient {
   /**
    * Settle the in-flight connect attempt as cancelled: close the socket,
    * clear all attempt state, and reject the caller's promise with `reason`.
-   * No-op when no attempt is pending. An abort is not an error: `lastError`
-   * stays untouched, status lands on 'disconnected', and no reconnect is
-   * scheduled.
+   * Returns false when no attempt is pending. An abort is not an error:
+   * `lastError` stays untouched, status lands on 'disconnected', and no
+   * reconnect is scheduled. A listener may connect() on that status, so the
+   * caller must touch nothing of the connection after a true.
    */
-  private abortPendingConnect(reason: unknown): void {
+  private abortPendingConnect(reason: unknown): boolean {
     const reject = this.connectReject;
-    if (!reject) return;
+    if (!reject) return false;
     this.connectResolve = null;
     this.connectReject = null;
     this.pendingConnect?.catch(() => {}); // pre-handled cancellation (ADR 0003)
@@ -841,6 +827,7 @@ export class RosbridgeClient implements IProtocolClient {
     this.reconnect.end();
     this.setStatus('disconnected');
     reject(reason as Error);
+    return true;
   }
 
   async getAvailableTopics(): Promise<TopicInfo[]> {
@@ -1457,7 +1444,7 @@ export class RosbridgeClient implements IProtocolClient {
       // caller asked: an omitted option must preserve the wire frame exactly.
       if (timeoutMs !== undefined) frame.timeout = timeoutMs / 1000;
 
-      this.issueServiceCall(frame, armMs, sample ? Date.now() : null, {
+      this.issueServiceCall(frame, armMs, sample ? roundTripStart() : null, {
         resolve,
         reject,
         onTimeout: () =>
@@ -1571,7 +1558,6 @@ export class RosbridgeClient implements IProtocolClient {
     // prediction rather than a report, and it would be the wrong one for
     // nearly every goal. Never rejects, on any path.
     const settlement = new GoalSettlement(() => this.pendingActionGoals.delete(id));
-    this.pendingActionGoals.set(id, { action, onFeedback, goal: settlement });
     const { outcome, acceptance } = settlement;
 
     const frame: Record<string, unknown> = {
@@ -1584,7 +1570,10 @@ export class RosbridgeClient implements IProtocolClient {
     // The wire flag is sent only when a callback is supplied; without it the
     // bridge is never asked to relay feedback frames.
     if (onFeedback) frame.feedback = true;
+    // Pending only once written: a goal JSON cannot encode throws here, and
+    // its `outcome`, which the app never got, must not reject at the close.
     this.send(frame);
+    this.pendingActionGoals.set(id, { action, onFeedback, goal: settlement });
 
     return {
       outcome,
@@ -1957,103 +1946,132 @@ export class RosbridgeClient implements IProtocolClient {
 
   // ── Private: connection lifecycle ──────────────────────────────────────
 
-  private performConnect(): Promise<void> {
+  /**
+   * One connect attempt, settled through `connectResolve` and `connectReject`.
+   * All that a cancellation needs is in place before 'connecting' goes out: a
+   * listener may disconnect() or abort the signal right there, and then no
+   * socket is opened.
+   */
+  private performConnect(signal?: AbortSignal): Promise<void> {
     // The full cleanup, as FoxgloveClient's: a connect() made while the
     // reconnect timer waits cancels the timer and abandons the old socket.
     this.cleanup();
-    this.setStatus('connecting');
 
-    return new Promise<void>((resolve, reject) => {
-      this.connectResolve = resolve;
-      this.connectReject = reject;
-      // Settle through the fields (null-after-use) so a cancellation that
-      // already settled the attempt makes these late socket callbacks no-ops
-      // (failAttempt rejects the same way).
-      const settleResolve = (): void => {
-        if (!this.connectResolve) return;
-        const r = this.connectResolve;
-        this.connectResolve = null;
-        this.connectReject = null;
-        r();
+    let reject!: (e: Error) => void;
+    let attempt = new Promise<void>((res, rej) => {
+      this.connectResolve = res;
+      this.connectReject = reject = rej;
+    });
+    if (signal) {
+      const onAbort = (): void => {
+        // Not a later attempt, begun by a listener that cancelled this one.
+        if (this.connectReject !== reject) return;
+        this.abortPendingConnect(connectAbortReason(signal));
+      };
+      signal.addEventListener('abort', onAbort);
+      // Remove the listener as soon as the attempt settles either way, so a
+      // long-lived signal neither accumulates listeners across attempts nor
+      // can touch the established connection (the signal governs the
+      // attempt, not the connection).
+      attempt = attempt.finally(() => {
+        signal.removeEventListener('abort', onAbort);
+      });
+    }
+    this.pendingConnect = attempt;
+
+    this.setStatus('connecting');
+    if (this.connectReject === reject) this.openSocket();
+    return attempt;
+  }
+
+  private openSocket(): void {
+    // Settle through the fields (null-after-use) so a cancellation that
+    // already settled the attempt makes these late socket callbacks no-ops
+    // (failAttempt rejects the same way).
+    const settleResolve = (): void => {
+      if (!this.connectResolve) return;
+      const r = this.connectResolve;
+      this.connectResolve = null;
+      this.connectReject = null;
+      r();
+    };
+
+    try {
+      this.ws = new WebSocket(this.url);
+
+      this.connectionTimeoutTimer = setTimeout(() => {
+        this.log(`Connection timeout after ${CONNECTION_TIMEOUT_MS}ms`);
+        this.failAttempt(new Error(`Connection timeout after ${CONNECTION_TIMEOUT_MS}ms`));
+      }, CONNECTION_TIMEOUT_MS);
+
+      this.ws.onopen = () => {
+        this.clearConnectionTimeout();
+        this.reconnect.end();
+        // Settle before announcing: a status or log listener that
+        // disconnects on 'connected' must find the attempt already done,
+        // not cancel it.
+        settleResolve();
+        this.setStatus('connected');
+        // The log line and the background jobs follow the announcement,
+        // and only if no listener disconnected from it. A fenced
+        // disconnect() keeps the status 'connected' while it waits, so
+        // `disconnecting` is checked too: it has already stopped the polls
+        // these would restart.
+        if (this.status !== 'connected' || this.disconnecting) return;
+        this.log('Connected to rosbridge server.');
+        if (this.status !== 'connected' || this.disconnecting) return;
+        this.latencyProbe.start();
+        this.startServicesPoll();
+        this.startTopicsPoll();
+        // Re-discover topics immediately so a reconnect to a host now serving
+        // a different robot reflects the new set without waiting for the first
+        // topics-poll tick; bounded retry covers the empty-first-result race.
+        this.rediscoverTopics(TOPICS_REDISCOVERY_ATTEMPTS);
       };
 
-      try {
-        this.ws = new WebSocket(this.url);
+      this.ws.onerror = (event: Event) => {
+        const detail = socketErrorText(event, 'Connection error');
+        this.log(`Rosbridge error: ${detail}`);
+        // The text, not the event, as in FoxgloveClient.
+        this.logger.error(`[RosbridgeClient] Error: ${detail}`);
 
-        this.connectionTimeoutTimer = setTimeout(() => {
-          this.log(`Connection timeout after ${CONNECTION_TIMEOUT_MS}ms`);
-          this.failAttempt(new Error(`Connection timeout after ${CONNECTION_TIMEOUT_MS}ms`));
-        }, CONNECTION_TIMEOUT_MS);
+        if (this.status === 'connecting') {
+          this.failAttempt(new Error(`Rosbridge error: ${detail}`));
+        }
+      };
 
-        this.ws.onopen = () => {
-          this.clearConnectionTimeout();
-          this.reconnect.end();
-          // Settle before announcing: a status or log listener that
-          // disconnects on 'connected' must find the attempt already done,
-          // not cancel it.
-          settleResolve();
-          this.setStatus('connected');
-          // The log line and the background jobs follow the announcement,
-          // and only if no listener disconnected from it. A fenced
-          // disconnect() keeps the status 'connected' while it waits, so
-          // `disconnecting` is checked too: it has already stopped the polls
-          // these would restart.
-          if (this.status !== 'connected' || this.disconnecting) return;
-          this.log('Connected to rosbridge server.');
-          if (this.status !== 'connected' || this.disconnecting) return;
-          this.latencyProbe.start();
-          this.startServicesPoll();
-          this.startTopicsPoll();
-          // Re-discover topics immediately so a reconnect to a host now serving
-          // a different robot reflects the new set without waiting for the first
-          // topics-poll tick; bounded retry covers the empty-first-result race.
-          this.rediscoverTopics(TOPICS_REDISCOVERY_ATTEMPTS);
-        };
+      const socket = this.ws;
+      this.ws.onclose = () => {
+        // A close before the socket opened, with no error event first, is a
+        // failed attempt as a refused socket is (FoxgloveClient's handleClose).
+        if (this.connectReject) {
+          this.log('Rosbridge connection closed before it opened.');
+          this.failAttempt(new Error('Connection closed before it opened'));
+          return;
+        }
+        const wasConnected = this.status === 'connected';
+        this.log('Rosbridge connection closed.');
 
-        this.ws.onerror = (event: Event) => {
-          const detail = socketErrorText(event, 'Connection error');
-          this.log(`Rosbridge error: ${detail}`);
-          // The text, not the event, as in FoxgloveClient.
-          this.logger.error(`[RosbridgeClient] Error: ${detail}`);
+        // Let go of the closed socket before the services listeners hear
+        // the emptied list (see emptyConnectionLists).
+        if (this.ws === socket) this.ws = null;
+        this.cleanupConnection();
+        this.emptyConnectionLists();
+        // Arm the reconnect before announcing, so a status listener's
+        // connect() cancels it through cleanup().
+        const announce = (): void => this.setStatus('disconnected');
+        if (wasConnected) this.reconnect.scheduleNext(announce);
+        else announce();
+      };
 
-          if (this.status === 'connecting') {
-            this.failAttempt(new Error(`Rosbridge error: ${detail}`));
-          }
-        };
-
-        const socket = this.ws;
-        this.ws.onclose = () => {
-          // A close before the socket opened, with no error event first, is a
-          // failed attempt as a refused socket is (FoxgloveClient's handleClose).
-          if (this.connectReject) {
-            this.log('Rosbridge connection closed before it opened.');
-            this.failAttempt(new Error('Connection closed before it opened'));
-            return;
-          }
-          const wasConnected = this.status === 'connected';
-          this.log('Rosbridge connection closed.');
-
-          // Let go of the closed socket before the services listeners hear
-          // the emptied list (see emptyConnectionLists).
-          if (this.ws === socket) this.ws = null;
-          this.cleanupConnection();
-          this.emptyConnectionLists();
-          // Arm the reconnect before announcing, so a status listener's
-          // connect() cancels it through cleanup().
-          const announce = (): void => this.setStatus('disconnected');
-          if (wasConnected) this.reconnect.scheduleNext(announce);
-          else announce();
-        };
-
-        this.ws.onmessage = (event: MessageEvent) => {
-          this.handleMessage(event.data as string | ArrayBuffer);
-        };
-      } catch (err) {
-        // A constructor that throws mid-cycle is one more failed attempt, as
-        // in the timeout and error paths.
-        this.failAttempt(err instanceof Error ? err : new Error(String(err)));
-      }
-    });
+      this.ws.onmessage = (event: MessageEvent) => {
+        this.handleMessage(event.data as string | ArrayBuffer);
+      };
+    } catch (err) {
+      // A constructor that throws mid-cycle is one more failed attempt, as
+      // in the timeout and error paths.
+      this.failAttempt(err instanceof Error ? err : new Error(String(err)));
+    }
   }
 
   /**
@@ -2789,9 +2807,10 @@ export class RosbridgeClient implements IProtocolClient {
    * observer of the connection, never a participant in it.
    */
   private reportLatency(startedAt: number): void {
-    if (!this.onLatency) return;
+    const ms = roundTripMs(startedAt);
+    if (!this.onLatency || ms === null) return;
     try {
-      this.onLatency(Date.now() - startedAt);
+      this.onLatency(ms);
     } catch {
       // metrics must never affect protocol operation
     }
@@ -2835,7 +2854,7 @@ export class RosbridgeClient implements IProtocolClient {
     // `handleServiceResponse` reports the probe's response frame as it does
     // any call's, and skips rosbridge's own "Timeout exceeded" for both.
     const service = this.rosapi.service('get_time');
-    this.issueServiceCall({ id, service, args: {} }, null, Date.now(), {
+    this.issueServiceCall({ id, service, args: {} }, null, roundTripStart(), {
       resolve: () => attempt.answered(),
       // Only "does not exist" says every retry will be refused too. rosbridge's
       // own "Timeout exceeded" says rosapi gave no answer, so it is left to

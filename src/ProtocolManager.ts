@@ -42,6 +42,20 @@ function sanitizeHost(raw: string): string {
   return host;
 }
 
+/** One connect() in progress. */
+interface Attempt {
+  /** Null until the client is built: the old one may still be closing. */
+  client: IProtocolClient | null;
+  /** The promise the caller holds. */
+  readonly returned: Promise<IProtocolClient>;
+}
+
+/** End an attempt another call has replaced; its connect() rejects as cancelled. */
+async function cancelAttempt(attempt: Attempt): Promise<void> {
+  attempt.returned.catch(() => {}); // pre-handled cancellation (ADR 0003)
+  await attempt.client?.disconnect();
+}
+
 /**
  * Factory plus active-connection lifecycle manager.
  *
@@ -57,6 +71,8 @@ export class ProtocolManager {
   private activeClient: IProtocolClient | null = null;
   private activeOptions: ConnectionOptions | null = null;
   private clientOptions: ProtocolClientOptions | undefined;
+  /** The connect() in progress. A later connect() or a disconnect() cancels it. */
+  private attempt: Attempt | null = null;
 
   /**
    * Set options forwarded to every client constructed by this manager.
@@ -74,6 +90,10 @@ export class ProtocolManager {
    * checked before any side effect: a pre-aborted call rejects immediately
    * and leaves the currently active client connected and untouched.
    *
+   * The manager holds one client. The active one is disconnected first, and
+   * a `connect()` still in progress is cancelled: its promise rejects with an
+   * `'AbortError'`, and the last call wins.
+   *
    * For `protocol: 'zenoh'`, throws a clear "planned for v0.2.0" error:
    * the v0.1.x releases do not ship a Zenoh implementation.
    */
@@ -85,26 +105,58 @@ export class ProtocolManager {
       return rejected;
     }
 
-    const attempt = this.doConnect(options, connectOptions);
-    if (!signal) return attempt;
-
-    // Pre-handle the caller's promise only when an abort actually fires, so
-    // cancellations never surface as unhandled rejections while genuine
-    // failures keep their visibility. The listener attaches to the promise
-    // the caller holds — `attempt` is this method's internal async wrapper.
-    // Both callbacks run strictly after this block (abort events and promise
-    // settlement are asynchronous), so each sees the other binding initialized.
-    const returned = attempt.finally(() => {
-      signal.removeEventListener('abort', onAbort);
+    // The caller's promise exists before the work starts: that work calls app
+    // code (the logger, a status listener), which may cancel this attempt
+    // before this method has returned.
+    let start!: (work: Promise<IProtocolClient>) => void;
+    let returned = new Promise<IProtocolClient>((resolve) => {
+      start = resolve;
     });
-    const onAbort = (): void => {
-      returned.catch(() => {}); // pre-handled cancellation (ADR 0003)
-    };
-    signal.addEventListener('abort', onAbort);
+    if (signal) {
+      // Pre-handle the caller's promise only when an abort actually fires, so
+      // cancellations never surface as unhandled rejections while genuine
+      // failures keep their visibility.
+      const onAbort = (): void => {
+        returned.catch(() => {}); // pre-handled cancellation (ADR 0003)
+      };
+      signal.addEventListener('abort', onAbort);
+      returned = returned.finally(() => {
+        signal.removeEventListener('abort', onAbort);
+      });
+    }
+    start(this.doConnect({ client: null, returned }, options, connectOptions));
     return returned;
   }
 
+  /** Run `attempt` as the manager's current one, in place of any earlier one. */
   private async doConnect(
+    attempt: Attempt,
+    options: ConnectionOptions,
+    connectOptions?: ConnectOptions,
+  ): Promise<IProtocolClient> {
+    const earlier = this.attempt;
+    this.attempt = attempt;
+    try {
+      if (earlier) await cancelAttempt(earlier);
+      // That wait can be long enough for a later call to connect its own client.
+      this.assertCurrent(attempt);
+      return await this.runAttempt(attempt, options, connectOptions);
+    } finally {
+      if (this.attempt === attempt) this.attempt = null;
+    }
+  }
+
+  /** Rejects as cancelled once a later connect() or a disconnect() took over. */
+  private assertCurrent(attempt: Attempt): void {
+    if (this.attempt === attempt) return;
+    throw connectAbortReason(
+      undefined,
+      'Connection attempt cancelled by a later connect() or disconnect()',
+    );
+  }
+
+  private async runAttempt(
+    attempt: Attempt,
     options: ConnectionOptions,
     connectOptions?: ConnectOptions,
   ): Promise<IProtocolClient> {
@@ -115,6 +167,7 @@ export class ProtocolManager {
     if (this.activeClient) {
       await this.activeClient.disconnect();
     }
+    this.assertCurrent(attempt);
     this.activeClient = null;
     this.activeOptions = null;
 
@@ -144,8 +197,11 @@ export class ProtocolManager {
       );
     }
 
+    attempt.client = client;
     try {
       await client.connect(url, connectOptions);
+      // Cancelled in the moment between the client connecting and this line.
+      this.assertCurrent(attempt);
     } catch (err) {
       // Tear the client down on a failed connect so a rejected connect() can't
       // leave a background reconnect loop or an open socket behind — the manager
@@ -161,14 +217,20 @@ export class ProtocolManager {
   }
 
   /**
-   * Disconnect the active client and forget it.
+   * Disconnect the active client and forget it. A `connect()` still in
+   * progress is cancelled: its promise rejects with an `'AbortError'`.
    */
   async disconnect(): Promise<void> {
-    if (this.activeClient) {
-      await this.activeClient.disconnect();
-      this.activeClient = null;
-      this.activeOptions = null;
-    }
+    const active = this.activeClient;
+    const connecting = this.attempt;
+    this.attempt = null;
+    if (connecting) await cancelAttempt(connecting);
+    if (!active) return;
+    await active.disconnect();
+    // A connect() made meanwhile may have put its own client here.
+    if (this.activeClient !== active) return;
+    this.activeClient = null;
+    this.activeOptions = null;
   }
 
   /**

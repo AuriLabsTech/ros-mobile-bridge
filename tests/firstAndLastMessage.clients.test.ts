@@ -25,6 +25,7 @@ import {
   type MockWebSocketHandle,
   type MockWebSocket,
 } from './_helpers/mock-websocket';
+import { passWithoutTimers } from './_helpers/pausedApp';
 
 const TWIST = 'geometry_msgs/msg/Twist';
 const STAMPED = 'geometry_msgs/msg/TwistStamped';
@@ -42,6 +43,7 @@ beforeEach(() => {
   vi.useFakeTimers();
 });
 afterEach(() => {
+  vi.unstubAllGlobals();
   vi.useRealTimers();
   ws.restore();
 });
@@ -142,12 +144,12 @@ describe('FoxgloveClient', () => {
       await drive(client);
       client.publish('/arm', TWIST, ZERO);
       void client.disconnect();
-      vi.setSystemTime(Date.now() + WAIT_MS);
+      passWithoutTimers(WAIT_MS);
       await answer(socket);
       expect(sent(socket).at(-2)).toEqual(ZERO);
       await answer(socket);
       expect(isOpen(socket)).toBe(true);
-      vi.setSystemTime(Date.now() + QUIET_MS);
+      passWithoutTimers(QUIET_MS);
       await answer(socket);
       expect(isOpen(socket)).toBe(false);
     });
@@ -168,13 +170,13 @@ describe('FoxgloveClient', () => {
       };
       await answerAll();
       expect(sent(socket)).not.toContain('unadvertise');
-      vi.setSystemTime(Date.now() + QUIET_MS);
+      passWithoutTimers(QUIET_MS);
       await answerAll();
       expect(sent(socket)).toContain('unadvertise');
-      vi.setSystemTime(Date.now() + 100);
+      passWithoutTimers(100);
       await answerAll();
       expect(sent(socket).filter((m) => m === 'advertise')).toHaveLength(2);
-      vi.setSystemTime(Date.now() + WAIT_MS);
+      passWithoutTimers(WAIT_MS);
       await answerAll();
       expect(sent(socket)).toContainEqual(ZERO);
     });
@@ -298,7 +300,7 @@ describe('FoxgloveClient', () => {
     it('an overdue first message leaves ahead of the question when timers are paused', async () => {
       const { client, socket } = await connected();
       client.publish('/cmd_vel', TWIST, ZERO);
-      vi.setSystemTime(Date.now() + 60_000);
+      passWithoutTimers(60_000);
       void client.disconnect();
       expect(sent(socket)).toEqual(['advertise', ZERO, 'setParameters']);
     });
@@ -601,7 +603,7 @@ describe('RosbridgeClient', () => {
     const done = client.disconnect();
     await answer(socket);
     expect(sent(socket)).toEqual(['advertise']);
-    vi.setSystemTime(Date.now() + WAIT_MS);
+    passWithoutTimers(WAIT_MS);
     await answer(socket);
     expect(sent(socket)).toEqual(['advertise', ZERO]);
     expect(isOpen(socket)).toBe(true);

@@ -1315,9 +1315,14 @@ export interface ProtocolClientOptions {
    *
    * A schema text the robot sends always wins. A supplied text is read only
    * where the robot sends none:
-   * - **Foxglove WebSocket:** a service the bridge advertises with no
-   *   schema text, for `callService()`, `getSchemaTemplate()` and
-   *   `getSchemaDefinition()`.
+   * - **Foxglove WebSocket:** a service or a topic the bridge advertises
+   *   with no schema text, for `callService()`, the messages `subscribe()`
+   *   delivers, `getSchemaTemplate()` and `getSchemaDefinition()`. A bridge
+   *   sends a topic without one when the robot has no definition file for its
+   *   type. A payload too short for the supplied text arrives as raw bytes.
+   *   Nothing on the wire says a text is out of date, so keep it equal to the
+   *   robot's: one that lacks the newest fields at the end decodes without
+   *   them, and one that differs earlier can give wrong values.
    * - **rosbridge:** `getSchemaDefinition()` for a message type rosapi does
    *   not describe and for any service or action type, and
    *   `getSchemaTemplate()`, which cannot wait for rosapi and so answers

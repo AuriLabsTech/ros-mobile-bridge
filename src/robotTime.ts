@@ -140,12 +140,23 @@ export interface DeviceClocks {
   wallMs: () => number;
 }
 
-function defaultDeviceClocks(): DeviceClocks {
+/** This device's clock that never steps, or `null` where the runtime has none. */
+export function monotonicClock(): (() => number) | null {
   const perf = (globalThis as { performance?: { now?: () => number } }).performance;
-  return {
-    monotonicMs: perf && typeof perf.now === 'function' ? () => perf.now!() : null,
-    wallMs: () => Date.now(),
-  };
+  return perf && typeof perf.now === 'function' ? () => perf.now!() : null;
+}
+
+/**
+ * Now, for measuring how long something took. Follows {@link monotonicClock},
+ * or the wall clock in a runtime without one: that one steps when the device
+ * syncs its time.
+ */
+export function steadyNowMs(): number {
+  return (monotonicClock() ?? Date.now)();
+}
+
+function defaultDeviceClocks(): DeviceClocks {
+  return { monotonicMs: monotonicClock(), wallMs: () => Date.now() };
 }
 
 /** No frame for this long: unknown (ADR 0028's silence rule, one rule in the library). */

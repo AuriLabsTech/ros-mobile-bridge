@@ -16,11 +16,13 @@ import {
   waitBeforeClose,
   type ClosingPort,
 } from '../src/messageWaits';
+import { passWithoutTimers } from './_helpers/pausedApp';
 
 beforeEach(() => {
   vi.useFakeTimers();
 });
 afterEach(() => {
+  vi.unstubAllGlobals();
   vi.useRealTimers();
 });
 
@@ -66,9 +68,19 @@ describe('FirstMessageWait', () => {
     const { wait, sent } = build();
     wait.announced('/a');
     wait.keep('/a', 'one');
-    vi.setSystemTime(Date.now() + 60_000); // a paused app: time passes, timers do not run
+    passWithoutTimers(60_000); // a paused app: time passes, timers do not run
     expect(wait.keep('/a', 'two')).toBe(false);
     expect(sent).toEqual([['/a', ['one']]]);
+  });
+
+  it('is not cut short when the device sets its time forward', () => {
+    const { wait, sent } = build();
+    wait.announced('/a');
+    wait.keep('/a', 'one');
+    vi.setSystemTime(Date.now() + 5_000);
+    expect(wait.keep('/a', 'two')).toBe(true);
+    wait.releaseDue();
+    expect(sent).toEqual([]);
   });
 
   it('keeps a message as it was at the call', async () => {
@@ -131,12 +143,12 @@ describe('FirstMessageWait', () => {
     const { wait, sent } = build();
     wait.announced('/a');
     wait.keep('/a', 'one');
-    vi.setSystemTime(Date.now() + 100);
+    passWithoutTimers(100);
     wait.announced('/b');
     wait.keep('/b', 'two');
     wait.releaseDue();
     expect(sent).toEqual([]);
-    vi.setSystemTime(Date.now() + 50);
+    passWithoutTimers(50);
     wait.releaseDue();
     expect(sent).toEqual([['/a', ['one']]]);
     expect(wait.holding).toBe(true);
@@ -193,11 +205,22 @@ describe('waitBeforeClose', () => {
     await answer();
     expect(log).toEqual(['flush', 'ask', 'ask']);
     // The clock moves and no timer runs, as in a paused app: answers alone end it.
-    vi.setSystemTime(Date.now() + 19);
+    passWithoutTimers(19);
     await answer();
     expect(state.closed).toBe(false);
-    vi.setSystemTime(Date.now() + 1);
+    passWithoutTimers(1);
     await answer();
+    expect(state.closed).toBe(true);
+  });
+
+  it('keeps the quiet time when the device sets its time forward', async () => {
+    const { port, wait, answer } = bridge();
+    const state = track(waitBeforeClose(wait, port));
+    await answer();
+    vi.setSystemTime(Date.now() + 5_000);
+    await answer();
+    expect(state.closed).toBe(false);
+    await vi.advanceTimersByTimeAsync(20);
     expect(state.closed).toBe(true);
   });
 
@@ -252,7 +275,7 @@ describe('waitBeforeClose', () => {
     const state = track(waitBeforeClose(wait, port));
     await vi.advanceTimersByTimeAsync(0);
     expect(log).toEqual(['ask']);
-    vi.setSystemTime(Date.now() + FIRST_MESSAGE_WAIT_MS);
+    passWithoutTimers(FIRST_MESSAGE_WAIT_MS);
     await answer();
     expect(log).toEqual(['ask', 'stop', 'flush', 'ask']);
     expect(state.closed).toBe(false);
@@ -281,7 +304,7 @@ describe('waitBeforeClose', () => {
     await vi.advanceTimersByTimeAsync(0);
     announce = true;
     await parts.answer();
-    vi.setSystemTime(Date.now() + FIRST_MESSAGE_WAIT_MS);
+    passWithoutTimers(FIRST_MESSAGE_WAIT_MS);
     await parts.answer();
     expect(parts.log).toContain('stop');
   });
