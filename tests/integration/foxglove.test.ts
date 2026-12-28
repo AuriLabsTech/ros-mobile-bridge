@@ -44,6 +44,8 @@ describe('FoxgloveClient against a stock foxglove_bridge', () => {
     const received: RosMessage[] = [];
     client.subscribe(topic, (m) => received.push(m));
     expect(client.getSubscriptionState(topic)).toBe('pending');
+    // `null` would say that no subscription exists.
+    expect(client.getSubscriptionStats(topic)).not.toBeNull();
 
     await startPublisher(topic, 'std_msgs/msg/String', '{data: late}');
     try {

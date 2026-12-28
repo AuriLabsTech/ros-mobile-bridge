@@ -67,7 +67,7 @@ import {
   type TopicEndpoints,
   type TopicInfo,
 } from './types';
-import { BridgeStampedClock, refuseRobotNow } from './robotTime';
+import { BridgeStampedClock, refuseRobotNow, steadyNowMs } from './robotTime';
 import { roundTripMs, roundTripStart } from './roundTrip';
 import { distinctTopics, LookupGate, notKnown, stringList, withoutBridge } from './topicEndpoints';
 import { CircuitBreaker, DEFAULT_BREAKER_CONFIG } from './CircuitBreaker';
@@ -1490,18 +1490,21 @@ export class RosbridgeClient implements IProtocolClient {
     const socket = this.ws;
     const wasKnown = this.rosapi.known;
     const asked = this.rosapi.service(call);
-    const startedAt = Date.now();
+    const startedAt = steadyNowMs();
     const timeoutMs = options?.timeoutMs;
-    const left = (): number =>
-      timeoutMs === undefined ? Infinity : timeoutMs - (Date.now() - startedAt);
+    // Whole milliseconds, as `Date.now()` gave: the bridge is sent this value.
+    const msLeft = (): number =>
+      timeoutMs === undefined ? Infinity : Math.floor(timeoutMs - (steadyNowMs() - startedAt));
     try {
       return await this.requestService(asked, request, options, sample);
     } catch (err) {
-      if (wasKnown || !isRosapiRefusal(asked, errorText(err)) || left() <= 0) throw err;
-      await this.rosapi.settled(Math.min(left(), ROSAPI_LOOKUP_TIMEOUT_MS));
+      const wait = msLeft();
+      if (wasKnown || !isRosapiRefusal(asked, errorText(err)) || wait <= 0) throw err;
+      await this.rosapi.settled(Math.min(wait, ROSAPI_LOOKUP_TIMEOUT_MS));
       if (!this.isOn(socket)) throw new Error('Connection closed');
-      if (!this.rosapi.known || this.disconnecting || left() <= 0) throw err;
-      const rest = timeoutMs === undefined ? options : { ...options, timeoutMs: left() };
+      const left = msLeft();
+      if (!this.rosapi.known || this.disconnecting || left <= 0) throw err;
+      const rest = timeoutMs === undefined ? options : { ...options, timeoutMs: left };
       return this.requestService(this.rosapi.service(call), request, rest, sample);
     }
   }

@@ -439,6 +439,24 @@ describe('RosbridgeClient against a stock ujson rosbridge_server', () => {
     expect(Date.now() - cancelledAt).toBeLessThan(3_000);
   }, 30_000);
 
+  it('a goal that cannot be encoded throws, and the disconnect after it rejects nothing', async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => void unhandled.push(reason);
+    process.on('unhandledRejection', onUnhandled);
+    onTestFinished(() => void process.off('unhandledRejection', onUnhandled));
+
+    const client = makeClient();
+    await client.connect(inject('rosbridgeUrl'));
+    expect(() =>
+      client.sendActionGoal('/fixture/slow', 'tf2_msgs/action/LookupTransform', {
+        target_frame: 1n,
+      }),
+    ).toThrow(/BigInt/);
+    await client.disconnect();
+    await new Promise((r) => setTimeout(r, 50));
+    expect(unhandled).toEqual([]);
+  });
+
   it('a goal cancel written just before disconnect() reaches the action server (ADR 0023)', async () => {
     // rosbridge drops ops it has not processed when the socket closes. With
     // nothing at control priority, 0.1.16-rc.1 closed in the same tick as the

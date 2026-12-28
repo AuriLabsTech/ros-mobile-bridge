@@ -1319,7 +1319,11 @@ export interface ProtocolClientOptions {
    *   with no schema text, for `callService()`, the messages `subscribe()`
    *   delivers, `getSchemaTemplate()` and `getSchemaDefinition()`. A bridge
    *   sends a topic without one when the robot has no definition file for its
-   *   type. A payload too short for the supplied text arrives as raw bytes.
+   *   type. The text is found by the type's name, so this needs a bridge that
+   *   still names the type, as the older `foxglove_bridge` does. The current
+   *   one (seen on 3.6.3 to 3.7.1) leaves the name empty as well: such a
+   *   topic lists with an empty `schemaName` and its messages stay raw bytes.
+   *   A payload too short for the supplied text arrives as raw bytes.
    *   Nothing on the wire says a text is out of date, so keep it equal to the
    *   robot's: one that lacks the newest fields at the end decodes without
    *   them, and one that differs earlier can give wrong values.

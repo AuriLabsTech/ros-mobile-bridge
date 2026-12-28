@@ -390,6 +390,38 @@ describe('RosbridgeClient finds rosapi under a name prefix (ADR 0040)', () => {
     });
   });
 
+  it('repeats a read although the device clock jumps ahead of its timeoutMs meanwhile', async () => {
+    await withFakeTimers(async () => {
+      const { client, robot } = await connected('missing', 'answers');
+      const read = client.getParameterNodes({ timeoutMs: 5_000 }).then(
+        () => 'resolved',
+        (e: unknown) => String(e),
+      );
+      vi.setSystemTime(Date.now() + 10_000); // a phone syncing its time
+      await robot.run(600);
+
+      expect(await Promise.race([read, Promise.resolve('pending')])).toBe('resolved');
+      await disconnectUnderFakeTimers(client);
+    });
+  });
+
+  it("keeps a read inside the caller's timeoutMs when the device clock jumps back", async () => {
+    await withFakeTimers(async () => {
+      const { client, robot } = await connected('missing', 'silent', { discoveryRefreshMs: 0 });
+      await robot.run(30_000);
+      let outcome = 'pending';
+      client.getParameterNodes({ timeoutMs: 500 }).then(
+        () => (outcome = 'resolved'),
+        (e: unknown) => (outcome = String((e as { reason?: string }).reason)),
+      );
+      vi.setSystemTime(Date.now() - 10_000);
+      await robot.run(600);
+
+      expect(outcome).toBe('discovery-unavailable');
+      await disconnectUnderFakeTimers(client);
+    });
+  });
+
   it("never takes its name from the app's own relative call", async () => {
     await withFakeTimers(async () => {
       // An ordinary robot whose allow list names one relative rosapi service.
