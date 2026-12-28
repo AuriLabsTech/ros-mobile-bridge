@@ -4,6 +4,7 @@ import { RosbridgeClient } from '../../src/RosbridgeClient';
 import {
   execInBridge,
   mappedPort,
+  portOpen,
   ROS_DISTRO,
   startInBridge,
   stopInBridge,
@@ -18,20 +19,6 @@ import { waitFor } from './helpers/wait';
  */
 const SLOW = '/fixture/slow';
 const LOOKUP_TRANSFORM = 'tf2_msgs/action/LookupTransform';
-
-/** Waits for a port of the container, read inside it. */
-async function portOpen(port: number, log: string): Promise<void> {
-  await waitFor(
-    async () =>
-      (await execInBridge(`(exec 3<>/dev/tcp/127.0.0.1/${port}) 2>/dev/null && echo up || true`)) //
-        .includes('up'),
-    30_000,
-    `port ${port} open`,
-    500,
-  ).catch(async (err: unknown) => {
-    throw new Error(`${String(err)}\n${await execInBridge(`tail -n 30 ${log} || true`)}`);
-  });
-}
 
 // The suite's readiness checks wait for a topic, and the node that serves the
 // action can start after it: rosapi then truthfully lists no action.

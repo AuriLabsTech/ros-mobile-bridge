@@ -126,6 +126,13 @@ its strings hold no hostname, user name or local path.
   in the namespace `robot1` on port 9091 (`namespaced_bridge_launch.py`). It
   runs on ROS domain 18: on the fixture's own domain the client would find
   the first bridge's rosapi at `/rosapi/` and never look for the prefixed one.
+- `firstAndLastMessage.test.ts` runs its rosbridge cases against a second
+  `rosbridge_server` on port 9091 with `unregister_timeout` at 600 s. Up to
+  2.0.8 (Humble) and 3.3.1 (Kilted), rosbridge can lose its ROS side for good
+  when it removes a publisher (rosbridge_suite #1343). That file leaves 140
+  of them, and on the shared bridge it failed the files that ran after it. On
+  Humble or Kilted, when every rosbridge test times out from some point on,
+  look for `InvalidHandle` in the container log.
 - A test that starts nodes on a domain of its own calls `stopOtherDomains()`
   when it is done. `setup.ts` checks after every file and fails the one that
   left a process there: under Zenoh all domains share the router, and one

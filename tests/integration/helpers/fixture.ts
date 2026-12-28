@@ -279,6 +279,20 @@ export async function startInBridge(command: string): Promise<void> {
   await compose(['exec', '-d', '-T', 'bridge', 'bash', '-c', `${ROS_SETUP} && ${command}`]);
 }
 
+/** Waits for a port of the container, read inside it; a timeout quotes the end of `log`. */
+export async function portOpen(port: number, log: string): Promise<void> {
+  await waitFor(
+    async () =>
+      (await execInBridge(`(exec 3<>/dev/tcp/127.0.0.1/${port}) 2>/dev/null && echo up || true`)) //
+        .includes('up'),
+    30_000,
+    `port ${port} open`,
+    500,
+  ).catch(async (err: unknown) => {
+    throw new Error(`${String(err)}\n${await execInBridge(`tail -n 30 ${log} || true`)}`);
+  });
+}
+
 /**
  * Calls `publish` about once a second until a `ros2 topic echo` writing to
  * `log` shows a message `shown` accepts. Run it after starting the echo and

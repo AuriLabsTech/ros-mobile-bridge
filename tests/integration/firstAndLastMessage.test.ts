@@ -1,9 +1,17 @@
-import { afterEach, beforeEach, describe, expect, inject, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, inject, it } from 'vitest';
 import { FoxgloveClient } from '../../src/FoxgloveClient';
 import { RosbridgeClient } from '../../src/RosbridgeClient';
 import { ZenohClient } from '../../src/ZenohClient';
 import type { IProtocolClient } from '../../src/types';
-import { RMW, execInBridge, startInBridge, stopInBridge } from './helpers/fixture';
+import {
+  RMW,
+  execInBridge,
+  mappedPort,
+  portOpen,
+  startInBridge,
+  stopInBridge,
+  stopPattern,
+} from './helpers/fixture';
 import { waitFor } from './helpers/wait';
 
 /**
@@ -23,6 +31,14 @@ import { waitFor } from './helpers/wait';
  *
  * The subscribers are up before any client connects, one reliable and one
  * best-effort on each topic, and both must get the message.
+ *
+ * The rosbridge cases run against a bridge of their own. Rosbridge removes a
+ * publisher 10 s after its last client leaves, and up to 2.0.8 (Humble) and
+ * 3.3.1 (Kilted) that removal can kill the thread that runs its ROS side
+ * (rosbridge_suite #1343): the bridge still accepts connections, and nothing
+ * arrives from the robot until it restarts. These cases leave 140 publishers
+ * behind, and on the shared bridge that failed most of the files after this
+ * one. `unregister_timeout` keeps every publisher until the bridge is stopped.
  */
 
 const INT = 'std_msgs/msg/Int32';
@@ -49,19 +65,68 @@ print("READY", flush=True)
 rclpy.spin(node)
 `;
 
+const OWN_ROSBRIDGE = 'rosbridge_first_last';
+const OWN_ROSBRIDGE_LOG = '/tmp/rosbridge_first_last.log';
+let ownRosbridgeUrl = '';
+
+async function startOwnRosbridge(): Promise<void> {
+  await startInBridge(
+    `exec ros2 run rosbridge_server rosbridge_websocket --ros-args -r __node:=${OWN_ROSBRIDGE} ` +
+      `-p port:=9091 -p unregister_timeout:=600.0 > ${OWN_ROSBRIDGE_LOG} 2>&1`,
+  );
+  await portOpen(9091, OWN_ROSBRIDGE_LOG);
+  ownRosbridgeUrl = `ws://127.0.0.1:${await mappedPort(9091)}`;
+}
+
+/** SIGTERM first, so the node leaves the ROS graph; then SIGKILL, for a process its timers hold. */
+async function stopOwnRosbridge(): Promise<void> {
+  await stopInBridge(OWN_ROSBRIDGE);
+  await execInBridge(`sleep 3; pkill -KILL -f -- "${stopPattern(OWN_ROSBRIDGE)}" || true`);
+}
+
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-const transports: Array<{ label: string; make: () => IProtocolClient; url: () => string }> = [
+interface Transport {
+  label: string;
+  make: () => IProtocolClient;
+  url: () => string;
+  /** Awaited between `connect()` and the first publish. */
+  ready?: (client: IProtocolClient) => Promise<unknown>;
+}
+
+const transports: Transport[] = [
   { label: 'Foxglove', make: () => new FoxgloveClient(), url: () => inject('foxgloveUrl') },
-  { label: 'rosbridge', make: () => new RosbridgeClient(), url: () => inject('rosbridgeUrl') },
+  { label: 'rosbridge', make: () => new RosbridgeClient(), url: () => ownRosbridgeUrl },
   // Native Zenoh has a router only under rmw_zenoh_cpp.
   ...(RMW === 'rmw_zenoh_cpp'
-    ? [{ label: 'Zenoh', make: () => new ZenohClient(), url: () => inject('zenohUrl')! }]
+    ? [
+        {
+          label: 'Zenoh',
+          make: () => new ZenohClient(),
+          url: () => inject('zenohUrl')!,
+          // A Zenoh key needs the robot's domain and naming, read from its
+          // graph after `connect()`. A publish made before that is held, and
+          // `disconnect()` drops it with a warning: without this wait all of
+          // the first messages below are lost.
+          ready: (client: IProtocolClient) =>
+            waitFor(
+              () => client.getDiscoveryState().topics.state === 'available',
+              10_000,
+              "the robot's graph",
+              20,
+            ),
+        },
+      ]
     : []),
 ];
 
 describe.each(transports)('$label: the first and the last message arrive (ADR 0042)', (t) => {
   const clients = new Set<IProtocolClient>();
+
+  if (t.label === 'rosbridge') {
+    beforeAll(startOwnRosbridge, 60_000);
+    afterAll(stopOwnRosbridge);
+  }
 
   beforeEach(async () => {
     const encoded = Buffer.from(LISTENER_SOURCE).toString('base64');
@@ -96,7 +161,13 @@ describe.each(transports)('$label: the first and the last message arrive (ADR 00
     for (let i = 0; i < runs; i++) {
       const client = t.make();
       clients.add(client);
-      all.push(client.connect(t.url()).then(() => run(client, `${prefix}${i}`)));
+      all.push(
+        (async () => {
+          await client.connect(t.url());
+          await t.ready?.(client);
+          await run(client, `${prefix}${i}`);
+        })(),
+      );
       await sleep(100);
     }
     await Promise.all(all);
