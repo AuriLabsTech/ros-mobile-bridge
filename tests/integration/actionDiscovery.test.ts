@@ -290,15 +290,16 @@ describe('action discovery on foxglove_bridge', () => {
   });
 
   // Both kinds of bridge list the same names on a robot with no actions, so
-  // the client asks the bridge's own parameter, over the bridge itself. On ROS
-  // domain 18, where no action server runs.
-  describe('on a robot with no actions', () => {
+  // the client asks the bridge's own parameter, over the bridge itself. Each
+  // test has its own bridge on ROS domain 18, where the only action servers are
+  // those it starts.
+  describe('on a robot of its own', () => {
     const LOG = '/tmp/foxglove_domain_18.log';
 
-    async function bridge(hidden: boolean): Promise<string> {
+    async function bridge(hidden: boolean, launchArgs = ''): Promise<string> {
       await startInBridge(
         'export ROS_DOMAIN_ID=18 && exec ros2 launch foxglove_bridge foxglove_bridge_launch.xml ' +
-          `port:=9091 include_hidden:=${hidden} > ${LOG} 2>&1`,
+          `port:=9091 include_hidden:=${hidden} ${launchArgs} > ${LOG} 2>&1`,
       );
       await portOpen(9091, LOG);
       return `ws://127.0.0.1:${await mappedPort(9091)}`;
@@ -319,7 +320,10 @@ describe('action discovery on foxglove_bridge', () => {
       const script = await writeActionServer('ending_action', ENDING);
       const client = await connected(await bridge(true));
       // Asked the moment its status topic is listed, which is usually a few
-      // milliseconds before its services: the call waits for those.
+      // milliseconds before its services: the call waits for those. In the few
+      // starts where the services come first this passes without the wait. Red
+      // on the code before the wait, 2026-12-29: Jazzy on Fast DDS, Kilted on
+      // Zenoh.
       let asked: Promise<unknown> | undefined;
       const stopListening = client.onTopicsChange((topics) => {
         if (asked || !topics.some((t) => t.topic === `${ENDING}/_action/status`)) return;
@@ -361,6 +365,36 @@ describe('action discovery on foxglove_bridge', () => {
       );
       expect(listed()).toBe(true);
       await expect(client.getActionNames()).resolves.toEqual([]);
+    }, 90_000);
+
+    // The bridge shows the action's topics and, by its own setting, never its
+    // services. The time is checked too: before the call waited for services
+    // that are only late, it gave this answer at once.
+    it('rejects after 1 s, naming service_whitelist, when that leaves out the services of the action', async () => {
+      const HALF = '/fixture/half_shown';
+      const script = await writeActionServer('half_shown_action', HALF);
+      const client = await connected(
+        await bridge(true, `service_whitelist:="['/.*/get_parameters']"`),
+      );
+      await startInBridge(`export ROS_DOMAIN_ID=18 && exec python3 ${script}`);
+      await waitFor(
+        async () =>
+          (await client.getAvailableTopics()).some((t) => t.topic === `${HALF}/_action/status`) &&
+          client.getAvailableServices().some((s) => s.name === '/half_shown_action/get_parameters'),
+        20_000,
+        `the status topic and the other services of ${HALF} listed`,
+        200,
+      );
+      const start = performance.now();
+      const err = await client.getActionNames().catch((e: unknown) => e);
+      const waited = performance.now() - start;
+      expect(err).toMatchObject({ name: 'DiscoveryUnavailableError', reason: 'not-offered' });
+      expect(String(err)).toContain("lists action topics and not the actions' services");
+      expect(String(err)).toContain('service_whitelist');
+      expect(waited).toBeGreaterThan(950);
+      // The 1 s wait, with room for a slow machine.
+      expect(waited).toBeLessThan(2_000);
+      expect(client.getAvailableServices().some((s) => s.name.includes('/_action/'))).toBe(false);
     }, 90_000);
 
     it('rejects when the bridge hides them', async () => {
