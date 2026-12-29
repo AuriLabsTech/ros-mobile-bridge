@@ -471,9 +471,10 @@ describe('sendActionGoal on Zenoh: the result', () => {
     const router = await connected(c, ...ACTION_SERVER);
     const handle = c.sendActionGoal(ACTION, ACTION_TYPE, { target: 5 });
     await dispatched(router, handle);
-    c.disconnect();
+    const closed = c.disconnect();
     await expect(handle.outcome).rejects.toMatchObject({ reason: 'disconnected' });
     await expect(handle.acceptance).resolves.toBe('unobservable');
+    await closed;
   });
 
   it('a settled goal leaves no call pending', async () => {

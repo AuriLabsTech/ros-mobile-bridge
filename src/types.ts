@@ -2085,7 +2085,10 @@ export interface IProtocolClient {
    * to be listed, so a `topics_glob` (rosbridge) or `topic_whitelist`
    * (Foxglove) that hides those makes the list empty. A Foxglove bridge whose
    * `service_whitelist` leaves out the actions' services while it shows their
-   * topics rejects `'not-offered'`.
+   * topics rejects `'not-offered'`, after 1 s in which the services could still
+   * come: the bridge lists the two apart, usually within 0.1 s. An action that
+   * started less than about a second ago can still be missing from the list,
+   * without an error. A later call has it.
    *
    * @example
    * ```ts
@@ -2106,9 +2109,11 @@ export interface IProtocolClient {
    * connection while asking.
    *
    * On Foxglove WebSocket and Zenoh the type is read from what the robot
-   * already lists, after the same wait as {@link getActionNames}. On Foxglove
-   * it needs a bridge launched with `include_hidden:=true`, and an action
-   * whose server has stopped can keep its type there.
+   * already lists. A call right after `connect()` waits for the first list, as
+   * {@link getActionNames} does. On Foxglove it needs a bridge launched with
+   * `include_hidden:=true`, an action that has just started can give `null`
+   * until the bridge lists its services, and one whose server has stopped can
+   * keep its type.
    *
    * On rosbridge no safe call returns the type, so the client reads it from
    * the server's own error text:

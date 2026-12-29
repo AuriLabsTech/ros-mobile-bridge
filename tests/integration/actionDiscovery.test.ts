@@ -318,13 +318,17 @@ describe('action discovery on foxglove_bridge', () => {
       const ENDING = '/fixture/ending';
       const script = await writeActionServer('ending_action', ENDING);
       const client = await connected(await bridge(true));
+      // Asked the moment its status topic is listed, which is usually a few
+      // milliseconds before its services: the call waits for those.
+      let asked: Promise<unknown> | undefined;
+      const stopListening = client.onTopicsChange((topics) => {
+        if (asked || !topics.some((t) => t.topic === `${ENDING}/_action/status`)) return;
+        asked = client.getActionNames().catch((err: unknown) => err);
+      });
       await startInBridge(`export ROS_DOMAIN_ID=18 && exec python3 ${script}`);
-      await waitFor(
-        async () => (await client.getActionNames()).includes(ENDING),
-        20_000,
-        `${ENDING} listed`,
-        200,
-      );
+      await waitFor(() => asked !== undefined, 20_000, `${ENDING} listed`, 200);
+      stopListening();
+      expect(await asked).toEqual([ENDING]);
       const listed = async (topic: string) =>
         (await client.getAvailableTopics()).some((t) => t.topic === `${ENDING}/_action/${topic}`);
       await waitFor(() => listed('feedback'), 10_000, 'the feedback topic listed', 200);

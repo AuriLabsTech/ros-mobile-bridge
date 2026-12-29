@@ -218,9 +218,15 @@ describe('FoxgloveClient action discovery (ADR 0041)', () => {
 
   // The names come from the services, so action topics alone prove nothing.
   it.each([
-    { what: 'a server without services', capabilities: [] },
-    { what: 'a bridge whose service list has not arrived', capabilities: ['services'] },
-  ])('rejects on $what, even when it shows action topics', async ({ capabilities }) => {
+    // No service can follow, so the answer does not wait for one.
+    { what: 'a server without services', capabilities: [], afterMs: 10 },
+    // 2 s for the first service list, then 1 s for the action's services.
+    {
+      what: 'a bridge whose service list has not arrived',
+      capabilities: ['services'],
+      afterMs: 3_100,
+    },
+  ])('rejects on $what, even when it shows action topics', async ({ capabilities, afterMs }) => {
     vi.useFakeTimers();
     const { client, socket } = await connected(capabilities);
     socket.simulateMessage(
@@ -237,34 +243,114 @@ describe('FoxgloveClient action discovery (ADR 0041)', () => {
         ],
       }),
     );
-    const caught = client.getActionNames().catch((e: unknown) => e);
-    await vi.advanceTimersByTimeAsync(2_100);
-    expect(await caught).toMatchObject({ reason: 'not-offered' });
+    let err: unknown = 'pending';
+    client.getActionNames().catch((e: unknown) => (err = e));
+    await vi.advanceTimersByTimeAsync(afterMs);
+    expect(err).toMatchObject({ reason: 'not-offered' });
     void client.disconnect();
     await vi.advanceTimersByTimeAsync(5_000);
   });
 
-  it('rejects when action topics are listed and their services are not', async () => {
-    const { client, socket } = await connected();
-    list(socket, { '/node/reset': 'std_srvs/srv/Trigger' });
-    socket.simulateMessage(
-      JSON.stringify({
-        op: 'advertise',
-        channels: [
-          {
-            id: 1,
-            topic: '/dock/_action/status',
-            encoding: 'cdr',
-            schemaName: 'action_msgs/msg/GoalStatusArray',
-            schema: '',
-          },
-        ],
-      }),
-    );
-    const err = await client.getActionNames().catch((e: unknown) => e);
-    expect(err).toMatchObject({ reason: 'not-offered' });
-    expect(String(err)).toContain('service_whitelist');
-    await client.disconnect();
+  describe('when action topics are listed and their services are not', () => {
+    async function statusTopicAlone(): Promise<{ client: FoxgloveClient; socket: Socket }> {
+      const { client, socket } = await connected();
+      list(socket, { '/node/reset': 'std_srvs/srv/Trigger' });
+      socket.simulateMessage(
+        JSON.stringify({
+          op: 'advertise',
+          channels: [
+            {
+              id: 101,
+              topic: '/dock/_action/status',
+              encoding: 'cdr',
+              schemaName: 'action_msgs/msg/GoalStatusArray',
+              schema: '',
+            },
+          ],
+        }),
+      );
+      return { client, socket };
+    }
+
+    it('rejects, after 1 s in which the services could still come', async () => {
+      vi.useFakeTimers();
+      const { client } = await statusTopicAlone();
+      let err: unknown = 'pending';
+      client.getActionNames().catch((e: unknown) => (err = e));
+      await vi.advanceTimersByTimeAsync(990);
+      expect(err).toBe('pending');
+      await vi.advanceTimersByTimeAsync(20);
+      expect(err).toMatchObject({ reason: 'not-offered' });
+      expect(String(err)).toContain('service_whitelist');
+      void client.disconnect();
+      await vi.advanceTimersByTimeAsync(5_000);
+    });
+
+    // foxglove_bridge sends an action's topics and its services apart, usually
+    // the topics first, by up to 90 ms.
+    it('lists the action as soon as its services follow', async () => {
+      vi.useFakeTimers();
+      const { client, socket } = await statusTopicAlone();
+      let names: unknown = 'pending';
+      client.getActionNames().then(
+        (n) => (names = n),
+        (e: unknown) => (names = e),
+      );
+      await vi.advanceTimersByTimeAsync(500);
+      // Another service first: the wait is for an action's.
+      list(socket, { '/other/reset': 'std_srvs/srv/Trigger' });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(names).toBe('pending');
+      list(socket, DOCK);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(names).toEqual(['/dock']);
+      void client.disconnect();
+      await vi.advanceTimersByTimeAsync(5_000);
+    });
+
+    it('rejects with the connection error as soon as the connection ends', async () => {
+      vi.useFakeTimers();
+      const { client, socket } = await statusTopicAlone();
+      let err: unknown = 'pending';
+      client.getActionNames().catch((e: unknown) => (err = e));
+      await vi.advanceTimersByTimeAsync(100);
+      socket.simulateClose();
+      await vi.advanceTimersByTimeAsync(10);
+      expect(String(err)).toContain('Not connected');
+      void client.disconnect();
+      await vi.advanceTimersByTimeAsync(5_000);
+    });
+
+    it('does not blame the bridge when the wait ends while disconnect() waits', async () => {
+      vi.useFakeTimers();
+      const { client } = await statusTopicAlone();
+      let err: unknown = 'pending';
+      client.getActionNames().catch((e: unknown) => (err = e));
+      await vi.advanceTimersByTimeAsync(950);
+      // A first message on a new topic holds the close for 150 ms.
+      client.publish('/stop', 'std_msgs/msg/Int32', { data: 0 });
+      void client.disconnect();
+      await vi.advanceTimersByTimeAsync(60);
+      expect(client.isConnected).toBe(true);
+      expect(String(err)).toContain('Not connected');
+      await vi.advanceTimersByTimeAsync(5_000);
+    });
+
+    // As when the app had asked before the action started: the next call has it.
+    it('leaves out an action whose services come first, without an error', async () => {
+      const { client, socket } = await connected();
+      list(socket, DOCK);
+      socket.simulateMessage(
+        JSON.stringify({
+          op: 'advertiseServices',
+          services: [
+            { id: 9, name: '/spin/_action/send_goal', type: 'nav2_msgs/action/Spin_SendGoal' },
+          ],
+        }),
+      );
+      await expect(client.getActionNames()).resolves.toEqual(['/dock']);
+      await client.disconnect();
+    });
   });
 
   // foxglove_bridge withdraws a stopped server's topics and keeps its services.
@@ -359,6 +445,58 @@ describe('FoxgloveClient action discovery (ADR 0041)', () => {
       await vi.advanceTimersByTimeAsync(5_000);
     },
   );
+
+  it('lists an action that appears while a bridge that never answers is being asked', async () => {
+    vi.useFakeTimers();
+    const { client, socket } = await connected();
+    list(socket, { '/foxglove_bridge/get_parameters': GET_PARAMETERS });
+    let names: unknown = 'pending';
+    client.getActionNames().then(
+      (n) => (names = n),
+      (e: unknown) => (names = e),
+    );
+    await vi.advanceTimersByTimeAsync(1_000);
+    list(socket, { '/foxglove_bridge/get_parameters': GET_PARAMETERS, ...DOCK });
+    await vi.advanceTimersByTimeAsync(4_100);
+    expect(names).toEqual(['/dock']);
+    void client.disconnect();
+    await vi.advanceTimersByTimeAsync(5_000);
+  });
+
+  it('counts the hidden names that arrive during the call as shown', async () => {
+    vi.useFakeTimers();
+    const { client, socket } = await connected();
+    // The bridge's filter passes only actions' services, and there are none yet.
+    socket.simulateMessage(JSON.stringify({ op: 'advertiseServices', services: [] }));
+    const status = {
+      id: 101,
+      topic: '/dock/_action/status',
+      encoding: 'cdr',
+      schemaName: 'action_msgs/msg/GoalStatusArray',
+      schema: '',
+    };
+    socket.simulateMessage(JSON.stringify({ op: 'advertise', channels: [status] }));
+    let names: unknown = 'pending';
+    client.getActionNames().then(
+      (n) => (names = n),
+      (e: unknown) => (names = e),
+    );
+    await vi.advanceTimersByTimeAsync(100);
+    // The server stopped at once: its topics are gone, its services stay listed.
+    socket.simulateMessage(JSON.stringify({ op: 'unadvertise', channelIds: [101] }));
+    socket.simulateMessage(
+      JSON.stringify({
+        op: 'advertiseServices',
+        services: [
+          { id: 1, name: '/dock/_action/send_goal', type: 'my_robot/action/Dock_SendGoal' },
+        ],
+      }),
+    );
+    await vi.advanceTimersByTimeAsync(10);
+    expect(names).toEqual([]);
+    void client.disconnect();
+    await vi.advanceTimersByTimeAsync(5_000);
+  });
 
   it('keeps the timeout as the error when the bridge does not answer about itself', async () => {
     vi.useFakeTimers();

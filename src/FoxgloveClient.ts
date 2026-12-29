@@ -512,6 +512,16 @@ const TOUCH_SETTLE_MS = 2_000;
  */
 const BRIDGE_PARAMETER_TIMEOUT_MS = 5_000;
 
+/**
+ * How long `getActionNames()` waits for the services of an action whose status
+ * topic is listed before it says that the bridge leaves them out. The bridge
+ * sends the two apart: in 55 of 60 action starts on Jazzy and Kilted the
+ * services came 0 to 86 ms after the topic. In the other 5 they came about
+ * 0.5 s before it. The action is then left out of the answer without an error,
+ * as when the app had asked just before it started, so that needs no wait.
+ */
+const ACTION_SERVICES_WAIT_MS = 1_000;
+
 /** The id the bridge reports for an endpoint whose node name it has not resolved yet. */
 const UNRESOLVED_NODE_ID = '_NODE_NAMESPACE_UNKNOWN_/_NODE_NAME_UNKNOWN_';
 
@@ -2410,15 +2420,20 @@ export class FoxgloveClient implements IProtocolClient {
   async getActionNames(): Promise<string[]> {
     await this.listedForActions();
     const socket = this.ws;
+    const ensureSameConnection = (): void => {
+      if (this.ws !== socket || !this.takesCommands()) throw new Error('Not connected');
+    };
     let hiddenShown = this.listsHiddenNames();
+    const unanswered: unknown[] = [];
     if (!hiddenShown) {
-      const ensureSameConnection = (): void => {
-        if (this.ws !== socket || this.status !== 'connected') throw new Error('Not connected');
-      };
       hiddenShown = await this.bridgeShowsHiddenNames().catch((err: unknown) => {
-        ensureSameConnection();
-        throw err;
+        unanswered.push(err);
+        return false;
       });
+      ensureSameConnection();
+    }
+    if (this.statusTopicAlone() && this.serverCapabilities.includes('services')) {
+      await this.actionServicesFollow();
       ensureSameConnection();
     }
     // Read after the bridge was asked: an action may have appeared meanwhile.
@@ -2427,27 +2442,54 @@ export class FoxgloveClient implements IProtocolClient {
     const offered = actionNames(this.availableServices.keys());
     const names = offered.filter((name) => this.topicToChannelId.has(`${name}/_action/status`));
     if (names.length > 0) return names;
-    // A node that serves or uses an action has both, so a status topic alone
-    // means that the services were filtered out, not that there is no action.
-    // A feedback topic alone does not: a subscriber keeps it after the server
-    // stopped. Nor does either with a send_goal service listed.
-    if (
-      offered.length === 0 &&
-      Array.from(this.channels.values()).some((c) => c.topic.endsWith('/_action/status'))
-    ) {
+    if (this.statusTopicAlone()) {
       throw new DiscoveryUnavailableError(
         'not-offered',
         "The Foxglove bridge lists action topics and not the actions' services. Check its " +
           'service_whitelist, and that its capabilities include services.',
       );
     }
-    if (hiddenShown) return names;
+    if (hiddenShown || this.listsHiddenNames()) return names;
+    if (unanswered.length > 0) throw unanswered[0];
     throw new DiscoveryUnavailableError(
       'not-offered',
       'The Foxglove bridge does not list actions. Launch it with include_hidden:=true. If it ' +
         "already is, the bridge's own parameter could not be read: check its node name, its " +
         'service_whitelist, and that its capabilities include services.',
     );
+  }
+
+  /**
+   * Whether an action's status topic is listed and no action's `send_goal`
+   * service is. A node that serves or uses an action has both, so once the
+   * bridge has listed both this means that the services were filtered out, not
+   * that there is no action. A feedback topic alone does not: a subscriber
+   * keeps it after the server stopped.
+   */
+  private statusTopicAlone(): boolean {
+    return (
+      actionNames(this.availableServices.keys()).length === 0 &&
+      Array.from(this.channels.values()).some((c) => c.topic.endsWith('/_action/status'))
+    );
+  }
+
+  /**
+   * An action's services are listed, the connection ended, or
+   * {@link ACTION_SERVICES_WAIT_MS} is over. The teardown tells the services
+   * listeners after it dropped the socket.
+   */
+  private async actionServicesFollow(): Promise<void> {
+    let stop!: () => void;
+    let timer!: ReturnType<typeof setTimeout>;
+    await new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, ACTION_SERVICES_WAIT_MS);
+      stop = this.servicesListeners.add(() => {
+        const listed = actionNames(this.availableServices.keys()).length > 0;
+        if (listed || !this.takesCommands()) resolve();
+      });
+    });
+    clearTimeout(timer);
+    stop();
   }
 
   async getActionType(name: string): Promise<string | null> {
