@@ -13,6 +13,7 @@ import {
   composeDown,
   composeUp,
   mappedPort,
+  stopOtherDomains,
 } from './helpers/fixture';
 import { waitForFoxglove, waitForRosbridge, waitForZenoh } from './helpers/readiness';
 import { ensureWebSocket } from './helpers/ws-global';
@@ -63,6 +64,10 @@ export default async function setup({ provide }: GlobalSetupContext): Promise<()
   try {
     await composeUp();
     await assertUjsonPresent();
+    // A container kept from an earlier run can still hold nodes that run
+    // left, and `setup.ts` would blame this run's first file for them.
+    const older = await stopOtherDomains();
+    if (older.length > 0) console.log(`Stopped what an earlier run left:\n${older.join('\n')}`);
     // A diagnostic: a failed lookup (a renamed package) must not skip the suite.
     const versions = await bridgeVersions().catch((err: unknown) => `unavailable: ${String(err)}`);
     console.log(`Bridge versions under test:\n${versions}`);

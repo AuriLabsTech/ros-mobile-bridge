@@ -13,6 +13,7 @@ import { RosbridgeClient } from '../src/RosbridgeClient';
 import { ZenohClient } from '../src/ZenohClient';
 import type { RosMessage } from '../src/types';
 import {
+  disconnectUnderFakeTimers,
   foxgloveMessageDataFrame,
   installMockWebSocket,
   type MockWebSocket,
@@ -330,7 +331,7 @@ describe('getLinkBacklogMs', () => {
   it('Foxglove: the floor starts over on a new connection', async () => {
     const { client, socket } = await subscribed();
     for (let i = 0; i < 5; i++) frameAfter(socket, 40);
-    await client.disconnect();
+    await disconnectUnderFakeTimers(client);
     expect(client.getLinkBacklogMs()).toBeNull();
 
     const next = await foxgloveConnect(client);
@@ -353,7 +354,7 @@ describe('getLinkBacklogMs', () => {
     expect(client.getLinkBacklogMs()).toBeNull();
   });
 
-  it('Zenoh skeleton: null', () => {
+  it('Zenoh before connect(): null', () => {
     expect(new ZenohClient().getLinkBacklogMs()).toBeNull();
   });
 });

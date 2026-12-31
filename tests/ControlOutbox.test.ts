@@ -6,20 +6,21 @@ interface Entry {
   seq: number;
 }
 
-function outbox(open = true) {
+/** An outbox whose send throws for the topics in `failing`. */
+function outbox(open = true, failing: string[] = []) {
   const sent: Entry[] = [];
+  const failed: Array<[Entry, unknown]> = [];
   const state = { open };
   const box = new ControlOutbox<Entry>({
     keyOf: (e) => e.topic,
     isOpen: () => state.open,
-    send: (e) => sent.push(e),
+    send: (e) => {
+      if (failing.includes(e.topic)) throw new Error('send failed');
+      sent.push(e);
+    },
+    onSendError: (e, err) => failed.push([e, err]),
   });
-  return { box, sent, state };
-}
-
-/** `onPendingError` for a test whose pending send must not throw. */
-function fail(err: unknown): never {
-  throw new Error(`unexpected pending-send error: ${String(err)}`);
+  return { box, sent, failed, state };
 }
 
 describe('ControlOutbox', () => {
@@ -75,6 +76,21 @@ describe('ControlOutbox', () => {
     expect(sent).toHaveLength(5);
   });
 
+  it.each(['tick', 'all'] as const)(
+    'an entry that cannot be sent is reported and the ones behind it still go (%s)',
+    (how) => {
+      vi.useFakeTimers();
+      const { box, sent, failed } = outbox(true, ['/bad']);
+      box.enqueue({ topic: '/bad', seq: 1 });
+      box.enqueue({ topic: '/a', seq: 1 });
+      if (how === 'all') box.flush('all');
+      else vi.runOnlyPendingTimers();
+      expect(sent).toEqual([{ topic: '/a', seq: 1 }]);
+      expect(failed).toEqual([[{ topic: '/bad', seq: 1 }, new Error('send failed')]]);
+      expect(box.size).toBe(0);
+    },
+  );
+
   it('a flush with the socket not open clears the queue unsent', () => {
     vi.useFakeTimers();
     const { box, sent, state } = outbox();
@@ -107,6 +123,9 @@ describe('ControlOutbox', () => {
       send: (e) => {
         sent.push(e);
         if (e.seq === 1) box.enqueue({ topic: '/b', seq: 2 });
+      },
+      onSendError: (_e, err) => {
+        throw err;
       },
     });
     box.enqueue({ topic: '/a', seq: 1 });
@@ -158,7 +177,7 @@ describe('ControlOutbox', () => {
       vi.useFakeTimers();
       const { box, sent } = outbox();
       box.enqueue({ topic: '/a', seq: 1 });
-      box.sendDirect('/a', () => sent.push({ topic: '/a', seq: 2 }), fail);
+      box.sendDirect('/a', () => sent.push({ topic: '/a', seq: 2 }));
       expect(sent).toEqual([
         { topic: '/a', seq: 1 },
         { topic: '/a', seq: 2 },
@@ -168,23 +187,11 @@ describe('ControlOutbox', () => {
 
     it('a pending entry whose send throws is reported, and the direct send still runs', () => {
       vi.useFakeTimers();
-      const sent: Entry[] = [];
-      const box = new ControlOutbox<Entry>({
-        keyOf: (e) => e.topic,
-        isOpen: () => true,
-        send: () => {
-          throw new Error('pending send failed');
-        },
-      });
-      const reported: unknown[] = [];
+      const { box, sent, failed } = outbox(true, ['/a']);
       box.enqueue({ topic: '/a', seq: 1 });
-      box.sendDirect(
-        '/a',
-        () => sent.push({ topic: '/a', seq: 2 }),
-        (err) => reported.push(err),
-      );
+      box.sendDirect('/a', () => sent.push({ topic: '/a', seq: 2 }));
       expect(sent).toEqual([{ topic: '/a', seq: 2 }]);
-      expect(reported).toEqual([new Error('pending send failed')]);
+      expect(failed).toEqual([[{ topic: '/a', seq: 1 }, new Error('send failed')]]);
       expect(box.size).toBe(0);
     });
 
@@ -192,7 +199,7 @@ describe('ControlOutbox', () => {
       vi.useFakeTimers();
       const { box, sent } = outbox();
       box.enqueue({ topic: '/b', seq: 1 });
-      box.sendDirect('/a', () => sent.push({ topic: '/a', seq: 2 }), fail);
+      box.sendDirect('/a', () => sent.push({ topic: '/a', seq: 2 }));
       expect(sent).toEqual([{ topic: '/a', seq: 2 }]);
       expect(box.size).toBe(1);
       vi.runOnlyPendingTimers();

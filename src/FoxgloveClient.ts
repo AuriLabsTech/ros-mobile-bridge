@@ -18,12 +18,11 @@
  *   attempts) after a connection that previously succeeded. After an automatic
  *   reconnect the prior subscriptions are NOT re-established — the consumer
  *   watches connection status and resubscribes.
- * - No stop of its own: `disconnect()` drains the control outbox before the
- *   socket closes, so a zero the consumer publishes at `priority: 'control'`
- *   just before it is written to the socket ahead of the close (no settle
- *   wait follows on this transport). Nothing can be sent on network loss, app
- *   kill, or a crash; halting the robot there requires a robot-side `cmd_vel`
- *   watchdog.
+ * - No stop of its own: `disconnect()` drains the control outbox, then closes
+ *   once the bridge has answered (ADR 0042), so a zero the consumer publishes
+ *   at `priority: 'control'` just before it reaches the robot. Nothing can be
+ *   sent on network loss, app kill, or a crash; halting the robot there
+ *   requires a robot-side `cmd_vel` watchdog.
  * - Control-priority outbox: gesture and E-Stop topic publishes
  *   drain at the top of every incoming WS message handler so they ride out
  *   before the JS thread is consumed by the next parse macrotask.
@@ -74,6 +73,7 @@ import { CircuitBreaker, DEFAULT_BREAKER_CONFIG } from './CircuitBreaker';
 import {
   ActionGoalError,
   connectAbortReason,
+  DiscoveryUnavailableError,
   ParameterServiceError,
   ProtocolMismatchError,
   ServiceResponseDecodeError,
@@ -81,6 +81,7 @@ import {
   validateCallServiceTimeoutMs,
 } from './errors';
 import { abandonSocket } from './abandonSocket';
+import { actionNames, actionTypeOf, isHiddenName, sendGoalService } from './actionDiscovery';
 import {
   actionNameOf,
   requestNestsGoal,
@@ -97,12 +98,19 @@ import {
   type LinkBacklogTracker,
 } from './LinkBacklog';
 import { EstimatedClock, refuseRobotNow } from './robotTime';
+import { roundTripMs, roundTripStart } from './roundTrip';
 import { withSource } from './topicSource';
 import { connectAfterDisconnect } from './connectAfterDisconnect';
 import { base64ToUint8 } from './base64';
 import * as parameters from './parameters';
 import type { ParameterPort } from './parameters';
 import { ControlOutbox } from './ControlOutbox';
+import {
+  FirstMessageWait,
+  waitBeforeClose,
+  waitForDelivery,
+  type ClosingPort,
+} from './messageWaits';
 import { PendingCalls } from './PendingCalls';
 import { ReconnectCycle } from './ReconnectCycle';
 import { getMaxLagMs, setModeGetter } from './EventLoopMonitor';
@@ -441,11 +449,20 @@ const SUBPROTOCOLS = ['foxglove.sdk.v1', 'foxglove.websocket.v1'];
 const CONNECTION_TIMEOUT_MS = 10_000;
 
 /**
- * How long the first message on a newly advertised client channel is held,
- * so the bridge has created the ROS publisher before data arrives.
- * `ensureAdvertised()` lets a consumer pay this ahead of time.
+ * How long the connection stays open after the bridge's first answer to a
+ * closing question. The bridge can answer before its publisher has delivered:
+ * two answers with no time behind them lost 6 of 200 stops at half a CPU, and
+ * 20 ms after the first answer lost 0 of 400 (ADR 0042).
  */
-const FIRST_PUBLISH_HOLD_MS = 150;
+const CLOSE_QUIET_MS = 20;
+
+/**
+ * How long an unadvertised topic stays at the bridge before the frame is
+ * written. The bridge destroys the publisher at once, and with it a message
+ * it has not delivered: 8 of 200 stops were lost to an unadvertise in the
+ * same tick (ADR 0042). rosbridge keeps a publisher 10 s by itself.
+ */
+const UNADVERTISE_LINGER_MS = 1_000;
 
 /**
  * How long after a topic's channel is torn down the advertise of a channel of
@@ -453,8 +470,8 @@ const FIRST_PUBLISH_HOLD_MS = 150;
  * destroys the old ROS publisher on a later executor turn: an advertise of
  * another type that arrives first is refused by the middleware, and the
  * bridge tells the client nothing (measured 26 of 40 refused with no gap,
- * 0 of 120 with 10 to 150 ms; ADR 0039, 2026-12-08 amendment). A first publish on the
- * waiting channel is held for this wait plus {@link FIRST_PUBLISH_HOLD_MS}.
+ * 0 of 120 with 10 to 150 ms; ADR 0039, 2026-12-08 amendment). The first-message
+ * wait of the new channel starts once its advertise is written.
  */
 const RETYPE_GAP_MS = 100;
 
@@ -488,6 +505,22 @@ const SERVICE_LIST_WAIT_MS = 2_000;
  * missing from the map could point the evidence at another node.
  */
 const TOUCH_SETTLE_MS = 2_000;
+
+/**
+ * How long `getActionNames()` waits for the bridge's `include_hidden`
+ * parameter, asked only when no hidden name is listed (ADR 0041).
+ */
+const BRIDGE_PARAMETER_TIMEOUT_MS = 5_000;
+
+/**
+ * How long `getActionNames()` waits for the services of an action whose status
+ * topic is listed before it says that the bridge leaves them out. The bridge
+ * sends the two apart: in 55 of 60 action starts on Jazzy and Kilted the
+ * services came 0 to 86 ms after the topic. In the other 5 they came about
+ * 0.5 s before it. The action is then left out of the answer without an error,
+ * as when the app had asked just before it started, so that needs no wait.
+ */
+const ACTION_SERVICES_WAIT_MS = 1_000;
 
 /** The id the bridge reports for an endpoint whose node name it has not resolved yet. */
 const UNRESOLVED_NODE_ID = '_NODE_NAMESPACE_UNKNOWN_/_NODE_NAME_UNKNOWN_';
@@ -580,6 +613,39 @@ function newCallbackEntry(options: SubscribeOptions | undefined): CallbackEntry 
     pending: null,
     drainTimer: null,
   };
+}
+
+/** A topic this client publishes, and the client channel it does so on. */
+interface AdvertisedTopic {
+  channelId: number;
+  schemaName: string;
+  /**
+   * Whether the advertise frame was written: the bridge does not know the
+   * channel before. It waits while the topic's channel of another type is
+   * still up ({@link LeftChannel}), then for {@link RETYPE_GAP_MS}, when it is
+   * due at `advertiseAt`.
+   */
+  announced: boolean;
+  advertiseTimer?: ReturnType<typeof setTimeout>;
+  advertiseAt?: number;
+  /**
+   * The app called `unadvertise()` and the frame is still to be written:
+   * `'first-message'` until a waiting first message has gone out, then the
+   * timer of {@link UNADVERTISE_LINGER_MS}. Publishing takes the topic back.
+   */
+  leaving?: 'first-message' | ReturnType<typeof setTimeout>;
+}
+
+/** A channel the client no longer publishes on, its unadvertise frame still to write. */
+interface LeftChannel {
+  channelId: number;
+  schemaName: string;
+}
+
+/** A publish kept back by the first-message wait. */
+interface WaitingPublish {
+  data: Record<string, unknown>;
+  options: PublishOptions | undefined;
 }
 
 // An established subscription: one per topic, shared by every callback on it.
@@ -730,41 +796,35 @@ export class FoxgloveClient implements IProtocolClient {
   // Publish state: topic → the client channel advertised for it and the type
   // it was advertised under (ADR 0039: a new type gets a new channel).
   private nextClientChannelId = 1;
-  // `advertiseTimer` is set while the advertise frame itself still waits out
-  // RETYPE_GAP_MS (sent at `advertiseAt`); the bridge does not know the
-  // channel until then.
-  private advertisedTopics = new Map<
-    string,
-    {
-      channelId: number;
-      schemaName: string;
-      advertiseTimer?: ReturnType<typeof setTimeout>;
-      advertiseAt?: number;
-    }
-  >();
+  private advertisedTopics = new Map<string, AdvertisedTopic>();
+
+  // Topic → its channel of the type before, up until the bridge has delivered
+  // what was published on it (ADR 0042). The new type's advertise waits for it.
+  private leftChannels = new Map<string, LeftChannel>();
 
   // Topic → the type its last channel was torn down under, and when. A new
   // channel of another type waits until RETYPE_GAP_MS after `at`.
   private retiredTypes = new Map<string, { schemaName: string; at: number }>();
 
-  // Topics whose first publish is still held (see publish()), keyed by
-  // client channel id. Later publishes on a held topic wait in `queued`, in
-  // publish order, so nothing overtakes the held message; `released`
-  // settles once the hold ends, which is what disconnect() waits on.
-  private heldTopics = new Map<
-    number,
-    {
-      timer: ReturnType<typeof setTimeout>;
-      /** The held first message itself. */
-      firstData: Record<string, unknown>;
-      queued: Array<{ data: Record<string, unknown>; options: PublishOptions | undefined }>;
-      released: Promise<void>;
-      settle: () => void;
-    }
-  >();
+  // What was published on topics announced less than 150 ms ago (ADR 0042).
+  private readonly firstMessages = new FirstMessageWait<WaitingPublish>((topic, messages) =>
+    this.sendWaited(topic, messages),
+  );
 
-  // Set while disconnect() waits out first-publish holds, and settled once
-  // it has closed the socket, so a connect() made meanwhile can wait for it.
+  // The questions a closing connection asks the bridge, by the id the answer
+  // carries. An answer resolves true; the limit or the end of the connection
+  // resolves false.
+  private readonly closeQuestions = new PendingCalls<
+    string,
+    { answered: () => void; reject: () => void }
+  >();
+  private closeQuestionCounter = 0;
+  // The bridge answered with parameters: it is older than 3.4.0 and reads
+  // every parameter of every node to answer, so it is not asked again.
+  private closeQuestionCostly = false;
+
+  // Set from the call to disconnect() until the socket is closed. No new
+  // command is taken meanwhile (ADR 0042), and a connect() waits for it.
   private disconnecting: Promise<void> | null = null;
   // Counts disconnect() calls, so a connect() parked on `disconnecting` can
   // tell that a later disconnect() cancelled it.
@@ -773,6 +833,7 @@ export class FoxgloveClient implements IProtocolClient {
   // Control-priority outbox. Twist / E-Stop publishes route through here
   // and get flushed at the top of every incoming WS message handler.
   private readonly controlOutbox = new ControlOutbox<{
+    topic: string;
     channelId: number;
     data: Record<string, unknown>;
   }>({
@@ -781,6 +842,11 @@ export class FoxgloveClient implements IProtocolClient {
     // fire after teardown in a runtime whose global WebSocket is gone.
     isOpen: () => !!this.ws && this.ws.readyState === WebSocket.OPEN,
     send: (e) => this.sendBinaryMessage(e.channelId, e.data),
+    onSendError: (e, err) =>
+      this.logger.error(
+        `[FoxgloveClient] A pending publish on "${e.topic}" could not be sent: ` +
+          (err instanceof Error ? err.message : String(err)),
+      ),
   });
 
   // Service calls
@@ -955,8 +1021,8 @@ export class FoxgloveClient implements IProtocolClient {
   // object the library holds in `pendingConnect`, so cancellation can
   // pre-handle it. An async wrapper would be a different promise.
   connect(url: string, options?: ConnectOptions): Promise<void> {
-    // A disconnect() still waiting out a first-publish hold has not closed
-    // yet; connect once it has, rather than reading 'connected' as done.
+    // A disconnect() still waiting has not closed yet; connect once it has,
+    // rather than reading 'connected' as done.
     if (this.disconnecting) {
       const generation = this.disconnectGeneration;
       return connectAfterDisconnect(
@@ -989,34 +1055,20 @@ export class FoxgloveClient implements IProtocolClient {
     this.lastError = null;
 
     this.log(`Opening WebSocket to ${this.url}...`);
-    let attempt = this.performConnect();
-    if (signal) {
-      const onAbort = (): void => {
-        this.abortPendingConnect(connectAbortReason(signal));
-      };
-      signal.addEventListener('abort', onAbort);
-      // Remove the listener as soon as the attempt settles either way, so a
-      // long-lived signal neither accumulates listeners across attempts nor
-      // can touch the established connection (the signal governs the
-      // attempt, not the connection).
-      attempt = attempt.finally(() => {
-        signal.removeEventListener('abort', onAbort);
-      });
-    }
-    this.pendingConnect = attempt;
-    return attempt;
+    return this.performConnect(signal);
   }
 
   /**
    * Settle the in-flight connect attempt as cancelled: close the socket,
    * clear all attempt state, and reject the caller's promise with `reason`.
-   * No-op when no attempt is pending. An abort is not an error: `lastError`
-   * stays untouched, status lands on 'disconnected', and no reconnect is
-   * scheduled.
+   * Returns false when no attempt is pending. An abort is not an error:
+   * `lastError` stays untouched, status lands on 'disconnected', and no
+   * reconnect is scheduled. A listener may connect() on that status, so the
+   * caller must touch nothing of the connection after a true.
    */
-  private abortPendingConnect(reason: unknown): void {
+  private abortPendingConnect(reason: unknown): boolean {
     const reject = this.connectReject;
-    if (!reject) return;
+    if (!reject) return false;
     this.connectResolve = null;
     this.connectReject = null;
     this.pendingConnect?.catch(() => {}); // pre-handled cancellation (ADR 0003)
@@ -1026,6 +1078,7 @@ export class FoxgloveClient implements IProtocolClient {
     this.reconnect.end();
     this.setStatus('disconnected');
     reject(reason as Error);
+    return true;
   }
 
   async disconnect(): Promise<void> {
@@ -1034,42 +1087,97 @@ export class FoxgloveClient implements IProtocolClient {
 
     // A disconnect() while a connect attempt is in flight is a cancellation
     // of that attempt: settle the caller's promise instead of orphaning it
-    // (pre-ADR-0003 behavior left it pending forever). No-op when nothing
-    // is pending.
-    this.abortPendingConnect(
-      connectAbortReason(undefined, 'Connection attempt cancelled by disconnect()'),
-    );
+    // (pre-ADR-0003 behavior left it pending forever). That is the whole
+    // teardown, so nothing is left to close.
+    const cancelled = connectAbortReason(undefined, 'Connection attempt cancelled by disconnect()');
+    if (this.abortPendingConnect(cancelled)) return;
     // A reconnect waiting for its delay ends here too: no cycle runs after a
     // disconnect(), so reconnectAttempt reads 0, as its TSDoc says.
     this.reconnect.end();
 
-    // A first publish still on its hold is not in the outbox, so the drain
-    // below would not see it and cleanup() would drop it. Let each hold run
-    // out (at most FIRST_PUBLISH_HOLD_MS, plus RETYPE_GAP_MS right after a
-    // type change) so it, and anything queued behind
-    // it, goes out in order ahead of the drain. Looped, because a stop
-    // handler running during the wait can open a new hold on a topic it has
-    // not published to before. The status stays 'connected' meanwhile, so a
-    // connect() made now waits on `disconnecting` instead of being a no-op.
-    if (this.heldTopics.size > 0) {
-      let finished!: () => void;
-      const disconnecting = new Promise<void>((resolve) => {
-        finished = resolve;
-      });
-      this.disconnecting = disconnecting;
-      try {
-        while (this.heldTopics.size > 0) {
-          await Promise.all(Array.from(this.heldTopics.values(), (held) => held.released));
-        }
-        this.closeIntentionally();
-      } finally {
-        if (this.disconnecting === disconnecting) this.disconnecting = null;
-        finished();
-      }
+    // A disconnect() already waiting covers this one too: nothing was
+    // written since, because no command is taken once it was called.
+    if (this.disconnecting) return this.disconnecting;
+
+    const socket = this.ws;
+    if (!socket || this.status !== 'connected' || socket.readyState !== WebSocket.OPEN) {
+      this.closeIntentionally();
       return;
     }
 
-    this.closeIntentionally();
+    // Writing a message is not the same as the robot receiving it: the bridge
+    // destroys its publishers when the connection goes, with whatever they
+    // have not delivered. So the close waits for the bridge's answers, and
+    // for a first message still in its wait (ADR 0042). The status stays
+    // 'connected' meanwhile, so a connect() made now waits on
+    // `disconnecting` instead of being a no-op.
+    let finished!: () => void;
+    const disconnecting = new Promise<void>((resolve) => {
+      finished = resolve;
+    });
+    this.disconnecting = disconnecting;
+    try {
+      try {
+        this.controlOutbox.flush('all');
+        await waitBeforeClose(this.firstMessages, this.closingPort(socket));
+      } catch (err) {
+        // A socket whose send throws still has to close.
+        this.logger.warn('[FoxgloveClient] The wait before the close failed; closing anyway:', err);
+      }
+      // A socket lost during the wait was cleaned up and reported by its close.
+      if (this.ws === socket) this.closeIntentionally();
+    } finally {
+      if (this.disconnecting === disconnecting) this.disconnecting = null;
+      finished();
+    }
+  }
+
+  /** How this client closes on the bridge's answers (ADR 0042 decision 4). */
+  private closingPort(socket: WebSocket): ClosingPort {
+    return {
+      isOpen: () => this.ws === socket && socket.readyState === WebSocket.OPEN,
+      canAsk: () => this.serverCapabilities.includes('parameters') && !this.closeQuestionCostly,
+      ask: (limitMs) => this.askBeforeClose(limitMs),
+      announceDue: () => this.sendDueAdvertises(),
+      writeQueued: () => this.controlOutbox.flush('all'),
+      quietMs: CLOSE_QUIET_MS,
+    };
+  }
+
+  /**
+   * Ask the bridge to set no parameters: a write of nothing, which it answers
+   * without a line in the robot's log. The answer is no latency sample (ADR
+   * 0016).
+   */
+  private askBeforeClose(limitMs: number): Promise<boolean> {
+    const id = `close-${++this.closeQuestionCounter}`;
+    return new Promise((resolve) => {
+      const unanswered = (): void => resolve(false);
+      this.closeQuestions.add(
+        id,
+        { answered: () => resolve(true), reject: unanswered },
+        limitMs,
+        unanswered,
+      );
+      this.sendJson({ op: 'setParameters', parameters: [], id });
+    });
+  }
+
+  private handleParameterValues(msg: { id?: unknown; parameters?: unknown }): void {
+    if (typeof msg.id !== 'string') return;
+    const question = this.closeQuestions.take(msg.id);
+    if (!question) return;
+    if (Array.isArray(msg.parameters) && msg.parameters.length > 0) this.closeQuestionCostly = true;
+    question.answered();
+  }
+
+  /**
+   * Whether the app may still send: connected, and `disconnect()` not called.
+   * The status stays `'connected'` while a `disconnect()` waits, so every
+   * public command asks this and not the status (ADR 0042 decision 7).
+   */
+  private takesCommands(): boolean {
+    return this.ws !== null && this.status === 'connected' && !this.disconnecting;
   }
 
   /** The synchronous tail of {@link disconnect}: drain, close, report. */
@@ -1096,7 +1204,17 @@ export class FoxgloveClient implements IProtocolClient {
   }
 
   async getAvailableTopics(): Promise<TopicInfo[]> {
-    return withSource(this.channels.values(), this.advertisedTopics);
+    return this.listedTopics();
+  }
+
+  /**
+   * The topic list for the app. A topic is this client's own until its
+   * teardown is written, the one of the type before included.
+   */
+  private listedTopics(): TopicInfo[] {
+    return withSource(this.channels.values(), {
+      has: (topic) => this.advertisedTopics.has(topic) || this.leftChannels.has(topic),
+    });
   }
 
   getSchemaTemplate(schemaName: string): Record<string, unknown> | null {
@@ -1110,8 +1228,9 @@ export class FoxgloveClient implements IProtocolClient {
     // Every source compares names by `sameTypeName` (ADR 0002), and a
     // source that matches but cannot be read gives way to the next one
     // rather than ending the search.
-    for (const ch of this.channels.values()) {
-      if (!sameTypeName(ch.schemaName, schemaName)) continue;
+    for (const ch of this.channelsOfType(schemaName)) {
+      const local = this.localChannelDefs(ch);
+      if (local) return schemaToTemplate(local);
       // ADR 0010: `cdr` with no schema text is a fieldless type; without
       // `cdr` an empty schema is a failed lookup on the bridge's side.
       if (isFieldlessSchema(ch.schema) && ch.encoding === 'cdr') return {};
@@ -1120,6 +1239,31 @@ export class FoxgloveClient implements IProtocolClient {
       if (template) return template;
     }
     return this.serviceSchemaTemplate(schemaName) ?? this.actionGoalTemplate(schemaName);
+  }
+
+  /** The channels of a type, those the bridge sent a schema text for first: its text wins. */
+  private channelsOfType(schemaName: string): FoxgloveChannel[] {
+    const all = [...this.channels.values()].filter((ch) => sameTypeName(ch.schemaName, schemaName));
+    return [
+      ...all.filter((ch) => !isFieldlessSchema(ch.schema)),
+      ...all.filter((ch) => isFieldlessSchema(ch.schema)),
+    ];
+  }
+
+  /**
+   * The definitions the library holds itself (`schemaTexts` first) for a
+   * channel the bridge sent no schema text for, or `null`. The one rule for
+   * the decoder and both schema getters.
+   *
+   * A bridge that could not find the type's definition leaves the message
+   * encoding empty too (ADR 0010), so an empty encoding counts here: ROS 2
+   * messages are CDR, and a payload too short for the supplied type, or any
+   * data under a type supplied with no fields, is delivered raw.
+   */
+  private localChannelDefs(ch: FoxgloveChannel): MessageDefinition[] | null {
+    if (!isFieldlessSchema(ch.schema) || hasProtobufDescriptor(ch)) return null;
+    if (ch.encoding !== '' && !decodesAsRosMessage(ch)) return null;
+    return this.schemaSources.local(ch.schemaName)?.defs ?? null;
   }
 
   /** Template from a channel's schema text, or `null` for a channel the decoder delivers raw. */
@@ -1136,9 +1280,11 @@ export class FoxgloveClient implements IProtocolClient {
     // Only the service sources wait for the first service list, so a lookup
     // right after connect() does not miss a service the bridge is about to
     // describe, and a topic type already advertised answers at once.
-    for (const ch of this.channels.values()) {
-      if (!sameTypeName(ch.schemaName, schemaName)) continue;
-      const def = channelDefinition(ch);
+    for (const ch of this.channelsOfType(schemaName)) {
+      const local = this.localChannelDefs(ch);
+      const def = local
+        ? toSchemaDefinition(local, withKind(ch.schemaName, 'msg'))
+        : channelDefinition(ch);
       if (def) return def;
     }
     await this.firstServiceList();
@@ -1428,6 +1574,7 @@ export class FoxgloveClient implements IProtocolClient {
     channelId: number,
     channel: FoxgloveChannel,
   ): void {
+    if (this.attachLocalReader(subscriptionId, topic, channel)) return;
     if (channel.encoding === 'protobuf' && hasProtobufDescriptor(channel)) {
       this.attachProtobufReader(subscriptionId, topic, channelId, channel);
     } else if (channel.encoding === 'protobuf') {
@@ -1462,6 +1609,27 @@ export class FoxgloveClient implements IProtocolClient {
     }
   }
 
+  /** Build the reader from {@link localChannelDefs}. False when there are none. */
+  private attachLocalReader(
+    subscriptionId: number,
+    topic: string,
+    channel: FoxgloveChannel,
+  ): boolean {
+    const defs = this.localChannelDefs(channel);
+    if (!defs) return false;
+    if ((defs[0]?.definitions.length ?? 0) === 0) {
+      this.messageReaders.set(subscriptionId, FIELDLESS_CODEC);
+    } else {
+      this.setCdrReader(subscriptionId, topic, defs);
+    }
+    return true;
+  }
+
+  private setCdrReader(subscriptionId: number, topic: string, defs: MessageDefinition[]): void {
+    this.messageReaders.set(subscriptionId, cdrPayloadCodec(defs));
+    if (topic.endsWith('/_action/feedback')) this.feedbackReaderDefs.set(subscriptionId, defs);
+  }
+
   /** Build a CDR reader from the channel's `ros2idl` or `ros2msg` schema text. */
   private attachCdrReader(
     subscriptionId: number,
@@ -1475,8 +1643,7 @@ export class FoxgloveClient implements IProtocolClient {
     );
     try {
       const msgDefs = parseCdrChannelSchema({ ...channel, schema });
-      this.messageReaders.set(subscriptionId, cdrPayloadCodec(msgDefs));
-      if (topic.endsWith('/_action/feedback')) this.feedbackReaderDefs.set(subscriptionId, msgDefs);
+      this.setCdrReader(subscriptionId, topic, msgDefs);
       this.log(`  CDR reader created successfully for "${topic}"`);
     } catch (err) {
       this.log(`  CDR reader FAILED for "${topic}": ${String(err)}`);
@@ -1550,175 +1717,153 @@ export class FoxgloveClient implements IProtocolClient {
     data: Record<string, unknown>,
     options?: PublishOptions,
   ): void {
-    if (!this.ws || this.status !== 'connected') {
-      return;
-    }
+    if (!this.takesCommands()) return;
     // Throws before anything reaches the wire; the stamp itself is filled
-    // when the frame leaves (sendBinaryMessage), so a held first publish is
-    // not 150 ms old on arrival (ADR 0037, 2026-12-02 amendment).
+    // when the frame leaves (sendBinaryMessage), so a first message is not
+    // 150 ms old on arrival (ADR 0037, 2026-12-02 amendment).
     this.robotClock.check(data);
 
-    let clientChannelId = this.channelOrRetireOtherType(topic, schemaName);
-    if (clientChannelId === undefined) {
-      clientChannelId = this.advertiseChannel(topic, schemaName);
+    const clientChannelId = this.channelFor(topic, schemaName);
+    // On a topic announced less than 150 ms ago the message waits, behind any
+    // other that does. Sent now it could be missed by the robot's listeners,
+    // or overtake the one before it (ADR 0042, ADR 0018 amendment).
+    if (this.firstMessages.keep(topic, { data, options })) return;
+    this.sendPublish(topic, clientChannelId, data, options);
+  }
 
-      // Delay first message so the bridge has time to create the ROS
-      // publisher. Without this, the message arrives before the publisher
-      // is ready and gets dropped.
-      this.holdFirstPublish(
-        topic,
-        schemaName,
-        clientChannelId,
-        data,
-        this.advertiseWaitMs(topic) + FIRST_PUBLISH_HOLD_MS,
-      );
-      return;
-    }
-
-    // A publish behind a held first publish waits its turn. Sent now, it
-    // would reach the wire first, and a stop published right after a move
-    // would be overtaken by the move (ADR 0018 amendment).
-    const held = this.heldTopics.get(clientChannelId);
-    if (held) {
-      held.queued.push({ data, options });
-      return;
-    }
-
-    // A channel ensureAdvertised() opened whose advertise still waits out
-    // RETYPE_GAP_MS: the bridge does not know it yet, so this is its first
-    // message and is held like one.
-    if (this.advertisedTopics.get(topic)?.advertiseTimer !== undefined) {
-      this.holdFirstPublish(
-        topic,
-        schemaName,
-        clientChannelId,
-        data,
-        this.advertiseWaitMs(topic) + FIRST_PUBLISH_HOLD_MS,
-      );
-      return;
-    }
-
+  /** Put one publish on the wire, or in the outbox at priority `'control'`. */
+  private sendPublish(
+    topic: string,
+    clientChannelId: number,
+    data: Record<string, unknown>,
+    options: PublishOptions | undefined,
+  ): void {
     if (options?.priority === 'control') {
       // Conflates by channel: a pending publish on this channel is replaced
       // in place (see ControlOutbox.enqueue).
-      this.controlOutbox.enqueue({ channelId: clientChannelId, data });
+      this.controlOutbox.enqueue({ topic, channelId: clientChannelId, data });
       return;
     }
 
     // After a control publish still pending on this channel (see
     // ControlOutbox.sendDirect).
-    this.controlOutbox.sendDirect(
-      clientChannelId,
-      () => this.sendBinaryMessage(clientChannelId, data),
-      (err) =>
-        this.logger.error(
-          `[FoxgloveClient] A pending publish on "${topic}" could not be sent: ` +
-            (err instanceof Error ? err.message : String(err)),
-        ),
+    this.controlOutbox.sendDirect(clientChannelId, () =>
+      this.sendBinaryMessage(clientChannelId, data),
     );
   }
 
   /**
-   * Send `data` as the first message on a just-advertised channel after
-   * `holdMs` ({@link FIRST_PUBLISH_HOLD_MS}, plus whatever the advertise
-   * itself still waits), then replay whatever was published on the
-   * topic meanwhile, in order, through the normal path: data-priority
-   * publishes go straight out, control-priority ones enter the outbox and
-   * conflate there as usual.
+   * The first-message wait of `topic` is over: send what waited, in order.
+   * The first goes straight out and the rest take the normal path, so
+   * control-priority ones enter the outbox and conflate there as usual. Not
+   * through publish(), which takes nothing once disconnect() was called:
+   * these were published before it.
    */
-  private holdFirstPublish(
-    topic: string,
-    schemaName: string,
-    channelId: number,
-    data: Record<string, unknown>,
-    holdMs: number,
-  ): void {
-    let settle!: () => void;
-    const released = new Promise<void>((resolve) => {
-      settle = resolve;
+  private sendWaited(topic: string, messages: WaitingPublish[]): void {
+    const advertised = this.advertisedTopics.get(topic);
+    if (advertised === undefined) return;
+    messages.forEach(({ data, options }, i) => {
+      this.sendWaitedLogged(topic, () =>
+        this.sendPublish(topic, advertised.channelId, data, i === 0 ? undefined : options),
+      );
     });
-    const timer = setTimeout(() => {
-      const held = this.heldTopics.get(channelId);
-      if (!held) return;
-      this.heldTopics.delete(channelId);
-      try {
-        this.sendHeldLogged(topic, () => this.sendBinaryMessage(channelId, data));
-        for (const next of held.queued) {
-          this.sendHeldLogged(topic, () =>
-            this.publish(topic, schemaName, next.data, next.options),
-          );
-        }
-      } finally {
-        settle();
-      }
-    }, holdMs);
-    this.heldTopics.set(channelId, { timer, firstData: data, queued: [], released, settle });
+    if (advertised.leaving === 'first-message') this.lingerThenRetire(topic, advertised);
   }
 
   /**
-   * Run one send of a held publish. A send that throws here has no caller to
-   * reach (the hold's timer) or must not stop a teardown (unadvertise), so it
-   * is logged, and it neither keeps the publishes queued behind it from going
-   * out nor leaves the hold's `released` unsettled, which would hang a
-   * waiting disconnect().
+   * Run one send of a publish that waited. A send that throws here has no
+   * caller to reach (the wait's timer) or must not stop a teardown, so it is
+   * logged, and it does not keep the publishes behind it from going out.
    */
-  private sendHeldLogged(topic: string, send: () => void): void {
+  private sendWaitedLogged(topic: string, send: () => void): void {
     try {
       send();
     } catch (err) {
       this.logger.error(
-        `[FoxgloveClient] A held publish on "${topic}" could not be sent: ` +
+        `[FoxgloveClient] A waiting publish on "${topic}" could not be sent: ` +
           (err instanceof Error ? err.message : String(err)),
       );
     }
   }
 
-  /** Drop every hold unsent; the socket they were for is gone. */
-  private dropHeldTopics(): void {
-    for (const held of this.heldTopics.values()) {
-      clearTimeout(held.timer);
-      held.settle();
-    }
-    this.heldTopics.clear();
-  }
-
   ensureAdvertised(topic: string, schemaName: string): void {
-    if (!this.ws || this.status !== 'connected') return;
-    if (this.channelOrRetireOtherType(topic, schemaName) !== undefined) return;
-    this.advertiseChannel(topic, schemaName);
+    if (!this.takesCommands()) return;
+    this.channelFor(topic, schemaName);
   }
 
   /**
-   * The channel advertised for `topic` under `schemaName`, or `undefined`.
-   * A channel advertised under another type is torn down here (ADR 0039):
-   * the bridge drops a message whose type is not its channel's, with no
-   * error, so the caller advertises a new channel for the new type.
+   * The channel to publish `topic` on under `schemaName`, advertised here when
+   * there is none. A topic the app unadvertised and the bridge still has is
+   * taken back as it is. A channel advertised under another type is torn down
+   * first (ADR 0039): the bridge drops a message whose type is not its
+   * channel's, with no error. That teardown waits until the bridge has
+   * delivered what was published on it (ADR 0042).
    */
-  private channelOrRetireOtherType(topic: string, schemaName: string): number | undefined {
+  private channelFor(topic: string, schemaName: string): number {
     const current = this.advertisedTopics.get(topic);
-    if (current === undefined) return undefined;
-    if (matchesSchema(current.schemaName, schemaName)) return current.channelId;
-    this.unadvertise(topic);
-    return undefined;
+    if (current !== undefined) {
+      if (matchesSchema(current.schemaName, schemaName)) {
+        this.cancelLeaving(current);
+        return current.channelId;
+      }
+      const left = this.leaveChannel(topic);
+      if (left !== null) {
+        this.leftChannels.set(topic, left);
+        void this.retireOnceDelivered(topic, left);
+      }
+    }
+    return this.advertiseChannel(topic, schemaName);
+  }
+
+  /** Write `left`'s teardown once the bridge has delivered what was published on it. */
+  private async retireOnceDelivered(topic: string, left: LeftChannel): Promise<void> {
+    try {
+      if (this.ws) await waitForDelivery(this.closingPort(this.ws));
+    } catch (err) {
+      this.logger.warn(`[FoxgloveClient] The wait to change the type of "${topic}" failed:`, err);
+    }
+    // Gone from the map when a third type or the end of the connection was first.
+    if (this.leftChannels.get(topic) === left) this.retireLeftChannel(topic);
+  }
+
+  /** Tear down `topic`'s channel of the type before; the new type's advertise follows. */
+  private retireLeftChannel(topic: string): void {
+    const left = this.leftChannels.get(topic);
+    if (left === undefined) return;
+    this.leftChannels.delete(topic);
+    this.sendUnadvertise(topic, left);
+    const next = this.advertisedTopics.get(topic);
+    if (next !== undefined && !next.announced) this.scheduleAdvertise(topic, next);
+  }
+
+  private cancelLeaving(advertised: AdvertisedTopic): void {
+    if (advertised.leaving !== undefined && advertised.leaving !== 'first-message') {
+      clearTimeout(advertised.leaving);
+    }
+    delete advertised.leaving;
   }
 
   /**
-   * Advertise a new client channel for `topic` under `schemaName`. When the
-   * topic's last channel was torn down under another type less than
-   * {@link RETYPE_GAP_MS} ago, the advertise frame waits out the rest of
-   * that gap; the channel id is reserved at once.
+   * A new client channel for `topic` under `schemaName`. Its id is reserved at
+   * once; its advertise frame waits while the topic's channel of another type
+   * is still up.
    */
   private advertiseChannel(topic: string, schemaName: string): number {
     const channelId = this.nextClientChannelId++;
-    const entry: {
-      channelId: number;
-      schemaName: string;
-      advertiseTimer?: ReturnType<typeof setTimeout>;
-      advertiseAt?: number;
-    } = { channelId, schemaName };
+    const entry: AdvertisedTopic = { channelId, schemaName, announced: false };
     this.advertisedTopics.set(topic, entry);
-    this.markTouched(`pub:${topic}`);
+    this.firstMessages.begin(topic);
+    if (!this.leftChannels.has(topic)) this.scheduleAdvertise(topic, entry);
+    return channelId;
+  }
 
+  /**
+   * Write the advertise frame of `entry`, now or, when the topic's last channel
+   * was torn down under another type less than {@link RETYPE_GAP_MS} ago, once
+   * the rest of that gap is over.
+   */
+  private scheduleAdvertise(topic: string, entry: AdvertisedTopic): void {
+    const { schemaName } = entry;
     const retired = this.retiredTypes.get(topic);
     const now = Date.now();
     // Capped: a wall clock stepped back since the teardown would otherwise
@@ -1728,96 +1873,119 @@ export class FoxgloveClient implements IProtocolClient {
         ? Math.min(RETYPE_GAP_MS, retired.at + RETYPE_GAP_MS - now)
         : 0;
     if (wait <= 0) {
-      this.sendAdvertise(topic, channelId, schemaName);
-      return channelId;
+      this.sendAdvertise(topic, entry);
+      return;
     }
     entry.advertiseAt = now + wait;
-    entry.advertiseTimer = setTimeout(() => {
-      delete entry.advertiseTimer;
-      delete entry.advertiseAt;
-      this.sendAdvertise(topic, channelId, schemaName);
-    }, wait);
-    return channelId;
+    entry.advertiseTimer = setTimeout(() => this.sendAdvertise(topic, entry), wait);
   }
 
-  private sendAdvertise(topic: string, channelId: number, schemaName: string): void {
+  /** Write the advertise of `topic`'s channel; its first-message wait starts here. */
+  private sendAdvertise(topic: string, advertised: AdvertisedTopic): void {
+    if (advertised.advertiseTimer !== undefined) clearTimeout(advertised.advertiseTimer);
+    delete advertised.advertiseTimer;
+    delete advertised.advertiseAt;
+    advertised.announced = true;
+    this.markTouched(`pub:${topic}`);
     this.sendJson({
       op: 'advertise',
       channels: [
         {
-          id: channelId,
+          id: advertised.channelId,
           topic,
           encoding: 'json',
-          schemaName,
+          schemaName: advertised.schemaName,
         },
       ],
     });
+    this.firstMessages.announced(topic);
   }
 
-  /** How long the advertise of `topic`'s channel still waits, 0 once it is sent. */
-  private advertiseWaitMs(topic: string): number {
-    const advertiseAt = this.advertisedTopics.get(topic)?.advertiseAt;
-    return advertiseAt === undefined
-      ? 0
-      : Math.min(RETYPE_GAP_MS, Math.max(0, advertiseAt - Date.now()));
+  /**
+   * Write the advertises whose {@link RETYPE_GAP_MS} has passed on the clock,
+   * without their timers: a closing connection moves on the bridge's answers,
+   * which a paused app still gets.
+   */
+  private sendDueAdvertises(): void {
+    const now = Date.now();
+    for (const [topic, advertised] of this.advertisedTopics) {
+      if (advertised.advertiseAt !== undefined && advertised.advertiseAt <= now) {
+        this.sendAdvertise(topic, advertised);
+      }
+    }
   }
 
   unadvertise(topic: string): void {
+    // A disconnect() that is waiting takes every topic down itself.
+    if (!this.takesCommands()) return;
     const advertised = this.advertisedTopics.get(topic);
-    if (advertised === undefined) return;
+    if (advertised === undefined || advertised.leaving !== undefined) return;
+    if (this.firstMessages.holds(topic)) {
+      advertised.leaving = 'first-message'; // sendWaited() goes on from here
+    } else if (!advertised.announced) {
+      this.retireChannel(topic); // the bridge never heard of it
+    } else {
+      this.lingerThenRetire(topic, advertised);
+    }
+  }
+
+  private lingerThenRetire(topic: string, advertised: AdvertisedTopic): void {
+    advertised.leaving = setTimeout(() => this.retireChannel(topic), UNADVERTISE_LINGER_MS);
+  }
+
+  /** Take `topic`'s channel down at the bridge now, behind what was published on it. */
+  private retireChannel(topic: string): void {
+    const left = this.leaveChannel(topic);
+    if (left !== null) this.sendUnadvertise(topic, left);
+  }
+
+  /**
+   * Stop publishing on `topic`'s channel: what was published on it goes out
+   * now. Returns the channel, for the caller to tear down, or `null` when the
+   * bridge never heard of it.
+   */
+  private leaveChannel(topic: string): LeftChannel | null {
+    const advertised = this.advertisedTopics.get(topic);
+    if (advertised === undefined) return null;
     const clientChannelId = advertised.channelId;
 
+    this.cancelLeaving(advertised);
     this.advertisedTopics.delete(topic);
     this.touchedAt.delete(`pub:${topic}`);
+    const waiting = this.firstMessages.end(topic);
 
-    if (advertised.advertiseTimer !== undefined) {
-      clearTimeout(advertised.advertiseTimer);
+    if (!advertised.announced) {
+      if (advertised.advertiseTimer !== undefined) clearTimeout(advertised.advertiseTimer);
       // Nothing was published on it: the bridge never heard of this channel,
       // and the old type's teardown stays the one the next advertise times from.
-      if (!this.heldTopics.has(clientChannelId)) return;
-      // Something was: the advertise goes out now, so the held publishes below
-      // are written on a channel the bridge knows, before the teardown. That
-      // fixes the order on the wire only: inside the gap the bridge may still
-      // refuse this type, and a channel torn down at once may not reach the
-      // robot's subscribers, so these messages can be lost (TSDoc of
-      // publish()). Making them arrive is the separate first-message design.
-      this.sendAdvertise(topic, clientChannelId, advertised.schemaName);
+      if (waiting.length === 0) return null;
+      // Something was: the advertise goes out now, behind the teardown of the
+      // type before, so the publishes below are written on a channel the
+      // bridge knows. That fixes the order on the wire only: inside the gap
+      // the bridge may still refuse this type, and the robot's subscribers
+      // have not found it yet, so these messages can be lost (TSDoc of
+      // publish()).
+      this.retireLeftChannel(topic);
+      this.sendAdvertise(topic, advertised);
+      this.firstMessages.end(topic);
     }
 
     // What the app already published on this channel goes out before the
-    // teardown frame, which is written at once (ADR 0039 decision 3): a held
-    // first publish and whatever queued behind it, in order, then the
+    // teardown frame, which the caller writes (ADR 0039 decision 3): a
+    // waiting first message and whatever is behind it, in order, then the
     // channel's pending control publish. Sent after the teardown, a stop
     // would land on a released channel and be lost.
-    const held = this.heldTopics.get(clientChannelId);
-    if (held) {
-      clearTimeout(held.timer);
-      this.heldTopics.delete(clientChannelId);
-      try {
-        this.sendHeldLogged(topic, () => this.sendBinaryMessage(clientChannelId, held.firstData));
-        for (const next of held.queued) {
-          this.sendHeldLogged(topic, () => this.sendBinaryMessage(clientChannelId, next.data));
-        }
-      } finally {
-        held.settle();
-      }
+    for (const { data } of waiting) {
+      this.sendWaitedLogged(topic, () => this.sendBinaryMessage(clientChannelId, data));
     }
-    try {
-      this.controlOutbox.sendNow(clientChannelId);
-    } catch (err) {
-      this.logger.error(
-        `[FoxgloveClient] A pending publish on "${topic}" could not be sent before unadvertise: ` +
-          (err instanceof Error ? err.message : String(err)),
-      );
-    }
+    this.controlOutbox.sendNow(clientChannelId);
+    return { channelId: clientChannelId, schemaName: advertised.schemaName };
+  }
 
-    if (this.ws && this.status === 'connected') {
-      this.sendJson({
-        op: 'unadvertise',
-        channelIds: [clientChannelId],
-      });
-      this.retiredTypes.set(topic, { schemaName: advertised.schemaName, at: Date.now() });
-    }
+  private sendUnadvertise(topic: string, left: LeftChannel): void {
+    if (!this.ws || this.status !== 'connected') return;
+    this.sendJson({ op: 'unadvertise', channelIds: [left.channelId] });
+    this.retiredTypes.set(topic, { schemaName: left.schemaName, at: Date.now() });
   }
 
   private sendBinaryMessage(channelId: number, data: Record<string, unknown>): void {
@@ -1826,7 +1994,8 @@ export class FoxgloveClient implements IProtocolClient {
     const stamped = this.robotClock.stamp(data);
     if (stamped === null) {
       // Robot time was known at publish() and is not now (the device slept,
-      // or the server went quiet, inside the hold or the outbox tick).
+      // or the server went quiet, inside the first-message wait or the outbox
+      // tick).
       // Sending it with a stamp the library no longer trusts is the failure
       // ADR 0037 rules out, and publish() has already returned.
       this.logger.warn(
@@ -1938,7 +2107,11 @@ export class FoxgloveClient implements IProtocolClient {
     timeoutMs: number | undefined | null,
     options?: { actionOwned?: boolean; workGoverned?: boolean },
   ): DispatchedServiceCall {
-    if (!this.ws || this.status !== 'connected') {
+    // A goal already sent still follows its own lifecycle while a
+    // disconnect() waits, so the calls of its composition go out; the app's
+    // own calls, a goal's cancel among them, do not (ADR 0042).
+    const live = options?.actionOwned ? this.isConnected : this.takesCommands();
+    if (!this.ws || !live) {
       return { promise: Promise.reject(new Error('Not connected')), forget: () => {} };
     }
 
@@ -1960,7 +2133,7 @@ export class FoxgloveClient implements IProtocolClient {
           reject,
           actionOwned: options?.actionOwned === true,
           workGoverned: options?.workGoverned === true,
-          startedAt: Date.now(),
+          startedAt: roundTripStart(),
           service,
         },
         timeoutMs === null ? null : (timeoutMs ?? 30_000),
@@ -2053,7 +2226,7 @@ export class FoxgloveClient implements IProtocolClient {
     options?: SendActionGoalOptions,
   ): ActionGoalHandle {
     refuseRobotNow(goal, 'sendActionGoal');
-    if (!this.ws || this.status !== 'connected') {
+    if (!this.takesCommands()) {
       throw new Error('Not connected');
     }
     // Same race as callService: right after connect() the bridge may not
@@ -2079,7 +2252,7 @@ export class FoxgloveClient implements IProtocolClient {
     return sendActionGoalAfter(
       this.firstServiceList(),
       action,
-      () => !!this.ws && this.status === 'connected',
+      () => this.takesCommands(),
       () => this.sendActionGoalNow(action, goal, options),
     );
   }
@@ -2247,6 +2420,141 @@ export class FoxgloveClient implements IProtocolClient {
     return this.servicesListeners.addWithInitialCall(cb, this.getAvailableServices());
   }
 
+  // ── Action discovery (ADR 0041) ──────────────────────────────────────────
+
+  async getActionNames(): Promise<string[]> {
+    await this.listedForActions();
+    const socket = this.ws;
+    const ensureSameConnection = (): void => {
+      if (this.ws !== socket || !this.takesCommands()) throw new Error('Not connected');
+    };
+    let hiddenShown = this.listsHiddenNames();
+    const unanswered: unknown[] = [];
+    if (!hiddenShown) {
+      hiddenShown = await this.bridgeShowsHiddenNames().catch((err: unknown) => {
+        unanswered.push(err);
+        return false;
+      });
+      ensureSameConnection();
+    }
+    if (this.statusTopicAlone() && this.serverCapabilities.includes('services')) {
+      await this.actionServicesFollow();
+      ensureSameConnection();
+    }
+    // Read after the bridge was asked: an action may have appeared meanwhile.
+    // The bridge keeps listing the services of a server that stopped and
+    // withdraws its topics, and a goal needs the status topic anyway.
+    const offered = actionNames(this.availableServices.keys());
+    const names = offered.filter((name) => this.topicToChannelId.has(`${name}/_action/status`));
+    if (names.length > 0) return names;
+    if (this.statusTopicAlone()) {
+      throw new DiscoveryUnavailableError(
+        'not-offered',
+        "The Foxglove bridge lists action topics and not the actions' services. Check its " +
+          'service_whitelist, and that its capabilities include services.',
+      );
+    }
+    if (hiddenShown || this.listsHiddenNames()) return names;
+    if (unanswered.length > 0) throw unanswered[0];
+    throw new DiscoveryUnavailableError(
+      'not-offered',
+      'The Foxglove bridge does not list actions. Launch it with include_hidden:=true. If it ' +
+        "already is, the bridge's own parameter could not be read: check its node name, its " +
+        'service_whitelist, and that its capabilities include services.',
+    );
+  }
+
+  /**
+   * Whether an action's status topic is listed and no action's `send_goal`
+   * service is. A node that serves or uses an action has both, so once the
+   * bridge has listed both this means that the services were filtered out, not
+   * that there is no action. A feedback topic alone does not: a subscriber
+   * keeps it after the server stopped.
+   */
+  private statusTopicAlone(): boolean {
+    return (
+      actionNames(this.availableServices.keys()).length === 0 &&
+      Array.from(this.channels.values()).some((c) => c.topic.endsWith('/_action/status'))
+    );
+  }
+
+  /**
+   * An action's services are listed, the connection ended, or
+   * {@link ACTION_SERVICES_WAIT_MS} is over. The teardown tells the services
+   * listeners after it dropped the socket.
+   */
+  private async actionServicesFollow(): Promise<void> {
+    let stop!: () => void;
+    let timer!: ReturnType<typeof setTimeout>;
+    await new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, ACTION_SERVICES_WAIT_MS);
+      stop = this.servicesListeners.add(() => {
+        const listed = actionNames(this.availableServices.keys()).length > 0;
+        if (listed || !this.takesCommands()) resolve();
+      });
+    });
+    clearTimeout(timer);
+    stop();
+  }
+
+  async getActionType(name: string): Promise<string | null> {
+    await this.listedForActions();
+    const service = this.availableServices.get(sendGoalService(name));
+    return service ? actionTypeOf(service.type) : null;
+  }
+
+  /** The bridge's first service list is in, or its wait is over (2 s). */
+  private async listedForActions(): Promise<void> {
+    await this.firstServiceList();
+    if (!this.takesCommands()) throw new Error('Not connected');
+  }
+
+  /**
+   * Whether a listed name is one ROS hides, which only `include_hidden:=true`
+   * shows. Without a service list no topic counts: the action names come from
+   * the services, so their absence there would say nothing.
+   */
+  private listsHiddenNames(): boolean {
+    if (this.availableServices.size === 0) return false;
+    for (const name of this.availableServices.keys()) if (isHiddenName(name)) return true;
+    for (const channel of this.channels.values()) if (isHiddenName(channel.topic)) return true;
+    return false;
+  }
+
+  /**
+   * Whether the bridge says it lists hidden names: a robot without actions
+   * may have none, and its lists then look like those of a bridge that hides
+   * them. The bridge's own node is found by the name its launch file gives it.
+   * With two such nodes the client cannot tell which one it talks to
+   * (`serverInfo.name` is empty on current bridges), so all that answer must
+   * agree. One that does not is taken for a stopped node, whose services the
+   * bridge keeps listing. A renamed bridge beside one of them is not seen.
+   * Rejects when none answers.
+   */
+  private async bridgeShowsHiddenNames(): Promise<boolean> {
+    const suffix = '/get_parameters';
+    const nodes = Array.from(this.availableServices.keys())
+      .filter((name) => name.endsWith(suffix))
+      .map((name) => name.slice(0, -suffix.length))
+      .filter((node) => node.slice(node.lastIndexOf('/') + 1).includes('foxglove_bridge'));
+    const answers: boolean[] = [];
+    const failures: unknown[] = [];
+    await Promise.all(
+      nodes.map((node) =>
+        parameters
+          .getParameters(this.parameterPort, node, ['include_hidden'], {
+            timeoutMs: BRIDGE_PARAMETER_TIMEOUT_MS,
+          })
+          .then(
+            ([reading]) => answers.push(reading?.state === 'set' && reading.value.value === true),
+            (err: unknown) => failures.push(err),
+          ),
+      ),
+    );
+    if (answers.length === 0 && failures.length > 0) throw failures[0];
+    return answers.length > 0 && answers.every(Boolean);
+  }
+
   // ── Parameters (ADR 0021): the shared implementation in parameters.ts ────
 
   private readonly parameterPort: ParameterPort = {
@@ -2255,7 +2563,7 @@ export class FoxgloveClient implements IProtocolClient {
     // once the first one has arrived.
     serviceNames: async () => {
       await this.firstServiceList();
-      if (!this.ws || this.status !== 'connected') throw new Error('Not connected');
+      if (!this.takesCommands()) throw new Error('Not connected');
       if (!this.serverCapabilities.includes('services')) {
         throw new ParameterServiceError('discovery-unavailable', '', '');
       }
@@ -2317,74 +2625,99 @@ export class FoxgloveClient implements IProtocolClient {
 
   // ── Private: connection lifecycle ────────────────────────────────────────
 
-  private performConnect(): Promise<void> {
+  /**
+   * One connect attempt, settled through `connectResolve` and `connectReject`.
+   * All that a cancellation needs is in place before 'connecting' goes out: a
+   * listener may disconnect() or abort the signal right there, and then no
+   * socket is opened.
+   */
+  private performConnect(signal?: AbortSignal): Promise<void> {
     this.cleanup();
-    this.setStatus('connecting');
 
-    return new Promise<void>((resolve, reject) => {
-      this.connectResolve = resolve;
-      this.connectReject = reject;
-
-      try {
-        this.ws = new WebSocket(this.url, SUBPROTOCOLS);
-        this.ws.binaryType = 'arraybuffer';
-
-        this.ws.onopen = () => {
-          const negotiated = this.ws?.protocol ?? 'unknown';
-          this.log(
-            `WebSocket handshake successful (protocol: ${negotiated}), waiting for serverInfo...`,
-          );
-          // The connection timeout is deliberately NOT cleared here: it must
-          // cover the full handshake (WS open → serverInfo → advertise), not
-          // just the TCP/WS open. It is cleared on success in handleAdvertise
-          // and on failure in handleConnectionError. Clearing it here let a
-          // socket that opens but never speaks the protocol hang forever.
-        };
-
-        this.ws.onmessage = (event: MessageEvent) => {
-          this.handleWsMessage(event);
-        };
-
-        this.ws.onerror = (event: Event) => {
-          const detail = socketErrorText(
-            event,
-            'Handshake failed or connection rejected by server',
-          );
-          this.log(`WebSocket error: ${detail}`);
-          // The text, not the event: on Node the event prints the socket's
-          // internals, about 60 lines per failed attempt.
-          this.logger.error(`[FoxgloveClient] WebSocket error: ${detail}`);
-          this.handleConnectionError(new Error(`WebSocket error: ${detail}`));
-        };
-
-        this.ws.onclose = (event: CloseEvent) => {
-          this.log(`WebSocket closed: code=${event.code}, reason=${event.reason || 'none'}`);
-          this.handleClose(event.code ?? 1000, event.reason ?? '');
-        };
-
-        this.connectionTimeoutTimer = setTimeout(() => {
-          // If the WebSocket opened but no `serverInfo` ever arrived, the
-          // endpoint completed the WS handshake yet never spoke Foxglove WS:
-          // a protocol mismatch (e.g. a rosbridge server). The Foxglove side
-          // cannot positively identify the real protocol (rosbridge shares the
-          // `status` op), so `detectedProtocol` is 'unknown'. A socket still in
-          // CONNECTING is a plain timeout.
-          const opened = this.ws?.readyState === WebSocket.OPEN;
-          const error =
-            opened && !this.serverInfoReceived
-              ? new ProtocolMismatchError(
-                  'foxglove-ws',
-                  'unknown',
-                  'No Foxglove WebSocket handshake (serverInfo) was received. ' +
-                    'The server may speak a different protocol. Check the protocol and port.',
-                )
-              : new Error(`Connection timeout after ${CONNECTION_TIMEOUT_MS}ms`);
-          this.handleConnectionError(error);
-        }, CONNECTION_TIMEOUT_MS);
-      } catch (err) {
-        this.handleConnectionError(err instanceof Error ? err : new Error(String(err)));
-      }
+    let reject!: (e: Error) => void;
+    let attempt = new Promise<void>((res, rej) => {
+      this.connectResolve = res;
+      this.connectReject = reject = rej;
     });
+    if (signal) {
+      const onAbort = (): void => {
+        // Not a later attempt, begun by a listener that cancelled this one.
+        if (this.connectReject !== reject) return;
+        this.abortPendingConnect(connectAbortReason(signal));
+      };
+      signal.addEventListener('abort', onAbort);
+      // Remove the listener as soon as the attempt settles either way, so a
+      // long-lived signal neither accumulates listeners across attempts nor
+      // can touch the established connection (the signal governs the
+      // attempt, not the connection).
+      attempt = attempt.finally(() => {
+        signal.removeEventListener('abort', onAbort);
+      });
+    }
+    this.pendingConnect = attempt;
+
+    this.setStatus('connecting');
+    if (this.connectReject === reject) this.openSocket();
+    return attempt;
+  }
+
+  private openSocket(): void {
+    try {
+      this.ws = new WebSocket(this.url, SUBPROTOCOLS);
+      this.ws.binaryType = 'arraybuffer';
+
+      this.ws.onopen = () => {
+        const negotiated = this.ws?.protocol ?? 'unknown';
+        this.log(
+          `WebSocket handshake successful (protocol: ${negotiated}), waiting for serverInfo...`,
+        );
+        // The connection timeout is deliberately NOT cleared here: it must
+        // cover the full handshake (WS open → serverInfo → advertise), not
+        // just the TCP/WS open. It is cleared on success in handleAdvertise
+        // and on failure in handleConnectionError. Clearing it here let a
+        // socket that opens but never speaks the protocol hang forever.
+      };
+
+      this.ws.onmessage = (event: MessageEvent) => {
+        this.handleWsMessage(event);
+      };
+
+      this.ws.onerror = (event: Event) => {
+        const detail = socketErrorText(event, 'Handshake failed or connection rejected by server');
+        this.log(`WebSocket error: ${detail}`);
+        // The text, not the event: on Node the event prints the socket's
+        // internals, about 60 lines per failed attempt.
+        this.logger.error(`[FoxgloveClient] WebSocket error: ${detail}`);
+        this.handleConnectionError(new Error(`WebSocket error: ${detail}`));
+      };
+
+      this.ws.onclose = (event: CloseEvent) => {
+        this.log(`WebSocket closed: code=${event.code}, reason=${event.reason || 'none'}`);
+        this.handleClose(event.code ?? 1000, event.reason ?? '');
+      };
+
+      this.connectionTimeoutTimer = setTimeout(() => {
+        // If the WebSocket opened but no `serverInfo` ever arrived, the
+        // endpoint completed the WS handshake yet never spoke Foxglove WS:
+        // a protocol mismatch (e.g. a rosbridge server). The Foxglove side
+        // cannot positively identify the real protocol (rosbridge shares the
+        // `status` op), so `detectedProtocol` is 'unknown'. A socket still in
+        // CONNECTING is a plain timeout.
+        const opened = this.ws?.readyState === WebSocket.OPEN;
+        const error =
+          opened && !this.serverInfoReceived
+            ? new ProtocolMismatchError(
+                'foxglove-ws',
+                'unknown',
+                'No Foxglove WebSocket handshake (serverInfo) was received. ' +
+                  'The server may speak a different protocol. Check the protocol and port.',
+              )
+            : new Error(`Connection timeout after ${CONNECTION_TIMEOUT_MS}ms`);
+        this.handleConnectionError(error);
+      }, CONNECTION_TIMEOUT_MS);
+    } catch (err) {
+      this.handleConnectionError(err instanceof Error ? err : new Error(String(err)));
+    }
   }
 
   // ── Private: WebSocket message handling ──────────────────────────────────
@@ -2422,7 +2755,10 @@ export class FoxgloveClient implements IProtocolClient {
       this.logger.warn('[FoxgloveClient] Failed to parse JSON message');
       return;
     }
+    this.dispatchJsonOp(msg);
+  }
 
+  private dispatchJsonOp(msg: FoxgloveServerMessage): void {
     switch (msg.op) {
       case 'serverInfo':
         this.handleServerInfo(msg as FoxgloveServerInfo);
@@ -2441,6 +2777,9 @@ export class FoxgloveClient implements IProtocolClient {
         break;
       case 'serviceCallFailure':
         this.handleServiceCallFailure(msg as FoxgloveServiceFailure);
+        break;
+      case 'parameterValues':
+        this.handleParameterValues(msg as { id?: unknown; parameters?: unknown });
         break;
       case 'connectionGraphUpdate':
         this.handleConnectionGraphUpdate(msg as Record<string, unknown>);
@@ -3139,7 +3478,7 @@ export class FoxgloveClient implements IProtocolClient {
 
     // Everything after this point belongs to the connection the advertise
     // came on, so it stops once a listener (status or log) disconnects. A
-    // held disconnect() keeps the status 'connected' while it waits, so
+    // disconnect() keeps the status 'connected' while it waits, so
     // `disconnecting` is checked too.
     const ws = this.ws;
     const live = (): boolean => this.ws === ws && ws !== null && !this.disconnecting;
@@ -3157,8 +3496,8 @@ export class FoxgloveClient implements IProtocolClient {
     // so a listener that inspects the client from its onTopicsChange handler
     // observes an already-consistent state (mirrors the rosbridge self-heal
     // ordering).
-    this.activatePendingSubscriptions();
-    this.notifyTopicsChanged();
+    this.activatePendingSubscriptions(live);
+    if (live()) this.notifyTopicsChanged();
   }
 
   /**
@@ -3167,11 +3506,12 @@ export class FoxgloveClient implements IProtocolClient {
    * subscribe path (first callback creates the subscription and sends the
    * wire frame; the rest merge). The pending entry is removed first, so the
    * closures handed out at pending time fall through to the active-removal
-   * path from here on.
+   * path from here on. Stops once `live()` does not hold: a log listener may
+   * disconnect.
    */
-  private activatePendingSubscriptions(): void {
-    if (this.pendingSubscriptions.size === 0) return;
+  private activatePendingSubscriptions(live: () => boolean): void {
     for (const [topic, entries] of this.pendingSubscriptions) {
+      if (!live()) return;
       if (!this.topicToChannelId.has(topic)) continue;
       this.pendingSubscriptions.delete(topic);
       for (const [onMessage, options] of entries) {
@@ -3197,7 +3537,8 @@ export class FoxgloveClient implements IProtocolClient {
       }
       this.channels.delete(id);
     }
-    this.notifyTopicsChanged();
+    // The app called disconnect(): the list is no news to it any more.
+    if (!this.disconnecting) this.notifyTopicsChanged();
   }
 
   /**
@@ -3548,9 +3889,10 @@ export class FoxgloveClient implements IProtocolClient {
    * observer of the connection, never a participant in it.
    */
   private reportLatency(startedAt: number): void {
-    if (!this.onLatency) return;
+    const ms = roundTripMs(startedAt);
+    if (!this.onLatency || ms === null) return;
     try {
-      this.onLatency(Date.now() - startedAt);
+      this.onLatency(ms);
     } catch {
       // metrics must never affect protocol operation
     }
@@ -3766,9 +4108,10 @@ export class FoxgloveClient implements IProtocolClient {
 
     if (this.ws) {
       // A channel whose advertise still waits was never seen by the bridge.
-      const channelIds = Array.from(this.advertisedTopics.values())
-        .filter((a) => a.advertiseTimer === undefined)
-        .map((a) => a.channelId);
+      const channelIds = [
+        ...this.leftChannels.values(),
+        ...[...this.advertisedTopics.values()].filter((a) => a.announced),
+      ].map((channel) => channel.channelId);
       if (this.ws.readyState === WebSocket.OPEN && channelIds.length > 0) {
         try {
           this.sendJson({ op: 'unadvertise', channelIds });
@@ -3802,15 +4145,19 @@ export class FoxgloveClient implements IProtocolClient {
     this.feedbackReaderDefs.clear();
     this.fieldlessMismatchWarned.clear();
     this.undecodableEncodingWarned.clear();
-    // Channel ids restart at 1 below, so a hold left running would fire its
+    // Channel ids restart at 1 below, so a wait left running would fire its
     // message into whichever topic claims that id on the next connection, and
     // so would a control publish left in the outbox.
-    this.dropHeldTopics();
+    this.firstMessages.clear();
     this.controlOutbox.clear();
+    this.closeQuestions.rejectAll('Connection closed');
+    this.closeQuestionCostly = false;
     for (const advertised of this.advertisedTopics.values()) {
       if (advertised.advertiseTimer !== undefined) clearTimeout(advertised.advertiseTimer);
+      this.cancelLeaving(advertised);
     }
     this.advertisedTopics.clear();
+    this.leftChannels.clear();
     this.retiredTypes.clear();
     this.availableServices.clear();
     // Waiting service calls, parameter reads and held action goals go ahead
@@ -3863,7 +4210,7 @@ export class FoxgloveClient implements IProtocolClient {
   }
 
   private notifyTopicsChanged(): void {
-    this.topicsListeners.emit(withSource(this.channels.values(), this.advertisedTopics));
+    this.topicsListeners.emit(this.listedTopics());
   }
 
   private log(message: string): void {

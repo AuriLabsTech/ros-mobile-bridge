@@ -472,6 +472,71 @@ describe('the domain (ADR 0030 decision 13)', () => {
     }
   });
 
+  it('getDomainId() is undefined after a connect() cancelled through its signal', async () => {
+    const client = new ZenohClient();
+    const abort = new AbortController();
+    const done = client.connect(URL, { domainId: 4, signal: abort.signal });
+    expect(client.getDomainId()).toBe(4);
+    abort.abort();
+    await expect(done).rejects.toThrow();
+    expect(client.getDomainId()).toBeUndefined();
+  });
+
+  it('getDomainId() is undefined after a first connect() that failed', async () => {
+    const client = new ZenohClient();
+    const done = client.connect(URL, { domainId: 4 });
+    mock.last().simulateClose(1006, '');
+    await expect(done).rejects.toThrow();
+    expect(client.getDomainId()).toBeUndefined();
+  });
+
+  it.each([4, undefined])(
+    'getDomainId() is undefined after a drop that is not retried (domainId %s)',
+    async (domainId) => {
+      const client = new ZenohClient({ reconnect: { maxAttempts: 0 } });
+      const done = client.connect(URL, domainId === undefined ? {} : { domainId });
+      const router = new Router(mock.last());
+      router.open();
+      await done;
+      router.snapshot(chatter(4));
+      expect(client.getDomainId()).toBe(4);
+      const read: Array<number | undefined> = [];
+      client.onStatusChange(() => read.push(client.getDomainId()));
+      router.ws.simulateClose(1006);
+      // The first is the status at registration.
+      expect(read).toEqual([4, undefined]);
+      expect(client.getDomainId()).toBeUndefined();
+    },
+  );
+
+  it('getDomainId() keeps the domain through a reconnect cycle until the cycle gives up', async () => {
+    const client = new ZenohClient({ reconnect: { maxAttempts: 1 }, logger: logger().logger });
+    const router = await connected(client);
+    router.snapshot(chatter(4));
+    const read: Array<[string, number | undefined]> = [];
+    client.onStatusChange((s) => read.push([s, client.getDomainId()]));
+    router.ws.simulateClose(1006);
+    await advanceToReconnect(1);
+    mock.last().simulateClose(1006);
+    expect(read).toEqual([
+      ['connected', 4],
+      ['disconnected', 4],
+      ['connecting', 4],
+      ['disconnected', undefined],
+    ]);
+  });
+
+  it('ignores a bad domainId, like every option, while connecting or connected', async () => {
+    const client = new ZenohClient();
+    const done = client.connect(URL);
+    await expect(client.connect(URL, { domainId: -1 })).resolves.toBeUndefined();
+    const router = new Router(mock.last());
+    router.open();
+    await done;
+    await expect(client.connect(URL, { domainId: -1 })).resolves.toBeUndefined();
+    expect(mock.getInstances()).toHaveLength(1);
+  });
+
   it('leaves out its own node token when the router reports it back', async () => {
     const client = new ZenohClient();
     const router = await connected(client);

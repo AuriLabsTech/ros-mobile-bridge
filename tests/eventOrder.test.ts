@@ -422,10 +422,9 @@ describe('event order', () => {
       expect(heard.filter((s) => s === 'connecting')).toEqual(['connecting']);
     });
 
-    // Foxglove's disconnect() announces 'disconnected' from inside the
-    // 'connected' round; rosbridge's waits for its teardown fence first
-    // (ADR 0026). Either way the later listener must end on the status the
-    // client has.
+    // disconnect() on an open connection waits before it closes (ADR 0042), so
+    // 'disconnected' is announced after the 'connected' round, not from inside
+    // it. The later listener must end on the status the client has.
     it("a status listener that disconnects on 'connected' leaves a later listener on 'disconnected', never on the older status", async () => {
       vi.useFakeTimers();
       try {

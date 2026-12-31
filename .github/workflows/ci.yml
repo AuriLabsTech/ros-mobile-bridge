@@ -128,6 +128,13 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      # A step of its own, so a red job says whether the image failed to build
+      # or a test failed. The suite runs the same build again, from the cache.
+      # The limit is the one the suite puts on its own build.
+      - name: Build the bridge image
+        timeout-minutes: 20
+        run: bash tests/integration/docker/build.sh "$RMB_ROS_DISTRO"
+
       - name: Integration tests against real bridges
         run: npm run test:integration
 

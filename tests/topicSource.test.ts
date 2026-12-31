@@ -12,7 +12,7 @@
  * publishing to it, and `'app'` after it stopped.
  */
 
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { FoxgloveClient } from '../src/FoxgloveClient';
 import { RosbridgeClient } from '../src/RosbridgeClient';
 import type { TopicInfo } from '../src/types';
@@ -164,8 +164,14 @@ describe('FoxgloveClient topic source (ADR 0029)', () => {
     client.ensureAdvertised('/cmd_vel', TWIST);
     expect(sourceOf(await client.getAvailableTopics(), '/cmd_vel')).toBe('app');
 
-    client.unadvertise('/cmd_vel');
-    expect(sourceOf(await client.getAvailableTopics(), '/cmd_vel')).toBe('robot');
-    expect(seen).toHaveLength(1);
+    vi.useFakeTimers();
+    try {
+      client.unadvertise('/cmd_vel');
+      await vi.advanceTimersByTimeAsync(1_000); // the topic leaves the bridge
+      expect(sourceOf(await client.getAvailableTopics(), '/cmd_vel')).toBe('robot');
+      expect(seen).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

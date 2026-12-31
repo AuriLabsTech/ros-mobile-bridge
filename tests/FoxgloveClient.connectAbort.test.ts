@@ -129,8 +129,9 @@ describe('FoxgloveClient connect abort (ADR 0003)', () => {
   it('a status listener that disconnects on "connected" does not cancel the connect it was told about', async () => {
     const error = vi.fn();
     const client = new FoxgloveClient({ logger: { log: vi.fn(), warn: vi.fn(), error } });
+    let closing: Promise<void> | undefined;
     client.onStatusChange((s) => {
-      if (s === 'connected') void client.disconnect();
+      if (s === 'connected') closing = client.disconnect();
     });
 
     const promise = client.connect('ws://localhost:8765');
@@ -153,6 +154,7 @@ describe('FoxgloveClient connect abort (ADR 0003)', () => {
     );
 
     await expect(promise).resolves.toBeUndefined();
+    await closing;
     expect(error).not.toHaveBeenCalled();
     expect(client.isConnected).toBe(false);
   });
@@ -160,9 +162,10 @@ describe('FoxgloveClient connect abort (ADR 0003)', () => {
   it('after a status listener disconnects on "connected", the handshake puts nothing more on the wire or to listeners', async () => {
     const client = new FoxgloveClient({ readTopicEndpoints: true });
     const events: string[] = [];
+    let closing: Promise<void> | undefined;
     client.onStatusChange((s) => {
       events.push(`status:${s}`);
-      if (s === 'connected') void client.disconnect();
+      if (s === 'connected') closing = client.disconnect();
     });
     client.onTopicsChange((topics) => events.push(`topics:${topics.length}`));
 
@@ -187,11 +190,14 @@ describe('FoxgloveClient connect abort (ADR 0003)', () => {
       }),
     );
     await promise;
+    await closing;
 
     // The graph subscription is background work for a connection the
     // listener closed, and the first topic list belongs to that connection.
+    // Read from 'connected' on: the close comes a moment after disconnect().
     expect(socket.sentJson.map((m) => m.op)).not.toContain('subscribeConnectionGraph');
-    expect(events.slice(events.lastIndexOf('status:disconnected'))).toEqual([
+    expect(events.slice(events.indexOf('status:connected'))).toEqual([
+      'status:connected',
       'status:disconnected',
     ]);
   });
@@ -234,8 +240,9 @@ describe('FoxgloveClient connect abort (ADR 0003)', () => {
     });
     const statuses: ConnectionStatus[] = [];
     client.onStatusChange((s) => statuses.push(s));
+    let closing: Promise<void> | undefined;
     client.onLog((line) => {
-      if (line.includes('Connection established')) void client.disconnect();
+      if (line.includes('Connection established')) closing = client.disconnect();
     });
     const promise = client.connect('ws://localhost:8765');
     const socket = ws.last();
@@ -244,6 +251,7 @@ describe('FoxgloveClient connect abort (ADR 0003)', () => {
     socket.simulateMessage(JSON.stringify({ op: 'advertise', channels: [] }));
 
     await expect(promise).resolves.toBeUndefined();
+    await closing;
     expect(errors).toEqual([]);
     expect(statuses[statuses.length - 1]).toBe('disconnected');
   });
@@ -253,9 +261,10 @@ describe('FoxgloveClient connect abort (ADR 0003)', () => {
     const lines: string[] = [];
     let topicsHeard = 0;
     client.onTopicsChange(() => topicsHeard++);
+    let closing: Promise<void> | undefined;
     client.onLog((line) => {
       lines.push(line);
-      if (line.includes('Channel: /a')) void client.disconnect();
+      if (line.includes('Channel: /a')) closing = client.disconnect();
     });
     const promise = client.connect('ws://localhost:8765');
     const socket = ws.last();
@@ -271,6 +280,7 @@ describe('FoxgloveClient connect abort (ADR 0003)', () => {
       JSON.stringify({ op: 'advertise', channels: [channel(1, '/a'), channel(2, '/b')] }),
     );
     await promise;
+    await closing;
     expect(lines.some((l) => l.includes('Channel: /b'))).toBe(false);
     // The closed connection's topic list is not announced.
     expect(topicsHeard).toBe(0);

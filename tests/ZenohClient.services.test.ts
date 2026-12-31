@@ -311,6 +311,17 @@ describe('callService: refusals before anything is sent', () => {
     expect(sent(router.ws).requests).toHaveLength(0);
   });
 
+  it('with a domainId, a call made early rejects once the first view shows no nodes', async () => {
+    const { c } = client();
+    const done = c.connect(URL, { domainId: DOMAIN });
+    const router = new Router(mock.last(), ADD_KEY);
+    router.open();
+    await done;
+    const caught = c.callService('/add_two_ints', { a: 1n, b: 2n }).catch((e: unknown) => e);
+    router.snapshot();
+    expect(String(await caught)).toContain('Service "/add_two_ints" not available');
+  });
+
   it('a service client alone is no server', async () => {
     const { c } = client();
     const router = await connected(c, endpoint('service-client', '/add_two_ints'));
@@ -829,6 +840,30 @@ describe("the robot's own description", () => {
     const dock = cdrPayloadCodec(parseRosMsgDef('string name\nuint32 bay', { ros2: true }));
     router.put(`${DOMAIN}/dock/${DOCK_DDS}/${DOCK_HASH}`, dock.encode({ name: 'a', bay: 4 }));
     expect(got).toEqual([{ name: 'a', bay: 4 }]);
+  });
+
+  it('asks a node that timed out again when a later subscribe of the topic names its type', async () => {
+    const DOCK = 'my_robot/msg/Dock';
+    const DOCK_DDS = 'my_robot::msg::dds_::Dock_';
+    const DOCK_HASH = typeHash(DOCK, 'string name\nuint32 bay', new Map())!;
+    const OTHER_DDS = 'my_robot::msg::dds_::Other_';
+    const { c } = client({ schemaTexts: {} });
+    const router = await connected(
+      c,
+      TD_SERVER,
+      endpoint('publisher', '/dock', DOCK_DDS, DOCK_HASH),
+      endpoint('publisher', '/both', DOCK_DDS, DOCK_HASH),
+      endpoint('publisher', '/both', OTHER_DDS, DOCK_HASH),
+    );
+    c.subscribe('/both', () => {});
+    expect(c.getSubscriptionState('/both')).toBe('pending');
+    c.subscribe('/dock', () => {});
+    await settle();
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(requestsTo(router, TD_KEY)).toHaveLength(1);
+    c.subscribe('/both', () => {}, { schemaName: DOCK });
+    await settle();
+    expect(requestsTo(router, TD_KEY)).toHaveLength(2);
   });
 
   it('a raw topic asks a publisher node that joins it later', async () => {

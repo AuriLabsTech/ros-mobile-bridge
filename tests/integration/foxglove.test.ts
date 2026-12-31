@@ -44,6 +44,8 @@ describe('FoxgloveClient against a stock foxglove_bridge', () => {
     const received: RosMessage[] = [];
     client.subscribe(topic, (m) => received.push(m));
     expect(client.getSubscriptionState(topic)).toBe('pending');
+    // `null` would say that no subscription exists.
+    expect(client.getSubscriptionStats(topic)).not.toBeNull();
 
     await startPublisher(topic, 'std_msgs/msg/String', '{data: late}');
     try {
@@ -209,9 +211,12 @@ describe('FoxgloveClient against a stock foxglove_bridge', () => {
     );
     expect((await listed(other))?.source).toBe('robot');
 
-    // The bridge may drop the channel at once or a moment later; while it is
-    // listed it is no longer this client's.
+    // The topic stays this client's until the frame is written, 1 s later
+    // (ADR 0042). The bridge may drop the channel at once then or a moment
+    // later; while it is listed it is no longer this client's.
     client.unadvertise(topic);
+    expect((await listed(client))?.source).toBe('app');
+    await new Promise((r) => setTimeout(r, 1_100));
     const after = await listed(client);
     if (after) expect(after.source).toBe('robot');
   });

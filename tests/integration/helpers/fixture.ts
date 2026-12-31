@@ -279,6 +279,20 @@ export async function startInBridge(command: string): Promise<void> {
   await compose(['exec', '-d', '-T', 'bridge', 'bash', '-c', `${ROS_SETUP} && ${command}`]);
 }
 
+/** Waits for a port of the container, read inside it; a timeout quotes the end of `log`. */
+export async function portOpen(port: number, log: string): Promise<void> {
+  await waitFor(
+    async () =>
+      (await execInBridge(`(exec 3<>/dev/tcp/127.0.0.1/${port}) 2>/dev/null && echo up || true`)) //
+        .includes('up'),
+    30_000,
+    `port ${port} open`,
+    500,
+  ).catch(async (err: unknown) => {
+    throw new Error(`${String(err)}\n${await execInBridge(`tail -n 30 ${log} || true`)}`);
+  });
+}
+
 /**
  * Calls `publish` about once a second until a `ros2 topic echo` writing to
  * `log` shows a message `shown` accepts. Run it after starting the echo and
@@ -332,6 +346,70 @@ export function stopPattern(pattern: string): string {
     );
   }
   return `[${pattern[0]}]${pattern.slice(1)}`;
+}
+
+/** The ROS domain of the fixture's own nodes, as set in `docker/compose.yaml`. */
+export const FIXTURE_DOMAIN = '17';
+
+/**
+ * The process ids per ROS domain, the fixture's own left out, from what
+ * `grep -azH '^ROS_DOMAIN_ID='` prints for `/proc/<pid>/environ`. An empty
+ * id is domain 0, the ROS default.
+ */
+export function otherDomains(environ: string): Map<string, string[]> {
+  const found = new Map<string, string[]>();
+  for (const [, pid = '', id = ''] of environ.matchAll(
+    /\/proc\/(\d+)\/environ:ROS_DOMAIN_ID=([^\0]*)\0/g,
+  )) {
+    const domain = id || '0';
+    if (domain !== FIXTURE_DOMAIN) found.set(domain, [...(found.get(domain) ?? []), pid]);
+  }
+  return found;
+}
+
+/**
+ * Stops every process in the container that runs on a ROS domain other than
+ * the fixture's, and returns once they are gone. A test that starts nodes on
+ * a domain of its own calls it when it is done: `stopInBridge` returns before
+ * the process has ended, and the daemon a `ros2` command leaves behind
+ * matches no pattern the test knows. Returns one line per process it found.
+ *
+ * Under Zenoh every domain shares the fixture's router. One node left on
+ * another domain makes `ZenohClient` see two domains and use neither, so
+ * every later test of it fails (2026-12-27).
+ */
+export async function stopOtherDomains(): Promise<string[]> {
+  const list = async () =>
+    otherDomains(
+      await execInBridge("grep -azH '^ROS_DOMAIN_ID=' /proc/[0-9]*/environ 2>/dev/null || true"),
+    );
+  const first = await list();
+  if (first.size === 0) return [];
+  const pids = [...first.values()].flat().join(' ');
+  const commands = await execInBridge(
+    `for p in ${pids}; do echo "$p $(tr '\\0' ' ' < /proc/$p/cmdline)"; done 2>/dev/null || true`,
+  );
+  for (const signal of ['TERM', 'KILL']) {
+    for (let i = 0; i < 10; i++) {
+      const left = [...(await list()).values()].flat();
+      if (left.length === 0) return describeOtherDomains(first, commands);
+      if (i === 0) await execInBridge(`kill -${signal} ${left.join(' ')} 2>/dev/null || true`);
+      await new Promise((r) => setTimeout(r, 300));
+    }
+  }
+  throw new Error(`could not stop: ${describeOtherDomains(await list(), commands).join('; ')}`);
+}
+
+function describeOtherDomains(domains: Map<string, string[]>, commands: string): string[] {
+  const command = (pid: string) =>
+    commands
+      .split('\n')
+      .find((l) => l.startsWith(`${pid} `))
+      ?.slice(pid.length + 1)
+      .trim() || '(already ended)';
+  return [...domains].flatMap(([domain, pids]) =>
+    pids.map((pid) => `domain ${domain}, pid ${pid}: ${command(pid)}`),
+  );
 }
 
 /** Stops the publisher started for `topic`. Harmless when none is running. */

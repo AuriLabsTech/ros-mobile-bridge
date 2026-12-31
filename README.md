@@ -64,7 +64,7 @@ const client = await manager.connect({
 
 ### `IProtocolClient`
 
-The single interface every transport implements. Methods are grouped into six concerns: lifecycle (`connect`, `disconnect`, `isConnected`), topic discovery (`getAvailableTopics`, `onTopicsChange`, and `getDiscoveryState` with `onDiscoveryStateChange`, which tell "the robot has no topics or services" from "the client cannot read them right now"), subscribe and publish (`subscribe`, `publish`, `ensureAdvertised`, `unadvertise`), reliability surfaces (the circuit breaker family, `getSubscriptionStats` and `getLinkBacklogMs`), services (`callService`, `getAvailableServices`, `onServicesChange`), and schemas (`getSchemaTemplate`, `getSchemaDefinition`).
+The single interface every transport implements. Methods are grouped into seven concerns: lifecycle (`connect`, `disconnect`, `isConnected`), topic discovery (`getAvailableTopics`, `onTopicsChange`, and `getDiscoveryState` with `onDiscoveryStateChange`, which tell "the robot has no topics or services" from "the client cannot read them right now"), subscribe and publish (`subscribe`, `publish`, `ensureAdvertised`, `unadvertise`), reliability surfaces (the circuit breaker family, `getSubscriptionStats` and `getLinkBacklogMs`), services (`callService`, `getAvailableServices`, `onServicesChange`), actions (`getActionNames`, `getActionType`, `sendActionGoal`), and schemas (`getSchemaTemplate`, `getSchemaDefinition`).
 
 A consumer can write against `IProtocolClient` once and pick the transport at runtime.
 
@@ -78,14 +78,14 @@ client.publish('/cmd_vel', 'geometry_msgs/msg/Twist', zeroTwist, { priority: 'co
 
 ### Safety: stopping the robot on disconnect
 
-The library sends no stop of its own. Which topics move your robot, and when a stop is due, are your application's decision. What the library guarantees is delivery: `disconnect()` sends every pending control-priority publish before it closes the socket. To stop on the way out, publish a zero to each velocity topic you drove, then disconnect:
+The library sends no stop of its own. Which topics move your robot, and when a stop is due, are your application's decision. What the library does is get your last message out: `disconnect()` sends everything you published before it, waits until the bridge has worked through it, and then closes the socket. To stop on the way out, publish a zero to each velocity topic you drove, then disconnect, in that order: after `disconnect()` is called, the client sends no new command. One exception, on Zenoh: right after `connect()`, until the client has read the robot's topics, a publish is held, and a `disconnect()` in that moment drops it. `getDiscoveryState().topics.state` is `'available'` once they are read.
 
 ```typescript
 client.publish('/cmd_vel', 'geometry_msgs/msg/Twist', zeroTwist, { priority: 'control' });
 await client.disconnect();
 ```
 
-Use `priority: 'control'` for the zero. A publish at the default `'data'` priority does not wait in that queue, so it gets no delivery guarantee on disconnect.
+Use `priority: 'control'` for the zero: under load it goes out ahead of incoming-message work.
 
 Your stop can only leave the device while the connection is open, so publish it yourself wherever your app tears down on purpose: before `disconnect()`, when the app goes to the background, on an E-Stop. Nothing can stop the robot on an *unexpected* loss of connectivity (network drop, app kill, crash): the transport is already gone, so no command can leave the device. Halting on network loss must be enforced robot-side, by a `cmd_vel` timeout or watchdog on the robot that stops when commands stop arriving. The library delivers the stop you publish before an intentional teardown; it is not a substitute for that watchdog.
 
@@ -210,7 +210,7 @@ What each setting changes:
 
 | Bridge | Setting | Without it |
 |---|---|---|
-| `foxglove_bridge` | `include_hidden:=true` (default `false`) | Topics, publishing and service calls work. Actions do not: an action's goal, cancel, status and result go over hidden `_action/*` names, which a default bridge does not advertise. `sendActionGoal` fails at once with reason `'unavailable'`, `getSchemaTemplate` returns `null` for an `<Action>_Goal` type, and `getSchemaDefinition` resolves `null` for it. |
+| `foxglove_bridge` | `include_hidden:=true` (default `false`) | Topics, publishing and service calls work. Actions do not: an action's goal, cancel, status and result go over hidden `_action/*` names, which a default bridge does not advertise. `sendActionGoal` fails at once with reason `'unavailable'`, `getActionNames` rejects with reason `'not-offered'`, `getActionType` resolves `null`, `getSchemaTemplate` returns `null` for an `<Action>_Goal` type, and `getSchemaDefinition` resolves `null` for it. |
 | `rosbridge_server` | `send_action_goals_in_new_thread:=true` and `call_services_in_new_thread:=true` | On ROS 2 Humble, where both default to `false`, a running action goal holds every later request on the same connection until it ends, including that goal's own cancel. From Jazzy on, both already default to `true`. |
 | `rosbridge_server` | the launch file, not the bare `rosbridge_websocket` node | The launch file also starts `rosapi`, the node the library asks for the robot's topic and service lists. Started without it, the bridge cannot answer those requests. |
 
@@ -241,7 +241,7 @@ What differs from the other two transports:
 
 - **The client finds the ROS domain itself.** Under `rmw_zenoh` the domain is part of every key, so a client on the wrong one sees nothing. With no `domainId`, the client uses the domain the robot's nodes are on once they are all on one; while nodes on several domains share the router, it warns once and waits for you to pass `domainId`. `getDomainId()` tells you which one is in use. Foxglove WebSocket and rosbridge ignore `domainId`: the bridge's own domain applies.
 - **Message definitions.** The robot sends no definition with its messages. The client uses, in order, the texts you pass in `schemaTexts`, the standard ROS 2 types the library bundles, and on Jazzy and later the definition the robot's own node gives when asked. A custom type on Humble needs `schemaTexts`.
-- **The first view of the graph.** Right after `connect()`, until the client has read the robot's graph, calls and goals wait for it and publishes are held, then sent. On a small robot this takes well under a second. The fixed waits involved are listed in the [changelog](./CHANGELOG.md) and in the TSDoc of each method.
+- **The first view of the graph.** Right after `connect()`, until the client has read the robot's graph, calls and goals wait for it and publishes are held, then sent. If that view shows no ROS domain to use (no nodes yet, or nodes on several domains and no `domainId`), calls and goals go on waiting, and publishes are dropped with a warning until there is one. With a `domainId` there is one from the start, so a call to a robot whose nodes are not up yet fails as soon as that view is in. On a small robot this takes well under a second. The fixed waits involved are listed in the [changelog](./CHANGELOG.md) and in the TSDoc of each method.
 
 ### Encrypted connections: put a TLS proxy in front of the router
 

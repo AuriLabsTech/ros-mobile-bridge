@@ -17,6 +17,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { FoxgloveClient } from '../src/FoxgloveClient';
 import { RosbridgeClient } from '../src/RosbridgeClient';
 import {
+  advertiseAhead,
   installMockWebSocket,
   type MockWebSocketHandle,
   type MockWebSocket,
@@ -38,8 +39,28 @@ const TOPICS = [
   '/robot5/cmd_vel',
 ];
 
+/**
+ * For the teardown: disconnect() flushes twice, on the call and again behind
+ * its wait, so only more topics than two batches tell a capped drain apart.
+ */
+const TEARDOWN_TOPICS = [...TOPICS, '/robot6/cmd_vel', '/robot7/cmd_vel'];
+
 /** One macrotask yield: lets exactly one armed `setTimeout(0)` flush run. */
 const tick = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0));
+
+/**
+ * One control publish per topic, each in the outbox. The topics are advertised
+ * ahead: a first message on a new topic waits 150 ms apart from the outbox.
+ */
+async function armControlPublishes(
+  client: FoxgloveClient | RosbridgeClient,
+  topics = TOPICS,
+): Promise<void> {
+  await advertiseAhead(client, Object.fromEntries(topics.map((topic) => [topic, TWIST])));
+  for (const topic of topics) {
+    client.publish(topic, TWIST, { linear: { x: 0.5 } }, { priority: 'control' });
+  }
+}
 
 describe('control outbox: teardown drain', () => {
   let ws: MockWebSocketHandle;
@@ -110,32 +131,23 @@ describe('control outbox: teardown drain', () => {
       return topics;
     }
 
-    /**
-     * Pre-advertise so each publish lands in the control outbox. The very
-     * first publish to an unadvertised topic takes the delayed-first-message
-     * path instead, which never touches the outbox.
-     */
-    function armControlPublishes(client: FoxgloveClient): void {
-      for (const topic of TOPICS) client.ensureAdvertised(topic, TWIST);
-      for (const topic of TOPICS) {
-        client.publish(topic, TWIST, { linear: { x: 0.5 } }, { priority: 'control' });
-      }
-    }
-
     it('disconnect() drains every pending control publish, not just one batch', async () => {
       const { client, socket } = await connectedClient();
-      armControlPublishes(client);
+      await armControlPublishes(client, TEARDOWN_TOPICS);
 
       // No yield: the outbox flush is still an unfired macrotask, exactly as
-      // it is when a user hits E-Stop mid-tick.
-      await client.disconnect();
+      // it is when a user hits E-Stop mid-tick. Read before the close's wait,
+      // in which a re-armed flush would still get the rest out.
+      const teardown = client.disconnect();
+      expect(new Set(publishedTopics(socket))).toEqual(new Set(TEARDOWN_TOPICS));
+      await teardown;
 
-      expect(new Set(publishedTopics(socket))).toEqual(new Set(TOPICS));
+      expect(new Set(publishedTopics(socket))).toEqual(new Set(TEARDOWN_TOPICS));
     });
 
     it('the live path still caps each tick at the batch size and re-arms for the rest', async () => {
       const { client, socket } = await connectedClient();
-      armControlPublishes(client);
+      await armControlPublishes(client);
 
       await tick();
       expect(publishedTopics(socket)).toHaveLength(3);
@@ -162,24 +174,20 @@ describe('control outbox: teardown drain', () => {
       return socket.sentJson.filter((m) => m.op === 'publish').map((m) => m.topic as string);
     }
 
-    function armControlPublishes(client: RosbridgeClient): void {
-      for (const topic of TOPICS) {
-        client.publish(topic, TWIST, { linear: { x: 0.5 } }, { priority: 'control' });
-      }
-    }
-
     it('disconnect() drains every pending control publish, not just one batch', async () => {
       const { client, socket } = await connectedClient();
-      armControlPublishes(client);
+      await armControlPublishes(client, TEARDOWN_TOPICS);
 
-      await client.disconnect();
+      const teardown = client.disconnect();
+      expect(new Set(publishedTopics(socket))).toEqual(new Set(TEARDOWN_TOPICS));
+      await teardown;
 
-      expect(new Set(publishedTopics(socket))).toEqual(new Set(TOPICS));
+      expect(new Set(publishedTopics(socket))).toEqual(new Set(TEARDOWN_TOPICS));
     });
 
     it('the live path still caps each tick at the batch size and re-arms for the rest', async () => {
       const { client, socket } = await connectedClient();
-      armControlPublishes(client);
+      await armControlPublishes(client);
 
       await tick();
       expect(publishedTopics(socket)).toHaveLength(3);

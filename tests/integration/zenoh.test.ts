@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { afterEach, beforeEach, describe, expect, inject, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, inject, it, onTestFinished } from 'vitest';
 import { FoxgloveClient } from '../../src/FoxgloveClient';
 import { RosbridgeClient } from '../../src/RosbridgeClient';
 import { ZenohClient } from '../../src/ZenohClient';
@@ -18,6 +18,7 @@ import {
   startInBridge,
   startPublisher,
   stopInBridge,
+  stopOtherDomains,
   stopPublisher,
 } from './helpers/fixture';
 import { startLinkRelay, type LinkRelay } from './helpers/linkRelay';
@@ -94,14 +95,46 @@ describe.runIf(RMW === 'rmw_zenoh_cpp')('wrong protocol between Zenoh and the br
       await new Promise((r) => setTimeout(r, 2_500));
       expect(statuses.slice(after)).toEqual([]);
     } finally {
-      client.disconnect();
+      await client.disconnect();
+    }
+  });
+
+  // Red with the teardown after the announcement in raiseProtocolMismatch: it
+  // closed the socket the listener had just opened, and its connect() never
+  // settled. No Foxglove bridge reaches this, since it refuses the handshake.
+  it('a listener that connects to the bridge on that error gets a working connection', async () => {
+    const client = new RosbridgeClient(quiet);
+    const statuses: string[] = [];
+    let settled: string | null = null;
+    client.onStatusChange((s) => {
+      statuses.push(s);
+      if (s !== 'error' || statuses.filter((x) => x === 'error').length > 1) return;
+      client.connect(inject('rosbridgeUrl')).then(
+        () => (settled = 'connected'),
+        (err: Error) => (settled = `rejected: ${err.message}`),
+      );
+    });
+    try {
+      await client.connect(inject('zenohUrl')!);
+      await waitFor(() => settled !== null, FAST_MS, 'the second connect() to settle');
+      expect(settled).toBe('connected');
+      // A call only the bridge can answer: the new socket is the live one.
+      await expect(client.callService('/rosapi/get_time', {})).resolves.toHaveProperty('time');
+      expect(statuses.slice(statuses.indexOf('error'))).toEqual([
+        'error',
+        'connecting',
+        'connected',
+      ]);
+      expect(client.getLastError()).toBeNull();
+    } finally {
+      await client.disconnect();
     }
   });
 
   it('the Foxglove client at the router is refused at once, a plain error', async () => {
     const client = new FoxgloveClient(quiet);
     const { err, ms } = await rejection(() => client.connect(inject('zenohUrl')!));
-    client.disconnect();
+    await client.disconnect();
     expect(err).toBeInstanceOf(Error);
     expect(err).not.toBeInstanceOf(ProtocolMismatchError);
     expect(ms).toBeLessThan(FAST_MS);
@@ -114,7 +147,7 @@ describe.runIf(RMW === 'rmw_zenoh_cpp')('wrong protocol between Zenoh and the br
   ] as const)('the Zenoh client at the %s is refused at once, a plain error', async (_, key) => {
     const client = new ZenohClient(quiet);
     const { err, ms } = await rejection(() => client.connect(inject(key)));
-    client.disconnect();
+    await client.disconnect();
     expect(err).toBeInstanceOf(Error);
     expect(err).not.toBeInstanceOf(ProtocolMismatchError);
     expect(ms).toBeLessThan(FAST_MS);
@@ -311,6 +344,11 @@ describe.runIf(RMW === 'rmw_zenoh_cpp')('ZenohClient graph against rmw_zenohd', 
   }, 40_000);
 
   it('stays on domain 17 when a node on another domain shares the router, and warns once naming it', async () => {
+    // Runs after the afterEach, whose `stopInBridge` does not wait: the next
+    // test's client must not find domain 3 still there.
+    onTestFinished(async () => {
+      await stopOtherDomains();
+    });
     const client = await connectedWithLists();
     await startInBridge(
       "ROS_DOMAIN_ID=3 exec ros2 topic pub -r 2 /zenoh_graph_dom3 std_msgs/msg/String '{data: x}'",
@@ -321,6 +359,42 @@ describe.runIf(RMW === 'rmw_zenoh_cpp')('ZenohClient graph against rmw_zenohd', 
     expect(topics.some((t) => t.topic === '/chatter')).toBe(true);
     expect(warnings.filter((w) => /domain 3/.test(w))).toHaveLength(1);
   }, 30_000);
+
+  it('a pinned domainId reads the robot on that domain, beside the fixture on 17', async () => {
+    onTestFinished(async () => {
+      await stopOtherDomains();
+    });
+    await startInBridge(
+      "ROS_DOMAIN_ID=3 exec ros2 topic pub -r 5 /zenoh_graph_dom3 std_msgs/msg/String '{data: pinned}'",
+    );
+    const client = makeClient();
+    await client.connect(inject('zenohUrl')!, { domainId: 3 });
+    expect(client.getDomainId()).toBe(3);
+    const got: RosMessage[] = [];
+    client.subscribe('/zenoh_graph_dom3', (m) => got.push(m));
+    await waitFor(() => got.length > 0, 15_000, 'a message from domain 3');
+    expect(got[0]!.data).toEqual({ data: 'pinned' });
+    expect((await client.getAvailableTopics()).some((t) => t.topic === '/chatter')).toBe(false);
+  }, 30_000);
+
+  it('on a topic with two types, waits without a name and delivers the named one', async () => {
+    const topic = '/zenoh_graph_two_types';
+    await startPublisher(topic, 'std_msgs/msg/String', '{data: x}', 5);
+    await startPublisher(topic, 'std_msgs/msg/Int32', '{data: 7}', 5);
+    const client = await connectedWithLists();
+    const types = async () =>
+      (await client.getAvailableTopics()).filter((t) => t.topic === topic).length;
+    await waitFor(async () => (await types()) === 2, 15_000, 'both types in the list');
+    client.subscribe(topic, () => {});
+    expect(client.getSubscriptionState(topic)).toBe('pending');
+
+    const got: RosMessage[] = [];
+    client.subscribe(topic, (m) => got.push(m), { schemaName: 'std_msgs/msg/Int32' });
+    // Both publish at 5 Hz, so ten messages leave the other type time to arrive.
+    await waitFor(() => got.length >= 10, 15_000, 'ten messages of the named type');
+    expect(new Set(got.map((m) => m.schemaName))).toEqual(new Set(['std_msgs/msg/Int32']));
+    expect(got[0]!.data).toEqual({ data: 7 });
+  }, 40_000);
 
   it('reports who publishes and who subscribes from the tokens (ADR 0025 decision 8)', async () => {
     const client = await connectedWithLists({ readTopicEndpoints: true });
@@ -1774,6 +1848,13 @@ describe.runIf(RMW === 'rmw_zenoh_cpp')('ZenohClient actions against rmw_zenohd'
     expect(Date.now() - cancelledAt).toBeLessThan(5_000);
     expect(await slowLog()).toContain(`CANCELED ${tag}`);
   }, 45_000);
+
+  it('lists the actions right after connect, with their types (ADR 0041)', async () => {
+    const client = await connected();
+    await expect(client.getActionNames()).resolves.toContain('/fixture/slow');
+    await expect(client.getActionType('/fixture/slow')).resolves.toBe(LOOKUP_TRANSFORM);
+    await expect(client.getActionType('/no_such_action')).resolves.toBeNull();
+  });
 
   it('a goal for an action no server offers rejects unavailable', async () => {
     const client = await connected();

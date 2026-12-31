@@ -166,6 +166,78 @@ const accepted = (yes: boolean) =>
 const resultOf = (status: number, total: number) =>
   GET_RESULT_RESPONSE.encode({ status, result: { total } });
 
+describe('action discovery on Zenoh (ADR 0041)', () => {
+  it('lists the actions the graph serves and gives the type of each', async () => {
+    const { c } = client();
+    await connected(c, ...ACTION_SERVER);
+    await expect(c.getActionNames()).resolves.toEqual([ACTION]);
+    await expect(c.getActionType(ACTION)).resolves.toBe(ACTION_TYPE);
+    await expect(c.getActionType('/other')).resolves.toBeNull();
+  });
+
+  it('gives an empty list on a robot with no actions', async () => {
+    const { c } = client();
+    await connected(c);
+    await expect(c.getActionNames()).resolves.toEqual([]);
+  });
+
+  it('waits for the first graph view', async () => {
+    const { c } = client();
+    const router = await opened(c);
+    const names = c.getActionNames();
+    const type = c.getActionType(ACTION);
+    await settle();
+    router.snapshot(nodeToken(node()), ...ACTION_SERVER);
+    await expect(names).resolves.toEqual([ACTION]);
+    await expect(type).resolves.toBe(ACTION_TYPE);
+  });
+
+  it('with no graph within 30 s the list rejects as timed out and the type is null', async () => {
+    const { c } = client();
+    await opened(c);
+    const names = c.getActionNames().catch((e: unknown) => e);
+    const type = c.getActionType(ACTION);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(String(await names)).toContain('30 s');
+    await expect(type).resolves.toBeNull();
+  });
+
+  it('with the graph read but nodes on two domains, the list rejects naming domainId', async () => {
+    const { c } = client();
+    const router = await opened(c);
+    router.snapshot(nodeToken(node()), nodeToken({ ...node(), domainId: 77 }));
+    const names = c.getActionNames().catch((e: unknown) => e);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(String(await names)).toContain('domainId');
+    expect(String(await names)).not.toContain('did not arrive');
+  });
+
+  it('servers that disagree on the type list the action once, with no type', async () => {
+    const { c } = client();
+    const other = 'other_robot::action::dds_::Count_SendGoal_';
+    await connected(
+      c,
+      ...ACTION_SERVER,
+      endpoint('service-server', `${ACTION}/_action/send_goal`, other),
+    );
+    await expect(c.getActionNames()).resolves.toEqual([ACTION]);
+    await expect(c.getActionType(ACTION)).resolves.toBeNull();
+  });
+
+  it('rejects both when not connected, or when the connection ends during the wait', async () => {
+    const { c } = client();
+    await expect(c.getActionNames()).rejects.toThrow('Not connected');
+    await expect(c.getActionType(ACTION)).rejects.toThrow('Not connected');
+    await opened(c);
+    const names = c.getActionNames().catch((e: unknown) => e);
+    const type = c.getActionType(ACTION).catch((e: unknown) => e);
+    void c.disconnect();
+    await settle();
+    expect(String(await names)).toContain('Not connected');
+    expect(String(await type)).toContain('Not connected');
+  });
+});
+
 describe('sendActionGoal on Zenoh: dispatch and acceptance', () => {
   it('sends the goal nested under the rosidl wrapper, with a client-invented id', async () => {
     const { c } = client();
@@ -409,9 +481,10 @@ describe('sendActionGoal on Zenoh: the result', () => {
     const router = await connected(c, ...ACTION_SERVER);
     const handle = c.sendActionGoal(ACTION, ACTION_TYPE, { target: 5 });
     await dispatched(router, handle);
-    c.disconnect();
+    const closed = c.disconnect();
     await expect(handle.outcome).rejects.toMatchObject({ reason: 'disconnected' });
     await expect(handle.acceptance).resolves.toBe('unobservable');
+    await closed;
   });
 
   it('a settled goal leaves no call pending', async () => {

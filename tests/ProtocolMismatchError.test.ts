@@ -143,6 +143,57 @@ describe('ProtocolMismatchError — rosbridge pointed at a Foxglove server', () 
     });
   });
 
+  it('a status listener that connects elsewhere on the error gets a working connection', async () => {
+    const { client, socket, statuses } = await connectedRosbridge();
+    let again: Promise<void> | null = null;
+    let settled = false;
+    client.onStatusChange((s) => {
+      if (s !== 'error' || again) return;
+      again = client.connect('ws://localhost:9091');
+      void again.then(() => (settled = true));
+    });
+    statuses.length = 0;
+
+    socket.simulateMessage(JSON.stringify({ op: 'serverInfo', name: 'fg', capabilities: [] }));
+    expect(again).not.toBeNull();
+    const second = ws.last();
+    expect(second).not.toBe(socket);
+    await new Promise((r) => setTimeout(r, 0)); // anything the mismatch left queued runs here
+    second.simulateOpen();
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(settled).toBe(true);
+    expect(statuses).toEqual(['error', 'connecting', 'connected']);
+    expect(client.getLastError()).toBeNull();
+  });
+
+  it('a status listener that disconnects on the error ends disconnected, with one error', async () => {
+    const { client, socket, statuses } = await connectedRosbridge();
+    client.onStatusChange((s) => {
+      if (s === 'error') void client.disconnect();
+    });
+    statuses.length = 0;
+
+    socket.simulateMessage(JSON.stringify({ op: 'serverInfo', name: 'fg', capabilities: [] }));
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(statuses).toEqual(['error', 'disconnected']);
+  });
+
+  it('still announces the error, once, when the teardown throws', async () => {
+    const { client, socket, statuses } = await connectedRosbridge();
+    statuses.length = 0;
+    vi.spyOn(client as unknown as { cleanup(): void }, 'cleanup').mockImplementationOnce(() => {
+      throw new Error('teardown blew up');
+    });
+
+    socket.simulateMessage(JSON.stringify({ op: 'serverInfo', name: 'fg', capabilities: [] }));
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(statuses).toEqual(['error']);
+    expect(client.getLastError()).toBeInstanceOf(ProtocolMismatchError);
+  });
+
   it('does not false-positive on a non-Foxglove frame (channels-less advertise stays connected)', async () => {
     const { client, socket, statuses } = await connectedRosbridge();
     // A bare advertise with no channels array is not a Foxglove tell; ignore it.
@@ -207,6 +258,57 @@ describe('ProtocolMismatchError: rosbridge pointed at a Zenoh router', () => {
       await vi.advanceTimersByTimeAsync(20_000);
       expect(ws.getInstances().length).toBe(socketsBefore);
     });
+  });
+
+  it('a listener that connects elsewhere on the error keeps its connection', async () => {
+    const client = new RosbridgeClient();
+    const p = client.connect('ws://localhost:7448');
+    const socket = ws.last();
+    socket.simulateOpen();
+    await p;
+
+    const statuses: string[] = [];
+    let settled = false;
+    client.onStatusChange((s) => {
+      statuses.push(s);
+      if (s !== 'error' || ws.last() !== socket) return;
+      void client.connect('ws://localhost:9090').then(() => (settled = true));
+    });
+    statuses.length = 0;
+
+    socket.simulateMessage(zenohClose());
+    // The router closes its socket while the second attempt is under way.
+    socket.simulateClose(1005);
+    const second = ws.last();
+    expect(second).not.toBe(socket);
+    second.simulateOpen();
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(settled).toBe(true);
+    expect(statuses).toEqual(['error', 'connecting', 'connected']);
+    expect(client.getLastError()).toBeNull();
+  });
+
+  it.each([
+    ['a Zenoh Close', () => zenohClose()],
+    ['a Foxglove serverInfo', () => JSON.stringify({ op: 'serverInfo', name: 'x' })],
+  ])('%s that arrives while disconnect() waits reports no error', async (_name, frame) => {
+    const client = new RosbridgeClient({ logger: { log() {}, warn() {}, error() {} } });
+    const p = client.connect('ws://localhost:7448');
+    const socket = ws.last();
+    socket.simulateOpen();
+    await p;
+    const statuses: string[] = [];
+    client.onStatusChange((s) => statuses.push(s));
+    statuses.length = 0;
+
+    const closed = client.disconnect();
+    socket.simulateMessage(frame());
+    socket.simulateClose(1005);
+    await closed;
+
+    expect(statuses).toEqual(['disconnected']);
+    expect(client.getLastError()).toBeNull();
   });
 
   it('stays connected on a binary frame that is not a Zenoh Close', async () => {

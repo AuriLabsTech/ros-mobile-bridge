@@ -132,6 +132,22 @@ describe('FoxgloveClient getTopicEndpoints: edge cases', () => {
     expect(answer).toEqual([{ topic: '/cmd_in', publishers: null, subscribers: null }]);
   });
 
+  it('a new type is no evidence of the bridge until 2 s after its own advertise', async () => {
+    const { client, socket } = await connected(['clientPublish', 'connectionGraph', 'parameters']);
+    client.ensureAdvertised('/cmd_in', 'std_msgs/msg/Bool');
+    await rebuildAndSettle(socket, { pubs: { '/cmd_in': [BRIDGE, '/teleop_twist_keyboard'] } });
+
+    // The bridge is too busy to answer, so the new type is advertised 2.1 s
+    // after the call, and the bridge is on no side of the topic right then.
+    client.ensureAdvertised('/cmd_in', 'std_msgs/msg/Float32');
+    await vi.advanceTimersByTimeAsync(2_150);
+    const answer = await ask(client, socket, ['/cmd_in'], {
+      pubs: { '/cmd_in': ['/teleop_twist_keyboard'] },
+    });
+
+    expect(answer).toEqual([{ topic: '/cmd_in', publishers: null, subscribers: null }]);
+  });
+
   it('a lookup queued behind one on a lost connection rejects, never answers from the next', async () => {
     const { client, socket } = await connected();
     client.subscribe('/scan', () => {});

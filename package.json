@@ -1,13 +1,14 @@
 {
   "name": "ros-mobile-bridge",
-  "version": "0.1.22",
-  "description": "Protocol adapters for connecting JavaScript and TypeScript runtimes to ROS 2 robots. Foxglove WebSocket and rosbridge over a single IProtocolClient interface; runs in React Native, browsers, Node.js, and Electron from the same build.",
+  "version": "0.1.23-rc.1",
+  "description": "Protocol adapters for connecting JavaScript and TypeScript runtimes to ROS 2 robots. Foxglove WebSocket, rosbridge and Zenoh over a single IProtocolClient interface; runs in React Native, browsers, Node.js, and Electron from the same build.",
   "keywords": [
     "ros",
     "ros2",
     "robotics",
     "foxglove",
     "rosbridge",
+    "zenoh",
     "websocket",
     "react-native",
     "mobile",

@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { FoxgloveClient } from '../src/FoxgloveClient';
 import type { RosMessage } from '../src/types';
 import {
+  CLOSE_QUIET_MS,
   installMockWebSocket,
   foxgloveMessageDataFrame,
   type MockWebSocketHandle,
@@ -141,16 +142,24 @@ describe('FoxgloveClient — dispatchMode', () => {
     const received: RosMessage[] = [];
     client.subscribe('/raw', (m) => received.push(m), {
       dispatchMode: 'latest-only',
+      maxFrequency: 1,
       disableAdaptive: true,
     });
 
+    socket.simulateMessage(foxgloveMessageDataFrame(1, 0n, framePayload(0xf5)));
+    vi.advanceTimersByTime(1);
+    expect(received).toHaveLength(1);
+
+    // Gated by the 1 Hz cap, so its drain is due well after the close: the
+    // connection is still live while disconnect() waits and delivers what
+    // comes due inside it, but this frame is not due until it is gone.
     socket.simulateMessage(foxgloveMessageDataFrame(1, 0n, framePayload(0xf6)));
-    expect(received).toHaveLength(0);
+    const teardown = client.disconnect();
+    await vi.advanceTimersByTimeAsync(CLOSE_QUIET_MS);
+    await teardown;
+    await vi.advanceTimersByTimeAsync(2_000);
 
-    await client.disconnect();
-    vi.runOnlyPendingTimers();
-
-    expect(received).toHaveLength(0);
+    expect(received).toHaveLength(1);
   });
 
   it('latest-only delivers the last frame of a burst after the topic falls silent', async () => {

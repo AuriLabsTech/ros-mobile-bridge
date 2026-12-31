@@ -101,7 +101,7 @@ describe('advertised-schema corpus round-trip', () => {
             );
           }
 
-          client.disconnect();
+          await client.disconnect();
         });
 
         it(`round-trips a ${svc.type} response through the client's decoder`, async () => {
@@ -154,7 +154,7 @@ describe('advertised-schema corpus round-trip', () => {
             );
           }
 
-          client.disconnect();
+          await client.disconnect();
         });
       }
     });

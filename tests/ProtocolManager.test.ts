@@ -183,8 +183,9 @@ describe('ProtocolManager', () => {
   });
 
   it('the bridge clients ignore domainId and report no domain', () => {
-    const manager = new ProtocolManager();
     for (const protocol of ['foxglove-ws', 'rosbridge'] as const) {
+      // One manager each: a second connect() on one first cancels the other.
+      const manager = new ProtocolManager();
       void manager.connect({ protocol, host: 'robot.local', domainId: -1 }).catch(() => {
         /* the handshake never completes in this test */
       });

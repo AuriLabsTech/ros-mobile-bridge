@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Benjamín Arratia
 
-import type { ProtocolType } from './types';
+import type { DiscoveryUnavailableReason, ProtocolType } from './types';
 
 /** The protocol a mismatch resolved to, or `'unknown'` when only the negative is known. */
 export type DetectedProtocol = ProtocolType | 'unknown';
@@ -353,6 +353,44 @@ export class ParameterServiceError extends Error {
 }
 
 /**
+ * Rejection carried by `getActionNames()` when the client cannot read the
+ * robot's list of actions, so that an empty array is never a failed read.
+ *
+ * `reason` is a {@link DiscoveryUnavailableReason}, each with its own remedy;
+ * branch with a default case. `message` names the remedy. `cause` holds the
+ * underlying error when there was one. `name` is
+ * `'DiscoveryUnavailableError'`, so code can match on it where `instanceof`
+ * fails because two copies of this package were bundled.
+ *
+ * @example
+ * ```ts
+ * try {
+ *   showPicker(await client.getActionNames());
+ * } catch (err) {
+ *   if (err instanceof DiscoveryUnavailableError && err.reason === 'not-offered') {
+ *     // For example a Foxglove bridge at its default settings, which hides actions.
+ *   }
+ * }
+ * ```
+ */
+export class DiscoveryUnavailableError extends Error {
+  /** Why the list cannot be read. Branch with a default case. */
+  readonly reason: DiscoveryUnavailableReason;
+
+  /** The error that led here, when there was one. */
+  readonly cause: unknown;
+
+  constructor(reason: DiscoveryUnavailableReason, message: string, cause?: unknown) {
+    super(message);
+    this.name = 'DiscoveryUnavailableError';
+    this.reason = reason;
+    this.cause = cause;
+    // Keep `instanceof` working when the class is transpiled to an older target.
+    Object.setPrototypeOf(this, DiscoveryUnavailableError.prototype);
+  }
+}
+
+/**
  * Raised when a client is pointed at a server that speaks a different protocol
  * than the client is configured for (for example, the rosbridge client aimed at
  * a Foxglove WebSocket server, or vice versa).
@@ -371,8 +409,9 @@ export class ParameterServiceError extends Error {
  * A server that refuses the WebSocket itself is not reported this way. The
  * Foxglove servers refuse a socket that does not ask for their subprotocol (the
  * Zenoh client's), and a Zenoh router refuses one that does (the Foxglove
- * client's). A browser or React Native reports such a refusal the same way as an
- * unreachable server, so `connect()` rejects with a plain `Error`.
+ * client's). A browser reports such a refusal the same way as an unreachable
+ * server, and the client does not tell the two apart on any runtime, so
+ * `connect()` rejects with a plain `Error`.
  *
  * Either way it is also retrievable through `getLastError()`, so a consumer can
  * branch on `instanceof ProtocolMismatchError` in one place. The two carrier
@@ -427,7 +466,10 @@ export class ProtocolMismatchError extends Error {
  * `time` tick), and again after a disconnect, after this device slept, after
  * 10 s with no message from the server, and after a message whose timestamp
  * is far behind, until the next on-time one; `getRobotTimeStatus()` lists
- * each case. On
+ * each case. On Zenoh the same rules apply to the messages of the topics you
+ * subscribe to, and it is unknown too until the robot's graph is read. While
+ * the robot runs on simulated time, only `/clock` messages count there, so
+ * subscribe to `/clock`. On
  * rosbridge it is never unknown: the bridge stamps the field itself.
  */
 export class RobotTimeUnknownError extends Error {

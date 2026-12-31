@@ -298,15 +298,41 @@ export function foxgloveMessageDataFrame(
   return buffer;
 }
 
-/** Disconnect a client while fake timers are active. rosbridge's
- *  `disconnect()` waits on a teardown fence the mock never answers, so the
- *  clock is advanced past it instead of letting the test hang. */
+/** How long after its announcement a topic's first message waits on both
+ *  bridge clients (ADR 0042). Written here rather than imported from the
+ *  client, so a changed wait turns the tests that count it red. */
+export const FIRST_MESSAGE_WAIT_MS = 150;
+
+/** How long Foxglove's `disconnect()` waits before the close on a server that
+ *  did not list the `parameters` capability, which cannot be asked (ADR 0042). */
+export const CLOSE_QUIET_MS = 20;
+
+/** Disconnect a client while fake timers are active. On both bridges
+ *  `disconnect()` waits before it closes: for the server's answer, which the
+ *  mock never sends, or for a short timer on a Foxglove server that cannot be
+ *  asked. The clock is advanced past either instead of letting the test hang.
+ *  It moves 5 s, so a test about what is still armed or due after the close
+ *  advances by the wait itself instead. */
 export async function disconnectUnderFakeTimers(client: {
   disconnect(): Promise<void>;
 }): Promise<void> {
   const done = client.disconnect();
   await vi.advanceTimersByTimeAsync(5_000);
   await done;
+}
+
+/** Advertise `topics` (name to type) and let their first-message wait pass, so
+ *  the next publish on each is written, or queued in the outbox, at once. For
+ *  a test on real timers: it fakes them only for the wait. Under fake timers,
+ *  call `ensureAdvertised()` and advance by `FIRST_MESSAGE_WAIT_MS`. */
+export async function advertiseAhead(
+  client: { ensureAdvertised(topic: string, schemaName: string): void },
+  topics: Record<string, string>,
+): Promise<void> {
+  await withFakeTimers(async () => {
+    for (const [topic, type] of Object.entries(topics)) client.ensureAdvertised(topic, type);
+    await vi.advanceTimersByTimeAsync(FIRST_MESSAGE_WAIT_MS);
+  });
 }
 
 /** Advance fake timers through reconnect `attempt`'s backoff as the

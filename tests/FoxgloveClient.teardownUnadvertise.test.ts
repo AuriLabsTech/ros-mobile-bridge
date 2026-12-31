@@ -31,10 +31,13 @@
  * hygiene bug. Do not let a future edit trade the first for the second.
  */
 
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { FoxgloveClient } from '../src/FoxgloveClient';
 import {
+  disconnectUnderFakeTimers,
+  FIRST_MESSAGE_WAIT_MS,
   installMockWebSocket,
+  withFakeTimers,
   type MockWebSocketHandle,
   type MockWebSocket,
 } from './_helpers/mock-websocket';
@@ -110,31 +113,34 @@ describe('FoxgloveClient — teardown unadvertises before closing', () => {
     // the synchronous `controlOutbox.flush('all')` that runs before
     // `cleanup()`. A binary MESSAGE_DATA frame on the wire ahead of the
     // unadvertise is what that ordering looks like from outside.
-    const { client, socket } = await connected();
-    // Advertised up front so the zero is not a first publish, which takes a
-    // separate held path instead of the outbox.
-    client.ensureAdvertised('/cmd_vel', TWIST);
-    client.publish(
-      '/cmd_vel',
-      TWIST,
-      { linear: { x: 0, y: 0, z: 0 }, angular: { x: 0, y: 0, z: 0 } },
-      {
-        priority: 'control',
-      },
-    );
+    await withFakeTimers(async () => {
+      const { client, socket } = await connected();
+      // Announced long enough ago that the zero is not a first message, which
+      // waits apart from the outbox.
+      client.ensureAdvertised('/cmd_vel', TWIST);
+      await vi.advanceTimersByTimeAsync(FIRST_MESSAGE_WAIT_MS);
+      client.publish(
+        '/cmd_vel',
+        TWIST,
+        { linear: { x: 0, y: 0, z: 0 }, angular: { x: 0, y: 0, z: 0 } },
+        {
+          priority: 'control',
+        },
+      );
 
-    const before = socket.sentMessages.length;
-    await client.disconnect();
-    const after = socket.sentMessages.slice(before);
+      const before = socket.sentMessages.length;
+      await disconnectUnderFakeTimers(client);
+      const after = socket.sentMessages.slice(before);
 
-    const firstBinary = after.findIndex((m) => typeof m !== 'string');
-    const firstUnadvertise = after.findIndex(
-      (m) => typeof m === 'string' && m.includes('"unadvertise"'),
-    );
+      const firstBinary = after.findIndex((m) => typeof m !== 'string');
+      const firstUnadvertise = after.findIndex(
+        (m) => typeof m === 'string' && m.includes('"unadvertise"'),
+      );
 
-    expect(firstBinary).toBeGreaterThanOrEqual(0);
-    expect(firstUnadvertise).toBeGreaterThanOrEqual(0);
-    expect(firstBinary).toBeLessThan(firstUnadvertise);
+      expect(firstBinary).toBeGreaterThanOrEqual(0);
+      expect(firstUnadvertise).toBeGreaterThanOrEqual(0);
+      expect(firstBinary).toBeLessThan(firstUnadvertise);
+    });
   });
 
   it('sends nothing when no channel was ever advertised', async () => {
@@ -144,21 +150,24 @@ describe('FoxgloveClient — teardown unadvertises before closing', () => {
   });
 
   it('does not re-unadvertise a channel the consumer already released', async () => {
-    // `unadvertise(topic)` drops the topic from the advertised set before
-    // sending its own single-id frame, so a widget that unmounts first is
-    // simply no longer in the set the teardown reads.
-    const { client, socket } = await connected();
-    client.ensureAdvertised('/cmd_vel', TWIST);
-    client.ensureAdvertised('/robot_2/cmd_vel', TWIST);
-    const ids = advertisedIds(socket);
+    // `unadvertise(topic)` writes its own single-id frame a second later and
+    // drops the topic from the advertised set then, so a widget that unmounted
+    // before that is simply no longer in the set the teardown reads.
+    await withFakeTimers(async () => {
+      const { client, socket } = await connected();
+      client.ensureAdvertised('/cmd_vel', TWIST);
+      client.ensureAdvertised('/robot_2/cmd_vel', TWIST);
+      const ids = advertisedIds(socket);
 
-    client.unadvertise('/cmd_vel');
-    await client.disconnect();
+      client.unadvertise('/cmd_vel');
+      await vi.advanceTimersByTimeAsync(1_000);
+      await disconnectUnderFakeTimers(client);
 
-    const frames = unadvertises(socket);
-    expect(frames).toHaveLength(2);
-    expect(frames[0]!.channelIds).toEqual([ids[0]]);
-    expect(frames[1]!.channelIds).toEqual([ids[1]]);
+      const frames = unadvertises(socket);
+      expect(frames).toHaveLength(2);
+      expect(frames[0]!.channelIds).toEqual([ids[0]]);
+      expect(frames[1]!.channelIds).toEqual([ids[1]]);
+    });
   });
 
   it('sends nothing when the socket is already gone', async () => {
