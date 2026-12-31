@@ -235,6 +235,298 @@ describe('subscribe: pending until the graph shows a publisher', () => {
     expect(router.sentText()).not.toContain(`${DOMAIN}/chatter/*/*`);
   });
 
+  describe('a topic with two types, and an app that names one (ADR 0030 decision 14)', () => {
+    const INT32_KEY = `${DOMAIN}/chatter/${INT32_DDS}/${INT32_HASH}`;
+    const twoTypes = [
+      nodeToken(node()),
+      endpoint('publisher', '/chatter'),
+      endpoint('publisher', '/chatter', INT32_DDS, INT32_HASH, 'dd'),
+    ];
+
+    it.each(['std_msgs/msg/String', 'std_msgs/String'])(
+      'delivers the named type (%s) and nothing of the other',
+      async (schemaName) => {
+        const { c, warnings } = client({ schemaTexts: SCHEMA_TEXTS });
+        const router = await connected(c);
+        router.snapshot(...twoTypes);
+        const got: RosMessage[] = [];
+        c.subscribe('/chatter', (m) => got.push(m), { schemaName, disableAdaptive: true });
+        expect(c.getSubscriptionState('/chatter')).toBe('active');
+        router.put(INT32_KEY, new Uint8Array([0, 1, 0, 0, 7, 0, 0, 0]));
+        router.put(DATA_KEY, hello('mine'));
+        expect(got.map((m) => [m.schemaName, m.data])).toEqual([
+          ['std_msgs/msg/String', { data: 'mine' }],
+        ]);
+        expect(warnings).toEqual([]);
+      },
+    );
+
+    it('turns a waiting subscription active when a later subscribe names a type', async () => {
+      const { c } = client({ schemaTexts: SCHEMA_TEXTS });
+      const router = await connected(c);
+      router.snapshot(...twoTypes);
+      c.subscribe('/chatter', () => {});
+      expect(c.getSubscriptionState('/chatter')).toBe('pending');
+      c.subscribe('/chatter', () => {}, { schemaName: 'std_msgs/msg/String' });
+      expect(c.getSubscriptionState('/chatter')).toBe('active');
+    });
+
+    it('stays on the named type when a publisher of another type appears', async () => {
+      const { c } = client({ schemaTexts: SCHEMA_TEXTS });
+      const router = await connected(c);
+      router.snapshot(nodeToken(node()), endpoint('publisher', '/chatter'));
+      c.subscribe('/chatter', () => {}, { schemaName: 'std_msgs/msg/String' });
+      router.declare(9, endpoint('publisher', '/chatter', INT32_DDS, INT32_HASH, 'dd'));
+      expect(c.getSubscriptionState('/chatter')).toBe('active');
+    });
+
+    it('asks only the named type for its history', async () => {
+      const { c } = client({ schemaTexts: SCHEMA_TEXTS });
+      const router = await connected(c);
+      router.snapshot(
+        nodeToken(node()),
+        latched('aa', 1),
+        endpoint('publisher', '/chatter', INT32_DDS, INT32_HASH, 'dd', {
+          durability: 'transient-local',
+          depth: 1,
+        }),
+      );
+      c.subscribe('/chatter', () => {}, { schemaName: 'std_msgs/msg/String' });
+      const sent = router.sentText();
+      expect(sent).toContain(`${DATA_KEY}/@adv/**`);
+      expect(sent).not.toContain(`${INT32_KEY}/@adv`);
+    });
+
+    it('keeps the first type named when a second subscribe names the other, with a warning', async () => {
+      const { c, warnings } = client({ schemaTexts: SCHEMA_TEXTS });
+      const router = await connected(c);
+      router.snapshot(...twoTypes);
+      const got: RosMessage[] = [];
+      c.subscribe('/chatter', (m) => got.push(m), {
+        schemaName: 'std_msgs/msg/String',
+        disableAdaptive: true,
+      });
+      c.subscribe('/chatter', () => {}, { schemaName: 'std_msgs/msg/Int32' });
+      router.put(DATA_KEY, hello('still mine'));
+      expect(got.map((m) => m.data)).toEqual([{ data: 'still mine' }]);
+      expect(warnings.filter((w) => w.includes('std_msgs/msg/Int32'))).toHaveLength(1);
+    });
+
+    it('keeps the first type named when both subscribes come before the graph, with a warning', async () => {
+      const { c, warnings } = client({ schemaTexts: SCHEMA_TEXTS });
+      const router = await connected(c);
+      const got: RosMessage[] = [];
+      c.subscribe('/chatter', (m) => got.push(m), {
+        schemaName: 'std_msgs/msg/String',
+        disableAdaptive: true,
+      });
+      c.subscribe('/chatter', () => {}, { schemaName: 'std_msgs/msg/Int32' });
+      router.snapshot(...twoTypes);
+      router.put(INT32_KEY, new Uint8Array([0, 1, 0, 0, 7, 0, 0, 0]));
+      router.put(DATA_KEY, hello('mine'));
+      expect(got.map((m) => m.schemaName)).toEqual(['std_msgs/msg/String']);
+      expect(warnings.filter((w) => w.includes('std_msgs/msg/Int32'))).toHaveLength(1);
+    });
+
+    it('keeps a type in use when a later subscribe names another, with a warning', async () => {
+      const { c, warnings } = client({ schemaTexts: SCHEMA_TEXTS });
+      const router = await connected(c);
+      router.snapshot(nodeToken(node()), endpoint('publisher', '/chatter'));
+      const got: RosMessage[] = [];
+      c.subscribe('/chatter', (m) => got.push(m), { disableAdaptive: true });
+      c.subscribe('/chatter', () => {}, { schemaName: 'std_msgs/msg/Int32' });
+      router.declare(9, endpoint('publisher', '/chatter', INT32_DDS, INT32_HASH, 'dd'));
+      router.put(INT32_KEY, new Uint8Array([0, 1, 0, 0, 7, 0, 0, 0]));
+      router.put(DATA_KEY, hello('mine'));
+      expect(got.map((m) => m.schemaName)).toEqual(['std_msgs/msg/String']);
+      expect(warnings.filter((w) => w.includes('std_msgs/msg/Int32'))).toHaveLength(1);
+      // Its publisher gone, the named type is the one left.
+      router.undeclare(101);
+      router.put(INT32_KEY, new Uint8Array([0, 1, 0, 0, 7, 0, 0, 0]));
+      expect(got.map((m) => m.schemaName)).toEqual(['std_msgs/msg/String', 'std_msgs/msg/Int32']);
+    });
+
+    it('moves to the type its opening subscribe named once that has a publisher', async () => {
+      const { c } = client({ schemaTexts: SCHEMA_TEXTS });
+      const router = await connected(c);
+      router.snapshot(nodeToken(node()), endpoint('publisher', '/chatter'));
+      const got: RosMessage[] = [];
+      c.subscribe('/chatter', (m) => got.push(m), {
+        schemaName: 'std_msgs/msg/Int32',
+        disableAdaptive: true,
+      });
+      router.put(DATA_KEY, hello('first'));
+      router.declare(9, endpoint('publisher', '/chatter', INT32_DDS, INT32_HASH, 'dd'));
+      router.put(DATA_KEY, hello('no longer'));
+      router.put(INT32_KEY, new Uint8Array([0, 1, 0, 0, 7, 0, 0, 0]));
+      expect(got.map((m) => m.schemaName)).toEqual(['std_msgs/msg/String', 'std_msgs/msg/Int32']);
+    });
+
+    it('keeps a type in use that a later subscribe named, against the one its opening subscribe named', async () => {
+      const { c, warnings } = client({ schemaTexts: SCHEMA_TEXTS });
+      const router = await connected(c);
+      router.snapshot(nodeToken(node()), endpoint('publisher', '/chatter'));
+      c.subscribe('/chatter', () => {}, { schemaName: 'std_msgs/msg/Int32' });
+      const got: RosMessage[] = [];
+      c.subscribe('/chatter', (m) => got.push(m), {
+        schemaName: 'std_msgs/msg/String',
+        disableAdaptive: true,
+      });
+      router.declare(9, endpoint('publisher', '/chatter', INT32_DDS, INT32_HASH, 'dd'));
+      router.put(INT32_KEY, new Uint8Array([0, 1, 0, 0, 7, 0, 0, 0]));
+      router.put(DATA_KEY, hello('mine'));
+      expect(got.map((m) => m.schemaName)).toEqual(['std_msgs/msg/String']);
+      expect(warnings.at(-1)).toContain('std_msgs/msg/String, not std_msgs/msg/Int32');
+    });
+
+    it('holds a type in use that a later subscribe names, while its publisher is away', async () => {
+      const { c } = client({ schemaTexts: SCHEMA_TEXTS });
+      const router = await connected(c);
+      router.snapshot(nodeToken(node()), endpoint('publisher', '/chatter'));
+      c.subscribe('/chatter', () => {});
+      c.subscribe('/chatter', () => {}, { schemaName: 'std_msgs/msg/String' });
+      router.declare(9, endpoint('publisher', '/chatter', INT32_DDS, INT32_HASH, 'dd'));
+      router.undeclare(101);
+      expect(c.getSubscriptionState('/chatter')).toBe('pending');
+    });
+
+    it('warns once while the publishers of the named type disagree on its hash', async () => {
+      const { c, warnings } = client({ schemaTexts: SCHEMA_TEXTS });
+      const router = await connected(c);
+      const otherHash = `RIHS01_${'a'.repeat(64)}`;
+      router.snapshot(...twoTypes, endpoint('publisher', '/chatter', STRING_DDS, otherHash, 'ee'));
+      c.subscribe('/chatter', () => {}, { schemaName: 'std_msgs/msg/String' });
+      router.declare(9, endpoint('publisher', '/chatter', STRING_DDS, STRING_HASH, 'ff'));
+      expect(c.getSubscriptionState('/chatter')).toBe('pending');
+      expect(warnings.filter((w) => w.includes('different types'))).toHaveLength(1);
+    });
+
+    it('still waits when no publisher has the named type', async () => {
+      const { c, warnings } = client();
+      const router = await connected(c);
+      router.snapshot(...twoTypes);
+      c.subscribe('/chatter', () => {}, { schemaName: 'std_msgs/msg/Bool' });
+      expect(c.getSubscriptionState('/chatter')).toBe('pending');
+      expect(warnings.filter((w) => w.includes('different types'))).toHaveLength(1);
+    });
+
+    it('waits, and delivers nothing of the other type, while the named publisher is away', async () => {
+      const { c } = client({ schemaTexts: SCHEMA_TEXTS });
+      const router = await connected(c);
+      router.snapshot(...twoTypes);
+      const got: RosMessage[] = [];
+      c.subscribe('/chatter', (m) => got.push(m), {
+        schemaName: 'std_msgs/msg/String',
+        disableAdaptive: true,
+      });
+      router.undeclare(101);
+      expect(c.getSubscriptionState('/chatter')).toBe('pending');
+      router.put(INT32_KEY, new Uint8Array([0, 1, 0, 0, 7, 0, 0, 0]));
+      expect(got).toEqual([]);
+      router.declare(9, endpoint('publisher', '/chatter'));
+      expect(c.getSubscriptionState('/chatter')).toBe('active');
+      router.put(DATA_KEY, hello('back'));
+      expect(got.map((m) => m.data)).toEqual([{ data: 'back' }]);
+    });
+
+    it('takes a later name over a first one no publisher has', async () => {
+      const { c, warnings } = client({ schemaTexts: SCHEMA_TEXTS });
+      const router = await connected(c);
+      router.snapshot(...twoTypes);
+      c.subscribe('/chatter', () => {}, { schemaName: 'std_msgs/msg/Bool' });
+      c.subscribe('/chatter', () => {}, { schemaName: 'std_msgs/msg/String' });
+      expect(c.getSubscriptionState('/chatter')).toBe('active');
+      expect(warnings.at(-1)).toContain('std_msgs/msg/String, not std_msgs/msg/Bool');
+    });
+
+    it('takes the type the publishers agree on over a wrong name', async () => {
+      const { c, warnings } = client({ schemaTexts: SCHEMA_TEXTS });
+      const router = await connected(c);
+      router.snapshot(nodeToken(node()), endpoint('publisher', '/chatter'));
+      const got: RosMessage[] = [];
+      c.subscribe('/chatter', (m) => got.push(m), {
+        schemaName: 'std_msgs/msg/Int32',
+        disableAdaptive: true,
+      });
+      router.put(DATA_KEY, hello('theirs'));
+      router.declare(9, endpoint('publisher', '/chatter', STRING_DDS, STRING_HASH, 'ee'));
+      expect(got.map((m) => m.schemaName)).toEqual(['std_msgs/msg/String']);
+      // Once, naming both.
+      const told = warnings.filter((w) => w.includes('std_msgs/msg/Int32'));
+      expect(told).toHaveLength(1);
+      expect(told[0]).toContain('std_msgs/msg/String');
+    });
+
+    it('forgets the type its opening subscribe named once that callback is removed', async () => {
+      const { c } = client({ schemaTexts: SCHEMA_TEXTS });
+      const router = await connected(c);
+      router.snapshot(nodeToken(node()), endpoint('publisher', '/chatter'));
+      const removeOpener = c.subscribe('/chatter', () => {}, { schemaName: 'std_msgs/msg/Int32' });
+      const got: RosMessage[] = [];
+      c.subscribe('/chatter', (m) => got.push(m), { disableAdaptive: true });
+      removeOpener();
+      router.declare(9, endpoint('publisher', '/chatter', INT32_DDS, INT32_HASH, 'dd'));
+      router.put(INT32_KEY, new Uint8Array([0, 1, 0, 0, 7, 0, 0, 0]));
+      router.put(DATA_KEY, hello('mine'));
+      expect(got.map((m) => m.schemaName)).toEqual(['std_msgs/msg/String']);
+    });
+
+    it('stops waiting for a named type when the callback that named it is removed', async () => {
+      const { c } = client({ schemaTexts: SCHEMA_TEXTS });
+      const router = await connected(c);
+      router.snapshot(...twoTypes);
+      const removeNamer = c.subscribe('/chatter', () => {}, { schemaName: 'std_msgs/msg/String' });
+      const got: RosMessage[] = [];
+      c.subscribe('/chatter', (m) => got.push(m), { disableAdaptive: true });
+      router.undeclare(101);
+      router.put(INT32_KEY, new Uint8Array([0, 1, 0, 0, 7, 0, 0, 0]));
+      expect(got).toEqual([]);
+      // No graph change follows: the removal alone settles the topic again.
+      removeNamer();
+      router.put(INT32_KEY, new Uint8Array([0, 1, 0, 0, 8, 0, 0, 0]));
+      expect(got.map((m) => m.schemaName)).toEqual(['std_msgs/msg/Int32']);
+    });
+
+    it('keeps a type in use when the callback that named it is removed', async () => {
+      const { c } = client({ schemaTexts: SCHEMA_TEXTS });
+      const router = await connected(c);
+      router.snapshot(...twoTypes);
+      const removeNamer = c.subscribe('/chatter', () => {}, { schemaName: 'std_msgs/msg/String' });
+      const got: RosMessage[] = [];
+      c.subscribe('/chatter', (m) => got.push(m), { disableAdaptive: true });
+      removeNamer();
+      router.put(INT32_KEY, new Uint8Array([0, 1, 0, 0, 7, 0, 0, 0]));
+      router.put(DATA_KEY, hello('mine'));
+      expect(got.map((m) => m.schemaName)).toEqual(['std_msgs/msg/String']);
+    });
+
+    it('takes the options of the latest subscribe when one callback subscribes twice', async () => {
+      const { c } = client({ schemaTexts: SCHEMA_TEXTS });
+      const router = await connected(c);
+      router.snapshot(nodeToken(node()), endpoint('publisher', '/chatter'));
+      const got: RosMessage[] = [];
+      const onMessage = (m: RosMessage): void => void got.push(m);
+      c.subscribe('/chatter', onMessage, { schemaName: 'std_msgs/msg/Int32' });
+      c.subscribe('/chatter', onMessage, { disableAdaptive: true });
+      router.declare(9, endpoint('publisher', '/chatter', INT32_DDS, INT32_HASH, 'dd'));
+      router.put(DATA_KEY, hello('mine'));
+      expect(got.map((m) => m.schemaName)).toEqual(['std_msgs/msg/String']);
+    });
+
+    it('waits when a second publisher of the type in use has another type hash, named or not', async () => {
+      const { c } = client({ schemaTexts: SCHEMA_TEXTS });
+      const router = await connected(c);
+      router.snapshot(nodeToken(node()), endpoint('publisher', '/chatter'));
+      c.subscribe('/chatter', () => {});
+      expect(c.getSubscriptionState('/chatter')).toBe('active');
+      const otherHash = `RIHS01_${'a'.repeat(64)}`;
+      router.declare(9, endpoint('publisher', '/chatter', STRING_DDS, otherHash, 'ee'));
+      expect(c.getSubscriptionState('/chatter')).toBe('pending');
+      c.subscribe('/chatter', () => {}, { schemaName: 'std_msgs/msg/String' });
+      expect(c.getSubscriptionState('/chatter')).toBe('pending');
+    });
+  });
+
   it('redeclares its MS token when the publisher comes back with another type hash', async () => {
     const { c } = client();
     const router = await connected(c);
@@ -250,7 +542,7 @@ describe('subscribe: pending until the graph shows a publisher', () => {
     expect(router.sentText()).toContain(`${STRING_DDS}/${otherHash}/`);
   });
 
-  it('warns again when a settled disagreement comes back', async () => {
+  it('keeps the settled type when a disagreement comes back, and warns again', async () => {
     const { c, warnings } = client();
     const router = await connected(c);
     router.snapshot(
@@ -262,7 +554,7 @@ describe('subscribe: pending until the graph shows a publisher', () => {
     router.undeclare(102);
     expect(c.getSubscriptionState('/chatter')).toBe('active');
     router.declare(9, endpoint('publisher', '/chatter', INT32_DDS, INT32_HASH, 'dd'));
-    expect(c.getSubscriptionState('/chatter')).toBe('pending');
+    expect(c.getSubscriptionState('/chatter')).toBe('active');
     expect(warnings.filter((w) => w.includes('std_msgs/msg/Int32'))).toHaveLength(2);
   });
 });
@@ -447,6 +739,35 @@ describe('transient local (ADR 0033 decision 3)', () => {
     expect(c.getBreakerState('/chatter')).toBe('tripped_auto');
     await vi.advanceTimersByTimeAsync(31_000);
     expect(c.getBreakerState('/chatter')).toBe('half_open');
+    expect(router.sentText().split(HISTORY_KEY)).toHaveLength(3);
+  });
+
+  it('a topic that comes back from another type asks for its history again', async () => {
+    const { c } = client({ schemaTexts: SCHEMA_TEXTS });
+    const router = await connected(c);
+    router.snapshot(nodeToken(node()), latched('aa', 1));
+    const removeOpener = c.subscribe('/chatter', () => {}, { schemaName: 'std_msgs/msg/Int32' });
+    c.subscribe('/chatter', () => {});
+    expect(router.sentText().split(HISTORY_KEY)).toHaveLength(2);
+    // On Int32 now: a new latched String message would not be heard.
+    router.declare(9, endpoint('publisher', '/chatter', INT32_DDS, INT32_HASH, 'dd'));
+    expect(router.sentText()).toContain(INT32_DDS);
+    removeOpener();
+    router.undeclare(9);
+    expect(c.getSubscriptionState('/chatter')).toBe('active');
+    expect(router.sentText().split(HISTORY_KEY)).toHaveLength(3);
+  });
+
+  it('a topic that waited on a type hash disagreement asks for its history again', async () => {
+    const { c } = client({ schemaTexts: SCHEMA_TEXTS });
+    const router = await connected(c);
+    router.snapshot(nodeToken(node()), latched('aa', 1));
+    c.subscribe('/chatter', () => {});
+    const otherHash = `RIHS01_${'a'.repeat(64)}`;
+    router.declare(9, endpoint('publisher', '/chatter', STRING_DDS, otherHash, 'ee'));
+    expect(c.getSubscriptionState('/chatter')).toBe('pending');
+    router.undeclare(9);
+    expect(c.getSubscriptionState('/chatter')).toBe('active');
     expect(router.sentText().split(HISTORY_KEY)).toHaveLength(3);
   });
 

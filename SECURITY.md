@@ -32,7 +32,7 @@ A CVE is requested when applicable.
 
 - The `examples/` directory: those exist to demonstrate usage and are not part of the published package.
 - The test infrastructure (`tests/`, `tests/_helpers/`, `tests/integration/`, `tests/manual/`).
-- Third-party bridge software the library connects to (`foxglove_bridge`, `rosbridge_server`, future `zenoh-plugin-remote-api`). Report bridge issues to those projects directly.
+- Third-party software the library connects to (`foxglove_bridge`, `rosbridge_server`, and `rmw_zenohd`, the Zenoh router of `rmw_zenoh`). Report issues in it to those projects directly.
 - Vulnerabilities in transitive dependencies that do not affect this library's runtime behavior. Report those to the relevant upstream package.
 - Misconfigurations in the host application that consumes this library.
 

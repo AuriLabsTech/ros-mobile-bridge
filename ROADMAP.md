@@ -21,7 +21,7 @@ The `v0.1.x` series consolidates the first public release. Patch releases addres
 
 ## v0.2.0: Zenoh transport and interface freeze
 
-`v0.2.0` adds the third transport, then freezes `IProtocolClient`. Zenoh lands before the freeze on purpose: an interface checked against three working clients is safer than one that predicts what the third will need. The `ZenohClient` skeleton already exists in `src/ZenohClient.ts` as roadmap-as-code; this milestone lands the real implementation.
+`v0.2.0` adds the third transport, then freezes `IProtocolClient`. Zenoh lands before the freeze on purpose: an interface checked against three working clients is safer than one that predicts what the third will need. The client is `ZenohClient`, in `src/ZenohClient.ts`.
 
 **Deliverables:**
 

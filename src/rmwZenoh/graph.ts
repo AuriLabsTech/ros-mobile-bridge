@@ -13,7 +13,9 @@
  * them. A graph that is empty or ambiguous adopts a domain later, as soon as
  * the nodes are on exactly one. Once in use, the domain stays until
  * `reset({ keepDomain: false })`; nodes on any other domain are named in one
- * warning. This client's own tokens never count.
+ * warning. This client's own tokens never count, and neither do the nodes other
+ * apps on this library declare: a phone pinned to a domain has its node there
+ * whether or not a robot is.
  */
 
 import type { ServiceInfo, TopicEndpoints, TopicInfo } from '../types';
@@ -25,6 +27,16 @@ import {
   type HashForm,
 } from './keyExpr';
 
+/** The name of the node a client on this library declares in session `zid`. */
+export function clientNodeName(zid: string): string {
+  return `ros_mobile_bridge_${zid.slice(0, 8)}`;
+}
+
+/** Whether a node name is one {@link clientNodeName} gives. */
+function isClientNodeName(name: string): boolean {
+  return /^ros_mobile_bridge_[0-9a-f]{1,8}$/.test(name);
+}
+
 export interface RosGraphOptions {
   /** The domain to use; `undefined` detects it. */
   domainId?: number | undefined;
@@ -33,7 +45,7 @@ export interface RosGraphOptions {
 }
 
 export class RosGraph {
-  private readonly pinned: number | undefined;
+  private pinned: number | undefined;
   /**
    * Every Zenoh session id this client has used, lowercase hex. A dropped
    * session's tokens can stay at the router until its lease runs out, so the
@@ -53,6 +65,14 @@ export class RosGraph {
   constructor(options: RosGraphOptions) {
     this.pinned = options.domainId;
     this.warn = options.warn;
+  }
+
+  /**
+   * Pin the domain (`undefined` detects it), for a new connection: call it
+   * after `reset({ keepDomain: false })`, before any token arrives.
+   */
+  pin(domainId: number | undefined): void {
+    this.pinned = domainId;
   }
 
   /** Mark `zid` (lowercase hex) as one of this client's sessions: its tokens are its own. */
@@ -258,7 +278,9 @@ export class RosGraph {
   private evaluate(): void {
     if (!this.snapshotComplete) return;
     const domains = new Set<number>();
-    for (const e of this.entities.values()) domains.add(e.node.domainId);
+    for (const e of this.entities.values()) {
+      if (!isClientNodeName(e.node.name)) domains.add(e.node.domainId);
+    }
     const inUse = this.domainId();
     if (inUse === undefined) {
       if (domains.size === 1) {
@@ -267,7 +289,7 @@ export class RosGraph {
         this.ambiguityWarned = true;
         this.warn(
           `Nodes are on several ROS domains (${list(domains)}) behind this router, so none ` +
-            'is used.',
+            'is used. Pass domainId to connect() to choose one.',
         );
       }
       return;

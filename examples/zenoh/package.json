@@ -1,0 +1,16 @@
+{
+  "name": "ros-mobile-bridge-example-zenoh",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Minimal Zenoh example for ros-mobile-bridge: connect to an rmw_zenoh robot's router over WebSocket. Consumed by the CI example-smoke job.",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "start": "node src/index.mjs"
+  },
+  "dependencies": {
+    "ros-mobile-bridge": "*"
+  }
+}

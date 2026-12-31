@@ -202,6 +202,16 @@ describe('action discovery on Zenoh (ADR 0041)', () => {
     await expect(type).resolves.toBeNull();
   });
 
+  it('with the graph read but nodes on two domains, the list rejects naming domainId', async () => {
+    const { c } = client();
+    const router = await opened(c);
+    router.snapshot(nodeToken(node()), nodeToken({ ...node(), domainId: 77 }));
+    const names = c.getActionNames().catch((e: unknown) => e);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(String(await names)).toContain('domainId');
+    expect(String(await names)).not.toContain('did not arrive');
+  });
+
   it('servers that disagree on the type list the action once, with no type', async () => {
     const { c } = client();
     const other = 'other_robot::action::dds_::Count_SendGoal_';

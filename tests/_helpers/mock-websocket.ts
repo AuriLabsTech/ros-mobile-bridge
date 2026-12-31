@@ -24,7 +24,7 @@ export interface MockCloseEvent {
 }
 
 export interface MockMessageEvent {
-  data: string | ArrayBuffer;
+  data: string | ArrayBuffer | Blob;
 }
 
 type SocketHandler<E> = ((this: MockWebSocket, ev: E) => unknown) | null;
@@ -123,7 +123,11 @@ export class MockWebSocket {
   }
 
   simulateMessage(data: string | ArrayBuffer): void {
-    this.onmessage?.call(this, { data });
+    // A real socket hands a binary frame over as a Blob unless the client
+    // set `binaryType = 'arraybuffer'`; deliver what the client asked for.
+    const delivered =
+      typeof data !== 'string' && this.binaryType === 'blob' ? new Blob([data]) : data;
+    this.onmessage?.call(this, { data: delivered });
   }
 
   simulateClose(code = 1000, reason = ''): void {

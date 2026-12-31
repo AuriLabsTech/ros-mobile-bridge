@@ -3,6 +3,7 @@
 
 import { FoxgloveClient } from './FoxgloveClient';
 import { RosbridgeClient } from './RosbridgeClient';
+import { ZenohClient } from './ZenohClient';
 import type {
   ConnectOptions,
   ConnectionOptions,
@@ -85,17 +86,16 @@ export class ProtocolManager {
   /**
    * Create and connect a protocol client for the given options.
    *
-   * `connectOptions` is forwarded verbatim to the client's `connect` (see
+   * `connectOptions` is forwarded to the client's `connect` (see
    * `ConnectOptions.signal` for the cancellation contract). The signal is
    * checked before any side effect: a pre-aborted call rejects immediately
    * and leaves the currently active client connected and untouched.
+   * `options.domainId`, when set, is passed to the client as
+   * `ConnectOptions.domainId`, in place of the one in `connectOptions`.
    *
    * The manager holds one client. The active one is disconnected first, and
    * a `connect()` still in progress is cancelled: its promise rejects with an
    * `'AbortError'`, and the last call wins.
-   *
-   * For `protocol: 'zenoh'`, throws a clear "planned for v0.2.0" error:
-   * the v0.1.x releases do not ship a Zenoh implementation.
    */
   connect(options: ConnectionOptions, connectOptions?: ConnectOptions): Promise<IProtocolClient> {
     const signal = connectOptions?.signal;
@@ -199,7 +199,12 @@ export class ProtocolManager {
 
     attempt.client = client;
     try {
-      await client.connect(url, connectOptions);
+      await client.connect(
+        url,
+        options.domainId === undefined
+          ? connectOptions
+          : { ...connectOptions, domainId: options.domainId },
+      );
       // Cancelled in the moment between the client connecting and this line.
       this.assertCurrent(attempt);
     } catch (err) {
@@ -254,7 +259,7 @@ export class ProtocolManager {
       case 'rosbridge':
         return new RosbridgeClient(this.clientOptions);
       case 'zenoh':
-        throw new Error('Zenoh support is planned for v0.2.0');
+        return new ZenohClient(this.clientOptions);
       default: {
         const exhaustive: never = options.protocol;
         throw new Error(`Unknown protocol: ${String(exhaustive)}`);

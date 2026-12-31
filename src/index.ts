@@ -57,14 +57,12 @@ export type {
 } from './types';
 
 // Implementations.
-// ZenohClient is intentionally not exported in v0.1.x. ProtocolManager.connect
-// throws a "planned for v0.2.0" error for protocol 'zenoh', so the only path
-// to the stub is reading the source, which documents the v0.2.0 contract.
 export { FoxgloveClient } from './FoxgloveClient';
 export { RosbridgeClient } from './RosbridgeClient';
+export { ZenohClient } from './ZenohClient';
 
-// Typed errors. `ProtocolMismatchError` is surfaced on both transports when a
-// client is pointed at a server speaking the other protocol; consumers branch
+// Typed errors. `ProtocolMismatchError` is surfaced when a client is pointed
+// at a server speaking another protocol and the server says so; consumers branch
 // on `instanceof` and read `detectedProtocol` / `expectedProtocol`.
 // `ActionGoalError` is the rejection carried by `ActionGoalHandle.outcome`
 // when a dispatched goal has no lifecycle to report; branch on `reason` with

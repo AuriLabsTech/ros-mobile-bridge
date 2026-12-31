@@ -400,8 +400,18 @@ export class DiscoveryUnavailableError extends Error {
  * - **At connect time** (the Foxglove client never receives the `serverInfo`
  *   handshake): the `connect()` promise rejects with this error.
  * - **After connect resolves** (the rosbridge client opens with no handshake to
- *   validate, then receives a Foxglove-only frame): the status transitions to
- *   `'error'` and this error is exposed via `IProtocolClient.getLastError()`.
+ *   validate, then receives a Foxglove-only frame, or the binary close frame a
+ *   Zenoh router sends in answer to its first message): the status transitions
+ *   to `'error'` and this error is exposed via `IProtocolClient.getLastError()`.
+ *   The rosbridge client reads the robot's services as soon as it connects, so
+ *   a Zenoh router is found out within one round trip.
+ *
+ * A server that refuses the WebSocket itself is not reported this way. The
+ * Foxglove servers refuse a socket that does not ask for their subprotocol (the
+ * Zenoh client's), and a Zenoh router refuses one that does (the Foxglove
+ * client's). A browser reports such a refusal the same way as an unreachable
+ * server, and the client does not tell the two apart on any runtime, so
+ * `connect()` rejects with a plain `Error`.
  *
  * Either way it is also retrievable through `getLastError()`, so a consumer can
  * branch on `instanceof ProtocolMismatchError` in one place. The two carrier
@@ -456,7 +466,10 @@ export class ProtocolMismatchError extends Error {
  * `time` tick), and again after a disconnect, after this device slept, after
  * 10 s with no message from the server, and after a message whose timestamp
  * is far behind, until the next on-time one; `getRobotTimeStatus()` lists
- * each case. On
+ * each case. On Zenoh the same rules apply to the messages of the topics you
+ * subscribe to, and it is unknown too until the robot's graph is read. While
+ * the robot runs on simulated time, only `/clock` messages count there, so
+ * subscribe to `/clock`. On
  * rosbridge it is never unknown: the bridge stamps the field itself.
  */
 export class RobotTimeUnknownError extends Error {

@@ -596,8 +596,21 @@ describe('publish: before the graph is read', () => {
     const mine = warnings.filter((w) => w.includes('/a'));
     expect(mine).toHaveLength(1);
     expect(mine[0]).toContain('no ROS domain');
+    // Both the drop and the warning about domains say what settles it.
+    expect(mine[0]).toContain('domainId');
+    expect(warnings.find((w) => w.includes('several ROS domains (3, 4)'))).toContain('domainId');
     await vi.advanceTimersByTimeAsync(30_000);
     expect(warnings.filter((w) => w.includes('/a'))).toHaveLength(1);
+    expect(puts(router.ws)).toEqual([]);
+  });
+
+  it('a first view with no nodes drops what it held, and a node that joins later does not send it', async () => {
+    const { c, warnings } = client();
+    const router = await unread(c);
+    c.publish('/a', 'std_msgs/msg/String', { data: '1' });
+    router.snapshot();
+    expect(warnings.filter((w) => w.includes('/a'))).toHaveLength(1);
+    router.declare(9, nodeToken(node()));
     expect(puts(router.ws)).toEqual([]);
   });
 

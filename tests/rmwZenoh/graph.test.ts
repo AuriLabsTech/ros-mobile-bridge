@@ -120,6 +120,38 @@ describe('RosGraph: the domain (ADR 0030 decision 13)', () => {
     expect(g.domainId()).toBe(3);
   });
 
+  describe('another app on this library declares its node behind the same router', () => {
+    /** What such a client declares on `domain`: its node and a subscription. */
+    const phone = (domain: number): string[] => {
+      const n = node(domain, 'ab12cd34ab12cd34', 'ros_mobile_bridge_ab12cd34');
+      return [nodeToken(n), endpoint(n, 'subscriber', '/chatter')];
+    };
+
+    it('does not make the domain ambiguous', () => {
+      const { g, warnings } = graph();
+      for (const t of [...talker(3), ...phone(4)]) g.declare(t);
+      g.snapshotDone();
+      expect(g.domainId()).toBe(3);
+      expect(warnings).toEqual([]);
+    });
+
+    it('is not adopted while the robot still boots', () => {
+      const { g } = graph();
+      for (const t of phone(4)) g.declare(t);
+      g.snapshotDone();
+      expect(g.domainId()).toBeUndefined();
+      for (const t of talker(3)) g.declare(t);
+      expect(g.domainId()).toBe(3);
+    });
+
+    it('still shows among the subscribers of the domain in use', () => {
+      const { g } = graph();
+      for (const t of [...talker(3), ...phone(3)]) g.declare(t);
+      g.snapshotDone();
+      expect(g.endpoints(['/chatter'])![0]!.subscribers).toEqual(['/ros_mobile_bridge_ab12cd34']);
+    });
+  });
+
   it('a reconnect keeps the domain in use; a new connection detects again', () => {
     const { g } = graph();
     for (const t of talker(3)) g.declare(t);
@@ -140,6 +172,24 @@ describe('RosGraph: the domain (ADR 0030 decision 13)', () => {
     const { g } = graph(17);
     g.reset({ keepDomain: false });
     expect(g.domainId()).toBe(17);
+  });
+
+  it('pin() sets the domain for the next connection; pin(undefined) detects again', () => {
+    const { g, warnings } = graph();
+    g.pin(4);
+    expect(g.domainId()).toBe(4);
+    for (const t of [...talker(3), ...talker(4, '/b', 'bb')]) g.declare(t);
+    g.snapshotDone();
+    expect(g.domainId()).toBe(4);
+    expect(warnings).toEqual([
+      'Nodes on ROS domain 3 are behind this router; this connection stays on domain 4.',
+    ]);
+    g.reset({ keepDomain: false });
+    g.pin(undefined);
+    expect(g.domainId()).toBeUndefined();
+    for (const t of talker(3)) g.declare(t);
+    g.snapshotDone();
+    expect(g.domainId()).toBe(3);
   });
 });
 

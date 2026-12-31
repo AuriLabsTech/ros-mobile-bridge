@@ -354,7 +354,7 @@ describe('getLinkBacklogMs', () => {
     expect(client.getLinkBacklogMs()).toBeNull();
   });
 
-  it('Zenoh skeleton: null', () => {
+  it('Zenoh before connect(): null', () => {
     expect(new ZenohClient().getLinkBacklogMs()).toBeNull();
   });
 });

@@ -176,6 +176,21 @@ export function encodeClose(reason: number): Uint8Array {
     .finish();
 }
 
+/**
+ * Whether `bytes` is one whole Zenoh CLOSE with no extensions and a reason
+ * from `CLOSE_REASON`: the frame a Zenoh router sends over WebSocket when the
+ * first frame it reads is not Zenoh (measured: `03 02`, reason INVALID, on
+ * `rmw_zenohd` with Zenoh 1.10.1). Strict on purpose: another client uses it
+ * to tell a Zenoh router from its own server, so anything looser would claim
+ * Zenoh on bytes that only happen to start with 0x03.
+ */
+export function isZenohCloseFrame(bytes: Uint8Array): boolean {
+  if (bytes.length !== 2) return false;
+  const header = bytes[0]!;
+  if ((header & ~FLAG_CLOSE_SESSION) !== ID.CLOSE) return false;
+  return bytes[1]! <= CLOSE_REASON.CONNECTION_TO_SELF;
+}
+
 /** A KEEP_ALIVE: the header byte alone. */
 export function encodeKeepAlive(): Uint8Array {
   return Uint8Array.of(ID.KEEP_ALIVE);

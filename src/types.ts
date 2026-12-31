@@ -4,7 +4,7 @@
 /**
  * Public type contracts for ros-mobile-bridge.
  *
- * Every protocol client (Foxglove WS, rosbridge, future Zenoh) implements
+ * Every protocol client (Foxglove WS, rosbridge, Zenoh) implements
  * IProtocolClient. Consumer code should program against this interface and
  * pick the transport at runtime via ProtocolManager.
  */
@@ -95,11 +95,16 @@ export interface RosMessage {
    * - **rosbridge:** this device's own clock (`Date.now()`) when the frame
    *   arrived, before any rate cap held it. rosbridge's JSON frames carry no
    *   server timestamp.
+   * - **Zenoh:** the Zenoh timestamp the message carries. It is put on by
+   *   the robot side (its router, or the program that published), from that
+   *   computer's clock. The stored messages a new subscription receives
+   *   first keep their original time. Only a message that arrives without a
+   *   Zenoh timestamp gets this device's clock instead.
    *
-   * So the two clocks differ: the robot's on Foxglove WebSocket, this
+   * So the clocks differ: the robot's on Foxglove WebSocket and Zenoh, this
    * device's on rosbridge. Do not subtract one from the other, and do not
    * read `Date.now()` minus this value as network delay on Foxglove
-   * WebSocket: the two clocks are not synchronised. For the time a message
+   * WebSocket or Zenoh: the two clocks are not synchronised. For the time a message
    * was produced, read its `header.stamp` when its type has one.
    */
   receiveTime: {
@@ -139,6 +144,9 @@ export type TopicSource = 'robot' | 'app';
  * - rosbridge: the answer of the robot's `/rosapi/topics` service, asked on
  *   connect, on the `discoveryRefreshMs` timer, and on each
  *   `getAvailableTopics()` call while connected.
+ * - Zenoh: the topics the robot's nodes publish or subscribe to, on the ROS
+ *   domain in use, followed as nodes come and go. A topic with several types
+ *   is listed once per type.
  */
 export interface TopicInfo {
   /** The topic name, for example `/cmd_vel`. */
@@ -150,8 +158,8 @@ export interface TopicInfo {
    */
   schemaName: string;
   /**
-   * The encoding the server declared for this topic: `'json'` on rosbridge;
-   * on Foxglove WebSocket whatever the bridge declares, usually `'cdr'`. The
+   * The encoding of this topic's messages: `'json'` on rosbridge; `'cdr'` on
+   * Zenoh; on Foxglove WebSocket whatever the bridge declares, usually `'cdr'`. The
    * same value `RosMessage.encoding` carries for this topic.
    */
   encoding: string;
@@ -179,6 +187,8 @@ export interface TopicInfo {
  *   every ROS-graph change.
  * - rosbridge: the client polls `/rosapi/services` on a slow timer because
  *   the bridge has no push notification for service add/remove.
+ * - Zenoh: from the service servers in the robot's graph, followed live, one
+ *   entry per name and type.
  *
  * `type` is the bare ROS service type (e.g. `std_srvs/srv/Trigger`) when the
  * protocol surfaces it; an empty string otherwise. rosbridge returns empty
@@ -247,6 +257,32 @@ export interface SubscribeOptions {
    * discovery poll. On Foxglove WebSocket the field is ignored: the wire
    * subscription requires an advertised channel regardless of the type being
    * known.
+   *
+   * On Zenoh the field also settles a topic that has publishers of several
+   * types: the subscription takes the named one and leaves the others out,
+   * where without a name it stays `'pending'`. The callbacks of one topic
+   * share one subscription, on every transport, and so one type at a time.
+   * On Zenoh these rules pick it, with a warning when a callback named
+   * another:
+   * - The first type named that a publisher has is used, and holds for as long
+   *   as a callback that named it is subscribed. While its publisher is away
+   *   the subscription is `'pending'` again.
+   * - A type already in use, named or not, is not replaced by another while it
+   *   has a publisher: a later subscribe that names another does not change
+   *   what the earlier callbacks receive. One exception: a type in use that no
+   *   callback named gives way to the type named by the subscribe that opened
+   *   the topic, while that callback is subscribed.
+   * - While no publisher has a named type and all agree on another, theirs
+   *   is used.
+   *
+   * Publishers of one type can still disagree on its definition (another type
+   * hash, as when two machines run different builds of a message package).
+   * The subscription is then `'pending'`, with a warning, until they agree,
+   * even when the type was in use, and naming the type does not settle it.
+   *
+   * A callback that must not read another type checks
+   * `RosMessage.schemaName`. Two parts of a program that need different
+   * types of one topic use a client each.
    *
    * Limitation: only hint a type you know from the robot's interface
    * contract. On rosbridge, a hinted subscription to a topic that does not
@@ -800,10 +836,11 @@ export interface ActionGoalHandle {
    * sees that field and does not relay it, so the evidence is later and
    * implicit: the first feedback frame, or the terminal. An accepted rosbridge
    * goal that emits no feedback resolves only when it ends, possibly minutes
-   * after dispatch.
+   * after dispatch. On Zenoh the action server's own `send_goal` answer
+   * carries the field, as on Foxglove WebSocket.
    *
    * Feedback counts as evidence only for a goal that registered an
-   * `onFeedback` callback. Feedback is opt-in on both transports, and a goal
+   * `onFeedback` callback. Feedback is opt-in on every transport, and a goal
    * that did not ask for it is never sent any: on Foxglove no feedback
    * subscription is opened, and on rosbridge the bridge is never asked to
    * relay the frames. It costs nothing on Foxglove, where the dispatch
@@ -869,7 +906,7 @@ export interface SendActionGoalOptions {
  *   speak a different protocol. Read the reason from `getLastError()`.
  *
  * When an established connection drops without `disconnect()`, the status
- * goes to `'disconnected'` on both transports, however the socket failed,
+ * goes to `'disconnected'` on every transport, however the socket failed,
  * and the client reconnects on its own through `'connecting'`. A reconnect
  * attempt that fails reports `'error'` and the next one follows. When the
  * last attempt allowed by {@link ProtocolClientOptions.reconnect} fails, the
@@ -890,9 +927,8 @@ export type ConnectionStatus = 'disconnected' | 'connecting' | 'connected' | 'er
 /**
  * Which wire protocol to speak. `'foxglove-ws'` is the Foxglove WebSocket v1
  * protocol (`foxglove_bridge`), `'rosbridge'` is the rosbridge v2 JSON
- * protocol (`rosbridge_server`). `'zenoh'` is reserved for a client that has
- * not shipped yet: `ProtocolManager.connect` fails with a "planned" error
- * for it today.
+ * protocol (`rosbridge_server`). `'zenoh'` is the Zenoh protocol, spoken to
+ * an `rmw_zenoh` router's WebSocket listener.
  */
 export type ProtocolType = 'foxglove-ws' | 'rosbridge' | 'zenoh';
 
@@ -912,7 +948,8 @@ export interface RobotTimeStatus {
    * - `'bridge'`: the bridge stamps the field itself on arrival (rosbridge).
    *   Always resolvable.
    * - `'estimate'`: the library fills it from its estimate of robot time,
-   *   built from timestamps the server already sends (Foxglove).
+   *   built from timestamps that already arrive: the server's on Foxglove,
+   *   the publishers' on Zenoh.
    * - `'unknown'`: a publish holding `ROBOT_NOW` throws
    *   `RobotTimeUnknownError` now.
    */
@@ -924,6 +961,11 @@ export interface RobotTimeStatus {
    * handshake. This is the bridge's clock mode, never the robot's
    * controllers': a bridge on wall time beside controllers on simulated
    * time is outside what the library can see.
+   *
+   * On Zenoh there is no bridge: `true` when any node other than this client
+   * subscribes to `/clock`, as nodes with `use_sim_time` do, `false` when
+   * none does, and `null` until the robot's graph is read and its domain
+   * known.
    */
   simTime: boolean | null;
   /**
@@ -1024,9 +1066,16 @@ export interface ConnectionOptions {
   host: string;
   /**
    * Port to connect to. Optional; defaults to `DEFAULT_PORTS[protocol]`
-   * (8765 for `foxglove-ws`, 9090 for `rosbridge`, 7447 for `zenoh`).
+   * (8765 for `foxglove-ws`, 9090 for `rosbridge`, 7448 for `zenoh`).
    */
   port?: number;
+  /**
+   * The ROS domain to use; not set means "detect it", which is not the same
+   * as `0`. Optional. Used on Zenoh, ignored on Foxglove WebSocket and
+   * rosbridge, where the bridge's own domain applies. Passed to the client's
+   * `connect()` as `ConnectOptions.domainId`, which describes the rules.
+   */
+  domainId?: number;
   /**
    * Use the secure `wss://` scheme. Optional. When not set, the connection
    * is secure only if `host` was pasted with a `wss://` or `https://`
@@ -1037,8 +1086,9 @@ export interface ConnectionOptions {
 }
 
 /**
- * Per-attempt options for `IProtocolClient.connect` (and forwarded verbatim
- * by `ProtocolManager.connect`'s second parameter). Not to be confused with
+ * Per-attempt options for `IProtocolClient.connect`, also taken by
+ * `ProtocolManager.connect` as its second parameter and forwarded to the
+ * client. Not to be confused with
  * `ConnectionOptions`, which describes *what to connect to* and is safe to
  * persist; a `ConnectOptions` value carries per-attempt runtime state and
  * should never be stored.
@@ -1065,6 +1115,27 @@ export interface ConnectOptions {
    * no socket is created.
    */
   signal?: AbortSignal;
+  /**
+   * The ROS domain to use; not set means "detect it", which is not the same
+   * as `0`. Optional. `ProtocolManager.connect` passes
+   * `ConnectionOptions.domainId` here when it is set, in place of a value
+   * given in its second parameter.
+   *
+   * - **Zenoh:** a set value is used for the whole connection, automatic
+   *   reconnects included, and never changes. Nodes on other domains behind
+   *   the same router are ignored, with one warning naming them. Not set,
+   *   the client uses the domain the robot's nodes are on once they are all
+   *   on one domain, and uses none while they are on several. Nodes of other
+   *   apps on this library do not count. A first `connect()` that fails or is
+   *   aborted keeps no domain: give it again in the next one. A value that
+   *   is not a whole number from 0 to `Number.MAX_SAFE_INTEGER` makes
+   *   `connect()` reject before any socket opens. Like every option, it is
+   *   ignored by a `connect()` made while connecting or connected: call
+   *   `disconnect()` first to change the domain.
+   * - **Foxglove WebSocket and rosbridge:** ignored. The bridge's own domain
+   *   applies.
+   */
+  domainId?: number;
 }
 
 // ─── Throttle configuration ─────────────────────────────────────────────────
@@ -1182,26 +1253,28 @@ export interface ProtocolClientOptions {
    * Every transport reports the same thing: one request-response round trip
    * on this connection, timed client-side, so a busy connection reports often
    * and an idle one reports rarely. Your own `callService` calls yield a
-   * sample on every transport. On Foxglove WebSocket so do the service calls
-   * the client makes under the hood to dispatch and cancel an action goal. On
+   * sample on every transport. On Foxglove WebSocket and Zenoh so do the
+   * service calls the client makes under the hood to dispatch and cancel an
+   * action goal. On
    * rosbridge those go through the protocol's own action operations instead:
    * a goal is answered only when it ends, and a cancel is not answered at
    * all, so neither yields a sample.
    *
    * What never yields a sample is a request whose answer arrives when the
    * robot finishes working rather than when the request is served. On
-   * Foxglove WebSocket, which has no action operations, an action's result is
-   * fetched with a service call that the server answers only when the goal
-   * ends; timing it would report the goal's duration under the name latency,
-   * so it is excluded. If you issue such a long-polling call yourself through
+   * Foxglove WebSocket and Zenoh, which have no action operations, an
+   * action's result is fetched with a service call that the server answers
+   * only when the goal ends; timing it would report the goal's duration under
+   * the name latency, so it is excluded. If you issue such a long-polling call yourself through
    * {@link IProtocolClient.callService}, its duration is reported like any
    * other call you make. On rosbridge, a call the bridge itself gives up on
    * ("Timeout exceeded while waiting for service response", sent after its
    * `default_call_service_timeout`) yields no sample either: it times the
    * bridge's wait for the service, not the connection.
    *
-   * On rosbridge an idle connection is additionally measured by a background
-   * probe (see {@link ProtocolClientOptions.latencyProbeMs}). On Foxglove
+   * On rosbridge and Zenoh an idle connection is additionally measured by a
+   * background probe (see {@link ProtocolClientOptions.latencyProbeMs}). On
+   * Foxglove
    * WebSocket there is no such probe and there deliberately is not going to
    * be one: that protocol offers no idle round trip that does not write to
    * the robot's log on every tick. A Foxglove connection that makes no
@@ -1236,6 +1309,8 @@ export interface ProtocolClientOptions {
    *   when the client reconnects.
    * - **Foxglove WebSocket**: no effect. That transport pushes `advertise`
    *   and `unadvertise` on the live socket, so the lists are already current.
+   * - **Zenoh**: no effect. The router tells the client each time a program
+   *   on the robot starts or stops, so the lists are already current.
    *
    * A value above `0` but below `1000` throws synchronously at construction:
    * this timer issues service calls to the robot, and a sub-second interval
@@ -1256,6 +1331,10 @@ export interface ProtocolClientOptions {
    *   protocol rather than of this implementation. Every correlated
    *   read-only round trip Foxglove WS v1 offers makes the bridge write a
    *   log line on the robot for every probe.
+   * - **Zenoh**: drives a query to the router for this client's own entry in
+   *   the router's graph. The router answers it itself, so no program on the
+   *   robot does any work, and the answer is a few hundred bytes at most.
+   *   The router cannot refuse it, so only the 3-missed rule below stops it.
    *
    * Each probe waits 5 s for its answer. The probe stops for the rest of the
    * connection, with one log line, when the server says the probe's service
@@ -1313,8 +1392,9 @@ export interface ProtocolClientOptions {
    * gives `<Action>_Goal`, `_Result` and `_Feedback`, and the request and
    * response types ROS 2 derives from them (`_SendGoal_Request`, ...).
    *
-   * A schema text the robot sends always wins. A supplied text is read only
-   * where the robot sends none:
+   * On Foxglove WebSocket and rosbridge a schema text the robot sends always
+   * wins, and a supplied text is read only where the robot sends none. On
+   * Zenoh the supplied text comes first:
    * - **Foxglove WebSocket:** a service or a topic the bridge advertises
    *   with no schema text, for `callService()`, the messages `subscribe()`
    *   delivers, `getSchemaTemplate()` and `getSchemaDefinition()`. A bridge
@@ -1331,6 +1411,13 @@ export interface ProtocolClientOptions {
    *   not describe and for any service or action type, and
    *   `getSchemaTemplate()`, which cannot wait for rosapi and so answers
    *   from the supplied text alone. No rosapi call is added.
+   * - **Zenoh:** no message carries its definition, so the client looks for
+   *   one in this order: the supplied text, the standard types the library
+   *   bundles, then, on Jazzy and later, the description the robot's own node
+   *   gives when asked. On Jazzy and later a text is used only if its type
+   *   hash is the robot's; one that differs is warned about and the next
+   *   source is tried. Humble sends no hash, so there a text is used
+   *   unchecked: keep it equal to the robot's, or values can be wrong.
    *
    * A text that does not parse, or a key that is not a 3-part `msg`, `srv`
    * or `action` name, throws a `TypeError` synchronously at construction,
@@ -1372,6 +1459,9 @@ export interface ProtocolClientOptions {
    *   of that robot, not only this one. It needs a robot whose nodes come and
    *   go; the client cannot prevent it, only keep the questions few. Name the
    *   topics you care about rather than asking for all of them.
+   * - **Zenoh**: nothing extra. The client already follows the robot's graph
+   *   for its topic and service lists, and that graph names the nodes on
+   *   each side; the option only lets `getTopicEndpoints` answer from it.
    */
   readTopicEndpoints?: boolean;
   /**
@@ -1561,6 +1651,14 @@ export interface IProtocolClient {
    * `sendActionGoal` throws it, and a goal's `cancel()` sends nothing. What
    * was published before still goes out.
    *
+   * One exception, on Zenoh: right after `connect()`, until the client has
+   * read the robot's graph, it cannot name the key to publish on. A
+   * `disconnect()` in that moment drops what was published, a stop included,
+   * with one warning per topic. To be sure a stop goes out, wait until
+   * `getDiscoveryState().topics.state` is `'available'`. Otherwise Zenoh closes at
+   * once, with no wait: its router handles the close after everything sent
+   * before it.
+   *
    * On Foxglove WebSocket and rosbridge the close then waits for the bridge,
    * which can lose a message it was sent right before the connection closes,
    * at either priority:
@@ -1615,6 +1713,10 @@ export interface IProtocolClient {
    *   empty list. It never rejects. When the answer changes the list,
    *   `onTopicsChange` listeners hear the new list before this promise
    *   resolves.
+   * - Zenoh: resolves at once with the list as the client has followed it.
+   *   Right after `connect()`, until the robot's graph is read and its ROS
+   *   domain known, that list is empty; `getDiscoveryState()` tells the two
+   *   apart.
    *
    * The list empties when the connection closes, without an
    * `onTopicsChange` call. To follow changes instead of asking, use
@@ -1644,8 +1746,11 @@ export interface IProtocolClient {
    * like any other node. On rosbridge, every node that publishes a
    * `client_count` topic is taken for a bridge and left out, since the client
    * cannot tell its own bridge from another one that way.
+   * On Zenoh there is no bridge: this app's own node is left out, and every
+   * other node is listed, a bridge or another app's node included.
    * Nodes started from the command line (`ros2 topic pub`) are listed where the
-   * transport reports them: Foxglove WebSocket does, rosbridge does not.
+   * transport reports them: Foxglove WebSocket and Zenoh do, rosbridge does
+   * not.
    *
    * Nothing is updated live, and there is no change callback: call it again
    * when you want a fresher answer. One lookup runs at a time; a call made
@@ -1673,6 +1778,10 @@ export interface IProtocolClient {
    *   by a moment, most likely just after the robot starts: an empty side
    *   then may be stale, and asking again a couple of seconds later gets
    *   the fresh answer.
+   * - **Zenoh** answers at once from the graph the client already follows,
+   *   for the ROS domain in use (see {@link IProtocolClient.getDomainId}).
+   *   Every side is not known until the router has sent its first full view
+   *   of the graph, and while no domain is in use.
    */
   getTopicEndpoints(topics?: readonly string[]): Promise<TopicEndpoints[]>;
 
@@ -1733,7 +1842,18 @@ export interface IProtocolClient {
    * published once, later, is not replayed to a client that subscribes after
    * the publish, as it is when the publisher ran first. On Foxglove WebSocket
    * the bridge subscribes only once the publisher's channel exists, so the
-   * latched message arrives either way.
+   * latched message arrives either way. On Zenoh there is no bridge, and the
+   * client applies the same rule itself, from the publishers the robot's
+   * graph shows: when every publisher of the topic is transient local, the
+   * subscription is too, and the client fetches the messages they keep. A
+   * transient local publisher that starts later is fetched from as well, so
+   * the latched message arrives whichever started first.
+   *
+   * On Zenoh nothing is delivered before the client has a definition of the
+   * topic's type. When it must ask the robot's node for one (Jazzy and later,
+   * a type neither supplied nor bundled), that takes up to 5 s, all the
+   * publishers' nodes asked at once (a node that joins later can add another
+   * 5 s), and messages published meanwhile are missed, except latched ones.
    */
   subscribe(
     topic: string,
@@ -1764,9 +1884,17 @@ export interface IProtocolClient {
    *   reports `'active'` immediately. If the supplied type turns out wrong,
    *   `'active'` can overstate until topic discovery reports the real type
    *   and the client re-subscribes with it (see `SubscribeOptions.schemaName`).
+   * - On Zenoh a topic with no publisher is `'pending'`, since the type comes
+   *   from its publishers. So is one whose publishers disagree on the type
+   *   while none is in use (`SubscribeOptions.schemaName` settles it), one
+   *   whose publishers of the type in use disagree on its definition (nothing
+   *   in the app settles that), and one whose named type has no publisher at
+   *   the moment. It is also `'pending'` for up to 5 s while the client
+   *   asks the publishers' nodes, all at once, for the type's definition. No list changes when
+   *   that ends, so there also re-read this from the message callback.
    *
-   * Getter only, by design: every pending → active transition coincides with
-   * an event the consumer can already observe (the topic appearing fires
+   * Getter only, by design: a pending → active transition shows in an event
+   * the consumer can already observe (the topic appearing fires
    * `onTopicsChange`; delivery fires the message callback itself). A
    * "waiting for topic" badge is a small wrapper:
    *
@@ -1817,6 +1945,26 @@ export interface IProtocolClient {
    *
    * A topic that changes type within 150 ms of its first message may lose that
    * message on either bridge: the robot has not discovered the publisher yet.
+   *
+   * On Zenoh there is no bridge: the client is itself the publisher and
+   * encodes the message itself, so it needs the type's definition. When no
+   * supplied or bundled text serves, it asks the robot's nodes for it (up to
+   * 5 s), and publishes on that topic meanwhile are dropped with one warning,
+   * never sent late: call {@link IProtocolClient.ensureAdvertised} early, or
+   * supply the type in {@link ProtocolClientOptions.schemaTexts}. Right after
+   * `connect()`, before the client has read the robot's graph (it needs it
+   * to know the domain and how the robot names the type), publishes are held
+   * in call order and sent as soon as the graph is in. A control-priority
+   * publish held there replaces the one held before it on the same topic, so
+   * a burst of stale commands never goes out at once and no stop is
+   * overtaken: apps that drive a robot should publish commands with
+   * `priority: 'control'`. Held publishes are dropped, with one warning per
+   * topic giving the count, when the graph is not read within 30 s of the
+   * first one held, on `unadvertise()` of their topic, and on
+   * `disconnect()`; silently when the connection drops. They are also dropped,
+   * with a warning, when the graph is read but shows no ROS domain to use: no
+   * nodes yet, or nodes on several domains and no `domainId` given to
+   * `connect()`. Later publishes are dropped the same way until there is one.
    *
    * Fire and forget: nothing confirms delivery. While the client is not
    * connected, and from the call to `disconnect()` on, the call does nothing;
@@ -1870,6 +2018,9 @@ export interface IProtocolClient {
    *   can lose a message whose topic goes away right behind it. A `publish`
    *   or `ensureAdvertised` of the same type before the teardown keeps the
    *   topic, with no new wait. `disconnect()` does not wait that second out.
+   * - On Zenoh, right after `connect()` and until the client has read the
+   *   robot's graph, a waiting publish is dropped instead, a stop included,
+   *   with one warning (see {@link IProtocolClient.disconnect}).
    *
    * After this call, advertising the topic under another type waits 100 ms on
    * Foxglove WebSocket and may be refused for 10 s on rosbridge (see
@@ -1979,7 +2130,7 @@ export interface IProtocolClient {
    * `handle.acceptance` resolves with the server's decision to execute the
    * goal (`'accepted'`, `'rejected'` or `'unobservable'`) from whatever
    * evidence the transport provides, and never rejects. It is prompt on
-   * Foxglove WebSocket, where the dispatch response carries the flag, and
+   * Foxglove WebSocket and Zenoh, where the dispatch response carries the flag, and
    * late on rosbridge, where the bridge does not relay it and the first
    * feedback frame or the terminal is the evidence. Cancel-by-UUID and
    * cancel-all remain reachable via `callService` on the action's services
@@ -2155,6 +2306,10 @@ export interface IProtocolClient {
    * not yet known, waits for it (at most 2 s, once per connection) and then
    * goes ahead; a service still not listed then rejects as not available.
    * That wait comes before `timeoutMs` starts counting.
+   *
+   * On Zenoh a call made right after `connect()` waits until the client has
+   * read the robot's graph and knows its ROS domain. That wait counts inside
+   * `timeoutMs` (30 s when not given).
    */
   callService(
     service: string,
@@ -2217,7 +2372,10 @@ export interface IProtocolClient {
    * within the same `timeoutMs`, or up to 5 s without one. On Foxglove
    * WebSocket the bridge pushes the list and the option has no request to
    * bound: right after `connect()` the call waits for the first list, up to
-   * 2 s whatever `timeoutMs` says.
+   * 2 s whatever `timeoutMs` says. On Zenoh it waits then for the robot's
+   * graph, within `timeoutMs` (30 s when not given), and rejects as
+   * `'discovery-unavailable'` if that runs out. The other parameter methods
+   * wait as {@link callService} does.
    */
   getParameterNodes(options?: CallServiceOptions): Promise<string[]>;
 
@@ -2367,9 +2525,19 @@ export interface IProtocolClient {
    *   `null`. The library never asks rosapi's type-detail services, which
    *   stop `rosapi_node` on types with a bounded field on every released
    *   rosbridge.
+   * - **Zenoh:** the robot sends no type descriptions with its messages, so
+   *   the answer comes, in order, from {@link ProtocolClientOptions.schemaTexts},
+   *   the standard types the library bundles, or the description a node on
+   *   the robot that uses the type gives when asked (Jazzy and later; Humble
+   *   nodes cannot be asked). Right after `connect()` the call first waits up
+   *   to 2 s for the robot's graph. Asking a node waits up to 5 s; a node
+   *   that did not answer in time is not asked again by this method. Where
+   *   the robot's graph carries a hash of the type (Jazzy and later), a
+   *   supplied or bundled text is used only if its hash matches, so a text
+   *   for another version of the type is not used.
    *
-   * On both, `byte` and `char` fields read as `uint8`: the schema parsers
-   * do not keep the difference.
+   * On every transport, `byte` and `char` fields read as `uint8`: the schema
+   * parsers do not keep the difference.
    *
    * Every call returns new objects; changing them changes nothing in the
    * client.
@@ -2426,6 +2594,8 @@ export interface IProtocolClient {
    * - **rosbridge:** always `'unknown'`. The protocol has no server-wide signal
    *   for it, and a topic refused by the server's `topics_pub_glob` is dropped
    *   with nothing on the wire.
+   * - **Zenoh:** always `'unknown'`. The router does not tell a client what
+   *   its access control denies.
    * - Before the first handshake and after disconnect: `'unknown'`.
    *
    * The answer is server-wide. `'allowed'` does not promise a given topic gets
@@ -2459,11 +2629,36 @@ export interface IProtocolClient {
    *   new time have arrived over 1 s and it is relearnt. On a slow topic that
    *   can last up to the 10 s silence limit. The library subscribes to nothing
    *   to keep it alive: subscribe to a topic the robot streams.
+   * - **Zenoh:** `'estimate'` by the same rules, from the publish time each
+   *   live message carries. That is the clock of whichever machine published
+   *   it, so subscribe to a topic the robot itself publishes. While the robot
+   *   runs on simulated time (see {@link RobotTimeStatus.simTime}), only
+   *   `/clock` messages count: subscribe to `/clock`, or it stays
+   *   `'unknown'`. Also `'unknown'` until the robot's graph is read and its
+   *   ROS domain known.
    *
    * The estimate trails robot time by the fastest one-way delay seen
    * recently, never leads it; its accuracy on a given link is not promised.
    */
   getRobotTimeStatus(): RobotTimeStatus;
+
+  /**
+   * The ROS domain this connection uses, or `undefined` when the client does
+   * not know it.
+   *
+   * - **Zenoh:** the `domainId` given to the `connect()` that started this
+   *   connection, from the moment that call is made. Without one, the domain
+   *   the robot's nodes are on, once the first view of the graph is in and
+   *   every node is on that one domain; `undefined` before that, and while
+   *   nodes are on several domains behind the router. Nodes of other apps on
+   *   this library do not count. Once known it stays through an automatic
+   *   reconnect. It is `undefined` again after `disconnect()`, after a first
+   *   `connect()` that failed or was aborted, and after a drop once the client
+   *   stops retrying.
+   * - **Foxglove WebSocket and rosbridge:** always `undefined`. The bridge
+   *   runs on one domain and does not report it.
+   */
+  getDomainId(): number | undefined;
 
   /**
    * Whether the client can read the robot's topic and service lists right now
@@ -2504,6 +2699,12 @@ export interface IProtocolClient {
    *   `'available'` means the bridge offers the list, not that it is
    *   complete: a bridge sends its advertisements over the first few
    *   seconds, so the list fills in after connect.
+   * - **Zenoh:** both lists come from the router's view of the robot's graph.
+   *   They are `'unknown'` until the first full view is in and the ROS domain
+   *   is known, and `'available'` from then on. While nodes are on several
+   *   domains and no `domainId` was given, they stay `'unknown'`.
+   *   `'unavailable'` never appears: a router that denies the view says
+   *   nothing.
    * - Before the first connect and after a disconnect: both `'unknown'`.
    *
    * While a list is `'unavailable'`, `getAvailableTopics()` and
@@ -2564,6 +2765,9 @@ export interface IProtocolClient {
    *   once nothing is subscribed, and once every subscribed topic has gone
    *   quiet or stopped advancing its stamp.
    * - **rosbridge:** always `null`. Its JSON frames carry no server timestamp.
+   * - **Zenoh:** read the same way, from the Zenoh timestamp each live message
+   *   carries. A message without one, and a latched message replayed from a
+   *   publisher's history, is not counted.
    *
    * Some cases read wrong, and the library cannot detect them. A bridge on
    * simulated time (`use_sim_time`) stamps frames with the simulation's clock,
@@ -2654,7 +2858,11 @@ export interface IProtocolClient {
    *   types different from the previous one. The list starts empty on each
    *   connection, so the first discovery fires `cb` only if it finds at least
    *   one topic.
-   * - Neither transport calls `cb` when the list empties on disconnect.
+   * - Zenoh: `cb` fires for each connection's first full view of the robot's
+   *   graph once a ROS domain is in use, on connect and on every automatic
+   *   reconnect, even when it is empty, and then whenever a program on the
+   *   robot starts or stops a topic.
+   * - No transport calls `cb` when the list empties on disconnect.
    *
    * A newer list announced from inside a listener replaces the current one
    * for the listeners not called yet. A listener registered from inside `cb`

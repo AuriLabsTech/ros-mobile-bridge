@@ -207,6 +207,128 @@ describe('ProtocolMismatchError — rosbridge pointed at a Foxglove server', () 
   });
 });
 
+describe('ProtocolMismatchError: rosbridge pointed at a Zenoh router', () => {
+  // Measured against rmw_zenohd's ws listener (Jazzy, Zenoh 1.10.1): the
+  // router answers the client's first JSON frame with one binary frame, a
+  // transport Close with reason INVALID (0x03 0x02), then closes the socket.
+  // Without detection the client resolved, dropped, and reconnected every
+  // second without end.
+  let ws: MockWebSocketHandle;
+  beforeEach(() => {
+    ws = installMockWebSocket();
+  });
+  afterEach(() => {
+    ws.restore();
+  });
+
+  const zenohClose = (): ArrayBuffer => new Uint8Array([0x03, 0x02]).buffer;
+
+  it('detects the mismatch from the Zenoh Close frame and names Zenoh', async () => {
+    const client = new RosbridgeClient();
+    const statuses: string[] = [];
+    client.onStatusChange((s) => statuses.push(s));
+    const p = client.connect('ws://localhost:7448');
+    const socket = ws.last();
+    socket.simulateOpen();
+    await p;
+
+    socket.simulateMessage(zenohClose());
+    socket.simulateClose(1005);
+
+    expect(statuses[statuses.length - 1]).toBe('error');
+    const err = client.getLastError();
+    expect(err).toBeInstanceOf(ProtocolMismatchError);
+    const mismatch = err as ProtocolMismatchError;
+    expect(mismatch.detectedProtocol).toBe('zenoh');
+    expect(mismatch.expectedProtocol).toBe('rosbridge');
+    expect(mismatch.message).toMatch(/Zenoh server/);
+  });
+
+  it('does not reconnect into the router', async () => {
+    await withFakeTimers(async () => {
+      const client = new RosbridgeClient();
+      const p = client.connect('ws://localhost:7448');
+      const socket = ws.last();
+      socket.simulateOpen();
+      await p;
+      const socketsBefore = ws.getInstances().length;
+
+      socket.simulateMessage(zenohClose());
+      socket.simulateClose(1005);
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(ws.getInstances().length).toBe(socketsBefore);
+    });
+  });
+
+  it('a listener that connects elsewhere on the error keeps its connection', async () => {
+    const client = new RosbridgeClient();
+    const p = client.connect('ws://localhost:7448');
+    const socket = ws.last();
+    socket.simulateOpen();
+    await p;
+
+    const statuses: string[] = [];
+    let settled = false;
+    client.onStatusChange((s) => {
+      statuses.push(s);
+      if (s !== 'error' || ws.last() !== socket) return;
+      void client.connect('ws://localhost:9090').then(() => (settled = true));
+    });
+    statuses.length = 0;
+
+    socket.simulateMessage(zenohClose());
+    // The router closes its socket while the second attempt is under way.
+    socket.simulateClose(1005);
+    const second = ws.last();
+    expect(second).not.toBe(socket);
+    second.simulateOpen();
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(settled).toBe(true);
+    expect(statuses).toEqual(['error', 'connecting', 'connected']);
+    expect(client.getLastError()).toBeNull();
+  });
+
+  it.each([
+    ['a Zenoh Close', () => zenohClose()],
+    ['a Foxglove serverInfo', () => JSON.stringify({ op: 'serverInfo', name: 'x' })],
+  ])('%s that arrives while disconnect() waits reports no error', async (_name, frame) => {
+    const client = new RosbridgeClient({ logger: { log() {}, warn() {}, error() {} } });
+    const p = client.connect('ws://localhost:7448');
+    const socket = ws.last();
+    socket.simulateOpen();
+    await p;
+    const statuses: string[] = [];
+    client.onStatusChange((s) => statuses.push(s));
+    statuses.length = 0;
+
+    const closed = client.disconnect();
+    socket.simulateMessage(frame());
+    socket.simulateClose(1005);
+    await closed;
+
+    expect(statuses).toEqual(['disconnected']);
+    expect(client.getLastError()).toBeNull();
+  });
+
+  it('stays connected on a binary frame that is not a Zenoh Close', async () => {
+    const client = new RosbridgeClient({ logger: { log() {}, warn() {}, error() {} } });
+    const statuses: string[] = [];
+    client.onStatusChange((s) => statuses.push(s));
+    const p = client.connect('ws://localhost:9090');
+    const socket = ws.last();
+    socket.simulateOpen();
+    await p;
+
+    // A Close header with a reason no Zenoh version defines, and a longer frame.
+    socket.simulateMessage(new Uint8Array([0x03, 0x7f]).buffer);
+    socket.simulateMessage(new Uint8Array([0x03, 0x02, 0x00, 0x00]).buffer);
+
+    expect(statuses[statuses.length - 1]).toBe('connected');
+    expect(client.getLastError()).toBeNull();
+  });
+});
+
 describe('ProtocolMismatchError — Foxglove pointed at a non-Foxglove endpoint', () => {
   let ws: MockWebSocketHandle;
   beforeEach(() => {

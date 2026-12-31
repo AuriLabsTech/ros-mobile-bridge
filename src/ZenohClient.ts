@@ -2,27 +2,15 @@
 // Copyright 2026 Benjamín Arratia
 
 /**
- * ZenohClient: the third `IProtocolClient`, built stage by stage.
+ * ZenohClient: the `IProtocolClient` for a robot running `rmw_zenoh`.
  *
- * The session lifecycle works: connect, the lease, disconnect and the
- * automatic reconnect. So do the topic and service lists, from the robot's
- * liveliness tokens, and subscribing, decoded from a supplied schema text or
- * the bundled standard definitions, or delivered raw, and publishing, encoded
- * from the same definitions, and calling services, the parameter methods
- * included, and sending action goals, built from those calls and
- * subscriptions.
- * The class stays unexported from `src/index.ts` until the exit stage.
- *
- * `ProtocolManager.connect` throws a clear "Zenoh support is planned for
- * v0.2.0" error when called with `protocol: 'zenoh'`, so the only way to
- * reach this stub is to read the source, which is the intent. The file
- * documents what the v0.2.0 implementation must cover.
- *
- * The planned implementation (ADR 0030) is a native Zenoh session client
- * over the global `WebSocket`, with no runtime dependency, talking to the
- * robot's `rmw_zenohd` router on a `ws/` listener. It maps ROS topic and
- * service names to Zenoh key expressions via the `rmw_zenoh` convention and
- * decodes CDR for ROS 2 message payloads.
+ * A native Zenoh session client (ADR 0030) over the global `WebSocket`, with
+ * no runtime dependency, talking to the robot's `rmw_zenohd` router on a
+ * `ws/` listener. This file is the ROS client: it reads the robot's topics
+ * and services from the graph's liveliness tokens and builds actions and
+ * parameters from service calls and subscriptions. The wire protocol lives
+ * in `src/zenoh/`, and the `rmw_zenoh` conventions (key expressions, type
+ * hashes, attachments) in `src/rmwZenoh/`.
  */
 
 import type { MessageDefinition } from '@foxglove/message-definition';
@@ -80,7 +68,7 @@ import { randomBytes } from './randomBytes';
 import { LatencyProbe, type LatencyProbeAttempt } from './LatencyProbe';
 import { ReconnectCycle } from './ReconnectCycle';
 import { encodeAttachment, readAttachment } from './rmwZenoh/attachment';
-import { RosGraph, qualifiedNodeName } from './rmwZenoh/graph';
+import { RosGraph, clientNodeName, qualifiedNodeName } from './rmwZenoh/graph';
 import {
   DEFAULT_QOS,
   TYPE_HASH_NOT_SUPPORTED,
@@ -156,7 +144,22 @@ interface ZenohLabel extends DeliveryLabel {
 interface ZenohSubscription {
   readonly topic: string;
   readonly delivery: TopicDelivery<Uint8Array, ZenohLabel>;
-  /** The type every publisher agrees on; `null` while pending. */
+  /**
+   * The type each callback named (`SubscribeOptions.schemaName`), in the order
+   * given; a callback that named none has no entry. A name goes with its callback.
+   */
+  readonly namedTypes: Map<(msg: RosMessage) => void, string>;
+  /** The callback whose subscribe opened the topic; `null` once it is removed. */
+  opener: ((msg: RosMessage) => void) | null;
+  /**
+   * The named type in use, once a publisher had it. It stays for as long as
+   * a callback names it: another name would take the first callback's
+   * data away, and its publisher leaving is no reason to deliver another type.
+   */
+  heldType: string | null;
+  /** The type last settled on, named or not. It stays while it has a publisher. */
+  runningType: string | null;
+  /** The type every publisher agrees on, or the named one; `null` while pending. */
   label: ZenohLabel | null;
   /**
    * The Zenoh subscribers while declared, else empty: the base key and the
@@ -178,7 +181,7 @@ interface ZenohSubscription {
    * process cannot push out what another delivered.
    */
   seenStamps: Map<string, Set<bigint>>;
-  /** The disagreeing types a warning already named, sorted and joined. */
+  /** What the last type warning named: the disagreeing types, or the one in use and those left out. */
   warnedTypes: string | null;
   warnedRaw: boolean;
 }
@@ -433,6 +436,12 @@ function typeAsPublished(p: GraphEndpoint): string {
     : `${p.rosType} (type hash ${p.hashSegment.slice('RIHS01_'.length, 'RIHS01_'.length + 8)})`;
 }
 
+/** The type a subscribe names, as the graph spells it, or `null`. */
+function typeNamedIn(options: SubscribeOptions | undefined): string | null {
+  const name = options?.schemaName;
+  return name ? (threePartMessageType(name) ?? name) : null;
+}
+
 /** How a type is named on the robot, for a publisher. */
 interface PublishNaming {
   domain: number;
@@ -638,8 +647,8 @@ export class ZenohClient implements IProtocolClient {
   );
 
   /**
-   * The robot's graph from the liveliness tokens (stage 2). The domain is
-   * detected; the `domainId` setting that pins it lands with the export.
+   * The robot's graph from the liveliness tokens. Each `connect()` pins the
+   * domain it was given, or detects it.
    */
   private readonly graph = new RosGraph({
     warn: (message) => this.logger.warn(`[ZenohClient] ${message}`),
@@ -839,6 +848,15 @@ export class ZenohClient implements IProtocolClient {
     return this.robotClock.status();
   }
 
+  getDomainId(): number | undefined {
+    // The graph keeps its domain past the connection's end: the lists a status
+    // listener reads then depend on it. The next connect() resets it. A drop
+    // ends the connection only when no reconnect cycle follows.
+    const inUse =
+      this.status === 'connected' || this.status === 'connecting' || this.reconnect.attempts > 0;
+    return inUse && !this.intentionalDisconnect ? this.graph.domainId() : undefined;
+  }
+
   // ADR 0034: both lists come from the one liveliness interest the router
   // answers. They turn 'available' once its first full view is in and a
   // domain is in use: with no domain, the client cannot tell which nodes are
@@ -872,8 +890,18 @@ export class ZenohClient implements IProtocolClient {
   // Not `async`: the caller receives the exact promise held in
   // `pendingConnect`, so a cancellation can pre-handle it (ADR 0003).
   connect(url: string, options?: ConnectOptions): Promise<void> {
+    // First: a call made now is ignored, its options unread.
     if (this.status === 'connecting' || this.status === 'connected') {
       return Promise.resolve();
+    }
+    const domainId = options?.domainId;
+    // Safe integers only: the key builders (rmwZenoh/keyExpr.ts) refuse the rest.
+    if (domainId !== undefined && !(Number.isSafeInteger(domainId) && domainId >= 0)) {
+      return Promise.reject(
+        new Error(
+          `options.domainId must be a whole number from 0 to Number.MAX_SAFE_INTEGER; got ${String(domainId)}`,
+        ),
+      );
     }
 
     const signal = options?.signal;
@@ -894,6 +922,7 @@ export class ZenohClient implements IProtocolClient {
     // Likewise the domain: an automatic reconnect keeps it, a connect()
     // detects it again (ADR 0030 decision 13.4).
     this.graph.reset({ keepDomain: false });
+    this.graph.pin(domainId);
 
     this.log(`Opening WebSocket to ${this.url}...`);
     return this.performConnect(signal);
@@ -1214,7 +1243,7 @@ export class ZenohClient implements IProtocolClient {
       nodeId: '0',
       enclave: '/',
       namespace: '/',
-      name: `ros_mobile_bridge_${this.sessionZid.slice(0, 8)}`,
+      name: clientNodeName(this.sessionZid),
     };
   }
 
@@ -1228,7 +1257,8 @@ export class ZenohClient implements IProtocolClient {
 
   /**
    * Bring one subscription in line with the graph: active once its
-   * publishers agree on one type, pending with one warning while they
+   * publishers agree on one type or some have the type the app named (the
+   * others are then left out), pending with one warning while they
    * disagree, pending while there are none, and pending while the robot is
    * asked for the type's description. The first time it turns active
    * its Zenoh subscriber and MS token are declared; a later change of type,
@@ -1237,26 +1267,11 @@ export class ZenohClient implements IProtocolClient {
    * asked for.
    */
   private refreshSubscription(sub: ZenohSubscription, session: ZenohSession, domain: number): void {
-    const publishers = this.graph.publishers(sub.topic);
-    // A Humble publisher's layout of a type can differ from a later one's,
-    // so the two forms of one type count as two types (ADR 0030 decision 5:
-    // mixed naming forms are not guessed at).
-    const types = [...new Set(publishers.map(typeAsPublished))].sort();
-    if (types.length !== 1) {
+    const publishers = this.publishersFor(sub);
+    if (!this.settleType(sub, publishers)) {
       sub.label = null;
-      const key = types.join(', ');
-      if (types.length > 1 && sub.warnedTypes !== key) {
-        sub.warnedTypes = key;
-        this.logger.warn(
-          `[ZenohClient] ${sub.topic} has publishers of different types or type ` +
-            `definitions (${key}); ` +
-            'the subscription waits until they agree.',
-        );
-      }
       return;
     }
-    // Settled: a disagreement that comes back is news again.
-    sub.warnedTypes = null;
     const publisher = publishers[0]!;
     // Nothing is declared before the definition is known: a sample, or a
     // latched one the history query brings, would arrive with none.
@@ -1282,6 +1297,88 @@ export class ZenohClient implements IProtocolClient {
     if (transientLocal && sub.subscriberIds.length > 0) {
       this.askHistory(sub, session, domain, publishers);
     }
+  }
+
+  /**
+   * The publishers `sub` listens to: those of one type when a callback named
+   * it or it is already in use, else all of the topic's. A type in use that
+   * no callback named gives way only to the one the opening subscribe named,
+   * and a named one to none, so a later subscribe never changes what an
+   * earlier callback receives. A name no publisher has
+   * had is a hint that may be wrong, and settles nothing.
+   */
+  private publishersFor(sub: ZenohSubscription): GraphEndpoint[] {
+    const all = this.graph.publishers(sub.topic);
+    const published = (type: string | null) => all.some((p) => p.rosType === type);
+    sub.heldType = this.namedTypeToHold(sub, published);
+    const type = sub.heldType ?? (published(sub.runningType) ? sub.runningType : null);
+    return type === null ? all : all.filter((p) => p.rosType === type);
+  }
+
+  /** The named type `sub` holds from now on, or `null` while none is to be held. */
+  private namedTypeToHold(
+    sub: ZenohSubscription,
+    published: (type: string | null) => boolean,
+  ): string | null {
+    const named = [...sub.namedTypes.values()];
+    if (sub.heldType !== null && named.includes(sub.heldType)) return sub.heldType;
+    const openerType = (sub.opener && sub.namedTypes.get(sub.opener)) ?? null;
+    if (published(openerType)) return openerType;
+    if (published(sub.runningType)) return named.find((type) => type === sub.runningType) ?? null;
+    return named.find(published) ?? null;
+  }
+
+  /**
+   * Whether `publishers`, those `sub` listens to, have one type, which is then
+   * the one in use. Warns once when they do not, or when it is not the type a
+   * callback named. A Humble publisher's layout of a type can differ from a
+   * later one's, so the two forms of one type count as two types (ADR 0030
+   * decision 5: mixed naming forms are not guessed at).
+   */
+  private settleType(sub: ZenohSubscription, publishers: readonly GraphEndpoint[]): boolean {
+    const types = [...new Set(publishers.map(typeAsPublished))].sort();
+    if (types.length === 1) {
+      sub.runningType = publishers[0]!.rosType;
+      this.noteTypeInUse(sub, sub.runningType);
+      return true;
+    }
+    if (types.length === 0) {
+      // The held type's publisher is away: a callback that names another is told.
+      if (sub.heldType !== null) this.noteTypeInUse(sub, sub.heldType);
+      return false;
+    }
+    const key = types.join(', ');
+    if (sub.warnedTypes !== key) {
+      sub.warnedTypes = key;
+      this.logger.warn(
+        `[ZenohClient] ${sub.topic} has publishers of different types or type ` +
+          `definitions (${key}); ` +
+          'the subscription waits until they agree. Where the types differ, name the one ' +
+          'you want in the schemaName option of subscribe().',
+      );
+    }
+    return false;
+  }
+
+  /**
+   * One warning when `sub` uses `rosType` while a callback named another
+   * type, or while the topic has another that no callback chose against.
+   */
+  private noteTypeInUse(sub: ZenohSubscription, rosType: string): void {
+    const published =
+      sub.heldType === null ? this.graph.publishers(sub.topic).map((p) => p.rosType) : [];
+    const leftOut = [...new Set([...sub.namedTypes.values(), ...published])]
+      .filter((type) => type !== rosType)
+      .sort()
+      .join(', ');
+    const key = leftOut === '' ? null : `${rosType}, not ${leftOut}`;
+    if (key !== null && sub.warnedTypes !== key) {
+      this.logger.warn(
+        `[ZenohClient] ${sub.topic} is subscribed as ${key}: every callback of a topic ` +
+          'receives one type at a time (SubscribeOptions.schemaName says which).',
+      );
+    }
+    sub.warnedTypes = key;
   }
 
   /**
@@ -1371,6 +1468,9 @@ export class ZenohClient implements IProtocolClient {
     // node that joined since may describe the type (the lookup asks only
     // nodes it has not asked).
     const same = sub.label?.schemaName === rosType && sub.label.hashSegment === hashSegment;
+    // Back from another type or from waiting: a latched message published
+    // meanwhile is asked for; the seen stamps drop what was delivered before.
+    if (!same) sub.historyAsked.clear();
     if (same && sub.label!.robotSaid === null) return true;
     const next = this.labelFor(rosType, hashSegment, publishers);
     // A raw subscription stays raw while the robot is asked again.
@@ -1788,8 +1888,8 @@ export class ZenohClient implements IProtocolClient {
 
   /**
    * `subscribe`, for the app (`appActing`) or for the client's own work. A
-   * new subscription the app opens lets a node that timed out be asked
-   * again; one an action goal opens does not, since the goal already did
+   * new subscription the app opens, or a type it newly names on one, lets a
+   * node that timed out be asked again; one an action goal opens does not, since the goal already did
    * when it was sent, and a forget then would undo the description the
    * goal was shaped from.
    */
@@ -1804,15 +1904,20 @@ export class ZenohClient implements IProtocolClient {
       this.logger.warn(`[ZenohClient] subscribe("${topic}") ignored: client is not connected.`);
       return () => {};
     }
+    const named = typeNamedIn(options);
     let sub = this.subscriptions.get(topic);
+    const isNew = sub === undefined;
     if (!sub) {
-      if (appActing) this.robotDefinitions.forgetTimeouts();
-      sub = this.newSubscription(topic, session);
+      sub = this.newSubscription(topic, session, onMessage);
       this.subscriptions.set(topic, sub);
-      const domain = this.graph.domainId();
-      if (domain !== undefined && this.graphViewComplete) {
-        this.refreshSubscription(sub, session, domain);
-      }
+    }
+    // A callback already here gets the new options, its name included.
+    const renamed = (sub.namedTypes.get(onMessage) ?? null) !== named;
+    if (named === null) sub.namedTypes.delete(onMessage);
+    else sub.namedTypes.set(onMessage, named);
+    if (isNew || renamed) {
+      if (appActing) this.robotDefinitions.forgetTimeouts();
+      if (this.graphReady()) this.refreshSubscription(sub, session, this.graph.domainId()!);
     }
     sub.delivery.add(onMessage, options);
     // At most once: a second call must not detach a later registration of the same callback.
@@ -1825,9 +1930,17 @@ export class ZenohClient implements IProtocolClient {
     };
   }
 
-  private newSubscription(topic: string, session: ZenohSession): ZenohSubscription {
+  private newSubscription(
+    topic: string,
+    session: ZenohSession,
+    opener: (msg: RosMessage) => void,
+  ): ZenohSubscription {
     const sub: ZenohSubscription = {
       topic,
+      namedTypes: new Map(),
+      opener,
+      heldType: null,
+      runningType: null,
       label: null,
       subscriberIds: [],
       token: null,
@@ -1905,10 +2018,20 @@ export class ZenohClient implements IProtocolClient {
     this.breakerListeners.emit(sub.topic, state);
   }
 
-  /** Remove one callback; the last one ends the subscription and its declarations. */
+  /**
+   * Remove one callback and the type it named, which may settle the topic on
+   * another; the last one ends the subscription and its declarations.
+   */
   private removeCallback(sub: ZenohSubscription, onMessage: (msg: RosMessage) => void): void {
     sub.delivery.remove(onMessage);
-    if (sub.delivery.callbackCount > 0) return;
+    const hadName = sub.namedTypes.delete(onMessage);
+    if (sub.opener === onMessage) sub.opener = null;
+    if (sub.delivery.callbackCount > 0) {
+      if (hadName && this.session && this.graphReady()) {
+        this.refreshSubscription(sub, this.session, this.graph.domainId()!);
+      }
+      return;
+    }
     sub.delivery.dispose();
     this.subscriptions.delete(sub.topic);
     // The simulation runs on without the feed: a held tick would only age.
@@ -2192,7 +2315,7 @@ export class ZenohClient implements IProtocolClient {
         reason: 'no domain',
         why:
           'no ROS domain is in use: the router shows no nodes, or nodes on several domains ' +
-          '(the warning about domains names them)',
+          '(the warning about domains names them; pass domainId to connect() to choose one)',
       };
     }
     const ddsType = ddsTypeName(schemaName, 'msg');
@@ -2881,7 +3004,10 @@ export class ZenohClient implements IProtocolClient {
     if (!(await this.graphForActions())) {
       const seconds = DEFAULT_CALL_TIMEOUT_MS / 1000;
       throw new Error(
-        `The robot's graph did not arrive within ${seconds} s, so no action is known.`,
+        this.graphViewComplete
+          ? `No ROS domain was in use within ${seconds} s, so no action is known: the robot's ` +
+              'graph shows nodes on several domains, or none. Pass domainId to connect().'
+          : `The robot's graph did not arrive within ${seconds} s, so no action is known.`,
       );
     }
     return actionNames(this.graph.services().map((s) => s.name));
